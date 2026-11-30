@@ -1868,8 +1868,6 @@ class GatewayApplication:
                     if adapters.supports_resource(entry.identity)) if current else None),
                 mi_admission=mi_admission,
                 ollama_bindings=tuple(state.ollama_bindings.items()),
-                ollama_output_limit=caps.requested_output_tokens,
-                ollama_stream=request.stream,
                 ollama_request_options_supported=not (
                     request.generation_params or request.tool_choice is not None or request.response_format is not None
                     or caps.requires_tool_calls or caps.requires_tool_results or caps.requires_structured_output
@@ -1885,6 +1883,13 @@ class GatewayApplication:
         if executable is not None:
             request_obj = executable.bind(request_obj)
             self._enforce_executable_limits(request_obj, caps)
+        # A retained streaming requirement may tighten capability gating, but
+        # must never certify a different request shape than the wire call.
+        if mi_admission is not None and request_obj.ollama_request_options_supported and (
+            request_obj.request.requires_streaming != request.stream
+            or request_obj.request.maximum_output_tokens != caps.requested_output_tokens
+        ):
+            request_obj = replace(request_obj, ollama_request_options_supported=False)
         return request_obj
 
     def _admit(

@@ -20,7 +20,7 @@ from scarcity_router.gateway_openai import parse_chat_completion_request
 from scarcity_router.mi_server_config import load_mi_server_config
 from scarcity_router.mi_consumer import canonical, ollama_context_reference
 from scarcity_router.resource_state import ExecutionCapabilities, RegistrySnapshot, ResourceHealth, ResourceIdentity, ResourceRegistryEntry, ResourceStateSnapshot
-from scarcity_router.routing_core import ClientRoutingProfile, PinnedTarget, RouteRequest, admit_pinned_target, route_request
+from scarcity_router.routing_core import ClientRoutingProfile, PinnedTarget, RequestBinding, RouteRequest, admit_pinned_target, route_request
 from scarcity_router.selection_types import CapabilityMinima, HardConstraints, TaskProfileCatalog, TaskProfileDefinition, TaskRequirement
 from scarcity_router.server_config import ServerConfiguration
 from scarcity_router.selector import canonical_instant, neutral_selector_policy
@@ -274,6 +274,7 @@ class OllamaMIHTTPTests(ServerHarness):
                 "freshness_ttl_seconds": 300,
                 "capabilities": {
                     "tool_calls": True,
+                    "streaming": True,
                     "context_limit_tokens": 8192,
                     "output_limit_tokens": 256,
                     "output_limit_control": output_control,
@@ -380,6 +381,20 @@ class OllamaMIHTTPTests(ServerHarness):
         self.assertTrue(ordinary_chat.ollama_mi_applied)
         pin = PinnedTarget.from_route_target(ordinary_chat.target)
         self.assertTrue(admit_pinned_target(typed, pinned_target=pin).ollama_mi_applied)
+
+        for binding in (RequestBinding(maximum_output_tokens=32), RequestBinding(requires_streaming=True)):
+            with self.subTest(binding=binding):
+                incompatible = replace(typed, request=binding)
+                rejected = route_request(incompatible)
+                self.assertIsNone(rejected.target)
+                self.assertIn("resource_blocked", next(exclusion for exclusion in rejected.target_exclusions
+                                                       if exclusion.resource_id == "matching").reason_codes)
+                admission = admit_pinned_target(incompatible, pinned_target=pin)
+                self.assertFalse(admission.approved)
+                self.assertIn("resource_blocked", admission.reason_codes)
+                unbound = replace(incompatible, mi_admission=None)
+                self.assertIsNotNone(route_request(unbound).target)
+                self.assertTrue(admit_pinned_target(unbound, pinned_target=pin).approved)
 
         profiled = replace(typed, routing_profile=ClientRoutingProfile(profile_id=profile.profile_id))
         self.assertIsNone(profiled.task_requirement)

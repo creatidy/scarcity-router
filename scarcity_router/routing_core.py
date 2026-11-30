@@ -2504,8 +2504,6 @@ class RouteRequest:
     mi_resources: tuple[tuple[ModelIdentity, frozenset[str]], ...] = ()
     ollama_bindings: tuple[tuple[str, tuple[str, ...]], ...] = ()
     ollama_request_options_supported: bool = True
-    ollama_output_limit: int | None = None
-    ollama_stream: bool = False
 
     def __post_init__(self) -> None:
         _ = _v_instance_of(self.catalog, ModelCatalog, "route_request.catalog")
@@ -3034,8 +3032,8 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
                 continue
             resource_id = entry.identity.resource_id
             reference = binding.ollama_comparison_reference(
-                entry, request.evaluated_at, execution_bindings.get(resource_id), request.ollama_output_limit,
-                request.ollama_stream,
+                entry, request.evaluated_at, execution_bindings.get(resource_id), request.request.maximum_output_tokens,
+                request.request.requires_streaming,
             ) if plain_chat else None
             comparisons.append({"identity": binding.identity.to_dict(), "resource_id": resource_id,
                                 "observed_reference": reference})
@@ -3095,8 +3093,8 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
         "bindings": [asdict(binding) for binding in mi.captured[1]],
         "blocked": [item.to_dict() for item in sorted(request.mi_blocked | blocked, key=_identity_key)],
         "channel_constraints": [{"identity": identity.to_dict(), "channel": channel} for identity, channel in request.mi_channels],
-        **({"ollama_output_limit": request.ollama_output_limit,
-            "ollama_stream": request.ollama_stream,
+        **({"ollama_output_limit": request.request.maximum_output_tokens,
+            "ollama_stream": request.request.requires_streaming,
             "ollama_request_options_supported": request.ollama_request_options_supported,
             "ollama_binding_comparisons": comparisons,
             "ollama_resource_constraints": [
