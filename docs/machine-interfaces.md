@@ -937,12 +937,14 @@ the envelope rather than discard that optional receipt. Selection continues to u
 ability to configure this Router-owned policy.
 
 **Local Ollama without declared effort (#274).** For a local/ungated Ollama
-chat resource, an input-allowance binding may omit `reasoning_effort` or
+chat resource on `server_direct_http`, an input-allowance binding may omit `reasoning_effort` or
 represent it as null. Neither represents the literal string `none` or matches
 a declared effort. The binding still needs an exact subject, model revision,
 Router channel, Ollama interface/version, and a nonempty effective configuration.
 Scope, subject and claim must agree. A raw `/api/generate` allowance does not
 apply to `/v1/chat/completions`.
+Worker-bridged Ollama cannot use this binding: the worker protocol does not
+identify the configured destination. Ordinary unbound worker routing is unchanged.
 
 An Ollama chat claim must state its output reservation (`max_output_tokens`) in the exact
 configuration as a decimal string, or as null to attest the independently
@@ -960,17 +962,16 @@ opting in. In the existing administrator-owned capability registration, set
 `scarcity_router.mi_consumer` using the **local** resource ID, model, artifact
 revision, physical model ID (if applicable), channel, Ollama runtime version
 and exact configuration pairs. For `execution_binding`, pass `("ollama", origin,
-wire_model)` for a direct endpoint (use the canonical `ProviderOrigin.origin`
-and an empty wire model for the normal configured model tag), or
-`(worker_id, "ollama")` for a worker. Set `context_evidence_runtime_version`,
+wire_model)` (use the canonical `ProviderOrigin.origin` and an empty wire model
+for the normal configured model tag). Set `context_evidence_runtime_version`,
 `context_evidence_verified_at` and `context_evidence_valid_until` to the
 independently attested version and window. Do not copy the publication's values
 to generate the local reference without verifying them. Each matching resource
 needs its own attestation; a sibling serving the same tag does not inherit it.
 A missing, changed or expired attestation refuses the opted-in binding. Changing
-the configured endpoint or reassigning the worker invalidates the reference.
+the configured endpoint invalidates the reference.
 The private retained evaluation context preserves the comparison digest beside
-the registered resource snapshot; raw endpoint and worker binding values are
+the registered resource snapshot; raw endpoint binding values are
 not added to the public projection.
 Router does not probe out-of-band changes: withdraw the attestation when
 changing the model or runtime behind an unchanged binding. Leaving MI disabled or

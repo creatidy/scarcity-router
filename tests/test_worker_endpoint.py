@@ -23,8 +23,7 @@ from tests.worker_fixtures import (
     build_registry_with_resource,
     build_worker_report,
 )
-from scarcity_router.gateway_adapters import AdapterCall, AdapterPermanentError, ExecutionContext
-from scarcity_router.worker_bridged_adapter import WorkerBridgedAdapter
+from scarcity_router.gateway_adapters import AdapterCall
 from scarcity_router.worker_identity_store import WorkerIdentityStore
 from scarcity_router.resource_state import ResourceRegistry
 from scarcity_router.worker_protocol import SocketTransport
@@ -144,52 +143,6 @@ class EndpointTestCase(unittest.TestCase):
 
 
 class PairingEndpointTests(EndpointTestCase):
-    def test_pinned_execution_does_not_rebind_to_a_replacement_worker(self) -> None:
-        first, replacement = self.connect_worker(), self.connect_worker()
-        first_id, _ = self.pair_worker(first)
-        replacement_id, _ = self.pair_worker(replacement)
-        adapter = WorkerBridgedAdapter(self.endpoint, resource_adapter_map={RESOURCE_ID: "ollama"})
-        self.assign(RESOURCE_ID, first_id)
-        self.assertIsInstance(first.send_state_report(build_worker_report(worker_id=first_id, resource_id=RESOURCE_ID)),
-                              StateReportAckMessage)
-        self.assertEqual((first_id, "ollama"), adapter.ollama_binding(RESOURCE_ID))
-        self.assign(RESOURCE_ID, replacement_id)
-        self.assertIsInstance(replacement.send_state_report(build_worker_report(worker_id=replacement_id, resource_id=RESOURCE_ID)),
-                              StateReportAckMessage)
-        replacement_session = self.bound_session()
-        message = ExecuteMessage(request_id="chatcmpl-pinned", attempt_id="wa-pinned",
-                                 adapter_id="synthetic", deadline="2030-01-01T00:00:00.000Z", call=_worker_call())
-        with patch.object(WorkerSession, "_deliver_execute", autospec=True) as deliver:
-            with self.assertRaises(AdapterPermanentError):
-                _ = adapter.execute(message.call, ExecutionContext(
-                    request_id=message.request_id, deadline=message.deadline,
-                    expected_worker_binding=(first_id, "ollama"),
-                ))
-            deliver.assert_not_called()
-
-            def change_binding_after_lookup(resource_id: str, *, expected_worker_id: str | None = None) -> WorkerSession:
-                self.assertEqual((RESOURCE_ID, replacement_id), (resource_id, expected_worker_id))
-                with self.endpoint.publication_lock:
-                    self.assign(resource_id, first_id)
-                return replacement_session
-
-            with patch.object(self.endpoint, "session_for_resource", side_effect=change_binding_after_lookup):
-                with self.assertRaises(WorkerDispatchError) as raised:
-                    _ = self.endpoint.submit_execute_for_resource(message, RESOURCE_ID, expected_worker_id=replacement_id)
-                self.assertEqual("resource_unbound", raised.exception.code)
-            deliver.assert_not_called()
-            self.assign(RESOURCE_ID, replacement_id)
-            # Same registered owner, but the admission facts no longer match.
-            with self.assertRaises(WorkerDispatchError) as stale:
-                _ = self.endpoint.submit_execute_for_resource(
-                    message, RESOURCE_ID, expected_worker_id=replacement_id, validate_reservation=lambda: False,
-                )
-            self.assertEqual("resource_unbound", stale.exception.code)
-            deliver.assert_not_called()
-            _ = self.endpoint.submit_execute_for_resource(message, RESOURCE_ID, expected_worker_id=replacement_id)
-            deliver.assert_called_once()
-            self.assertEqual((replacement_session, message), deliver.call_args.args[:2])
-
     def test_pairing_issues_a_working_identity(self) -> None:
         worker = self.connect_worker()
         worker_id, credential = self.pair_worker(worker)

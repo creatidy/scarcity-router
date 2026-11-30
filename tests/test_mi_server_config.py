@@ -21,8 +21,6 @@ from scarcity_router.mi_server_config import load_mi_server_config
 from scarcity_router.mi_consumer import canonical, ollama_context_reference
 from scarcity_router.resource_state import ExecutionCapabilities, RegistrySnapshot, ResourceHealth, ResourceIdentity, ResourceRegistryEntry, ResourceStateSnapshot
 from scarcity_router.server_config import ServerConfiguration
-from scarcity_router.worker_bridged_adapter import WorkerBridgedAdapter
-from scarcity_router.worker_endpoint import WorkerEndpoint
 from scarcity_router.selector import canonical_instant
 from scarcity_router.server_store import ServerStore, ServerStoreError
 from scarcity_router.status import StatusCollectors
@@ -67,10 +65,10 @@ def configuration(publication: Path, public: PublicEvidence | None = None,
     }
 
 
-def ollama_public(interface: str = "/v1/chat/completions") -> PublicEvidence:
+def ollama_public(interface: str = "/v1/chat/completions", *, channel: str = "server_direct_http") -> PublicEvidence:
     public = fixture.public()
     subject = replace(fixture.SUBJECT, model_id="ollama/synthetic-model", provider_id="ollama",
-                      channel="server_direct_http", revision="synthetic-revision", interface_id=interface,
+                      channel=channel, revision="synthetic-revision", interface_id=interface,
                       interface_provider_id="ollama", interface_version="0.33.1",
                       configuration=OLLAMA_CONFIGURATION)
     claim = public.evidence.claims[0]
@@ -81,26 +79,32 @@ def ollama_public(interface: str = "/v1/chat/completions") -> PublicEvidence:
 
 
 class MIServerConfigTests(unittest.TestCase):
-    def test_raw_claim_cannot_use_chat_attestation_even_if_channel_matches(self) -> None:
+    def test_no_effort_ollama_requires_a_direct_chat_binding(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "trust.json"
             publication = Path(tmp) / "publication.json"
             resource_id = "local"
-            attested = ResourceRegistryEntry(
-                ResourceIdentity(resource_id, "server_direct_http", "ollama", "synthetic-model", "local_ungated"),
-                300, None, ExecutionCapabilities(
-                    context_limit_tokens=8192, context_evidence_runtime_version="0.33.1",
-                    context_evidence_verified_at=canonical_instant(fixture.T - fixture.DAY),
-                    context_evidence_valid_until=canonical_instant(fixture.T + fixture.DAY),
-                    context_evidence_ref=ollama_context_reference(
-                        resource_id=resource_id, model="synthetic-model", revision="synthetic-revision",
-                        physical_model_id=None, channel="server_direct_http", runtime_version="0.33.1",
-                        configuration=OLLAMA_CONFIGURATION, execution_binding=("ollama", "http://127.0.0.1:11434", "")),
-                ), None, None, "never_observed", False,
-            )
-            for interface, matches in (("/v1/chat/completions", True), ("/api/generate", False)):
-                with self.subTest(interface=interface):
-                    public = ollama_public(interface)
+            direct = ("ollama", "http://127.0.0.1:11434", "")
+            for channel, interface, execution_binding, matches in (
+                ("server_direct_http", "/v1/chat/completions", direct, True),
+                ("server_direct_http", "/api/generate", direct, False),
+                # The same IDs survive changes to the worker's loopback destination.
+                ("worker_bridged", "/v1/chat/completions", ("worker-1", "ollama"), False),
+            ):
+                with self.subTest(channel=channel, interface=interface):
+                    attested = ResourceRegistryEntry(
+                        ResourceIdentity(resource_id, channel, "ollama", "synthetic-model", "local_ungated"),
+                        300, None, ExecutionCapabilities(
+                            context_limit_tokens=8192, context_evidence_runtime_version="0.33.1",
+                            context_evidence_verified_at=canonical_instant(fixture.T - fixture.DAY),
+                            context_evidence_valid_until=canonical_instant(fixture.T + fixture.DAY),
+                            context_evidence_ref=ollama_context_reference(
+                                resource_id=resource_id, model="synthetic-model", revision="synthetic-revision",
+                                physical_model_id=None, channel=channel, runtime_version="0.33.1",
+                                configuration=OLLAMA_CONFIGURATION, execution_binding=execution_binding),
+                        ), None, None, "never_observed", False,
+                    )
+                    public = ollama_public(interface, channel=channel)
                     data, reference = fixture.encoded(public)
                     _ = publication.write_bytes(data)
                     _ = path.write_text(json.dumps(configuration(publication, public, reference)))
@@ -108,18 +112,8 @@ class MIServerConfigTests(unittest.TestCase):
                     config.consumer.load(config.publication, config.reference)
                     _, (binding,) = config.consumer.capture()
                     observed = binding.ollama_comparison_reference(
-                        attested, fixture.T, ("ollama", "http://127.0.0.1:11434", ""), None, False)
+                        attested, fixture.T, execution_binding, None, False)
                     self.assertEqual(matches, observed == attested.capabilities.context_evidence_ref)
-
-    def test_worker_reassignment_changes_ollama_binding(self) -> None:
-        owner = mock.Mock(return_value="worker-1")
-        endpoint = mock.Mock(configured_owner=owner)
-        adapter = WorkerBridgedAdapter(cast(WorkerEndpoint, endpoint), resource_adapter_map={"local": "ollama"})
-        self.assertEqual(("worker-1", "ollama"), adapter.ollama_binding("local"))
-        owner.return_value = "worker-2"
-        self.assertEqual(("worker-2", "ollama"), adapter.ollama_binding("local"))
-        owner.return_value = None
-        self.assertIsNone(adapter.ollama_binding("local"))
 
     def test_explicit_trust_configuration_and_publication_are_separate(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

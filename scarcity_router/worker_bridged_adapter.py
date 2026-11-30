@@ -168,23 +168,15 @@ class WorkerBridgedAdapter:
             deadline=v_canonical_ts(context.deadline, "worker_bridged.deadline"),
             call=call,
         )
-        expected = context.expected_worker_binding
-        if expected is not None and expected[1] != adapter_id:
-            raise AdapterPermanentError("the selected resource's local adapter binding changed")
-        pending = self._begin(message, resource_id, expected[0] if expected is not None else None,
-                              context.validate_worker_reservation)
+        pending = self._begin(message, resource_id)
         return self._await_outcome(
             call=call, context=context, pending=pending, resource_id=resource_id
         )
 
-    def _begin(self, message: ExecuteMessage, resource_id: str, expected_worker_id: str | None,
-               validate_reservation: Callable[[], bool] | None) -> PendingAttempt:
+    def _begin(self, message: ExecuteMessage, resource_id: str) -> PendingAttempt:
         """Deliver the execute message or fail with the honest error kind."""
         try:
-            if expected_worker_id is None:
-                return self._endpoint.submit_execute_for_resource(message, resource_id)
-            return self._endpoint.submit_execute_for_resource(message, resource_id, expected_worker_id=expected_worker_id,
-                                                              validate_reservation=validate_reservation)
+            return self._endpoint.submit_execute_for_resource(message, resource_id)
         except WorkerDispatchError as exc:
             if exc.code == "worker_connection_lost":
                 # The frame may have been (partially) delivered; the
@@ -390,11 +382,6 @@ class WorkerBridgedAdapter:
     def _drop_suspension(self, token: str) -> None:
         with self._suspended_lock:
             _ = self._suspended.pop(token, None)
-
-    def ollama_binding(self, resource_id: str) -> tuple[str, ...] | None:
-        adapter_id = self._resource_adapter_map.get(resource_id)
-        owner = self._endpoint.configured_owner(resource_id)
-        return (owner, adapter_id) if owner is not None and adapter_id == "ollama" else None
 
     def continuation_binding(self, resource_id: str) -> tuple[str, ...] | None:
         adapter_id = self._resource_adapter_map.get(resource_id)

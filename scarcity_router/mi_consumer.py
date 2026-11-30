@@ -84,7 +84,7 @@ class ModelBinding:
         if (not execution_binding or not self.needs_ollama_context or self.meaning != "input-allowance"
                 or identity.provider != "ollama" or identity.entitlement != "local_ungated"
                 or identity.model != subject.provider_model_id or identity.channel != subject.channel
-                or identity.channel not in {"server_direct_http", "worker_bridged"}
+                or identity.channel != "server_direct_http"
                 or subject.interface_id != _OLLAMA_CHAT or subject.interface_provider_id != "ollama"
                 or not subject.revision or not subject.configuration or not subject.interface_version
                 or "max_output_tokens" not in configuration or configuration["max_output_tokens"] != wire_limit

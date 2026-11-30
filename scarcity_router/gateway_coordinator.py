@@ -2114,7 +2114,6 @@ class GatewayApplication:
                 raise GatewayError.api("current source policy evidence is unavailable", code="state_unavailable", http_status=503) from None
             if availability_failure_codes(current_entry, reports):
                 raise GatewayError.permission("the current source remains blocked by eligibility policy", code="source_policy_blocked")
-        expected_worker_binding: tuple[str, str] | None = None
         if state.ollama_mi_applied or target.context_evidence_ref is not None:
             capabilities = current_entry.capabilities
             now_text = canonical_instant(assessed_at)
@@ -2132,9 +2131,6 @@ class GatewayApplication:
                     or target.context_evidence_verified_at is None or target.context_evidence_valid_until is None
                     or not (target.context_evidence_verified_at <= now_text < target.context_evidence_valid_until)):
                 raise GatewayError.api("the selected source context evidence changed or expired; retry with current evidence", code="context_evidence_stale", http_status=503)
-            if (ollama_attested and admitted_binding is not None and len(admitted_binding) == 2
-                    and target.resource.channel == "worker_bridged"):
-                expected_worker_binding = (admitted_binding[0], admitted_binding[1])
         state.call_fact_entry = current_entry
         state.assurance_at = assessed_at
         if strict:
@@ -2231,23 +2227,6 @@ class GatewayApplication:
             ),
             generation_params=request.generation_params or {},
         )
-        if expected_worker_binding is not None:
-            def current_worker_attestation() -> bool:
-                try:
-                    registry, _, _, adapters = self._current_authority(state.client_id)
-                    timestamp = canonical_instant(self._now())
-                    registration = next((entry for entry in registry.registry_snapshot(now=timestamp).entries
-                                         if entry.identity == target.resource), None)
-                    return (registration is not None and registration.capabilities == current_entry.capabilities
-                            and adapters.ollama_binding(target.resource) == expected_worker_binding
-                            and target.context_evidence_verified_at is not None
-                            and target.context_evidence_valid_until is not None
-                            and target.context_evidence_verified_at <= timestamp < target.context_evidence_valid_until)
-                except (GatewayError, CapacityValidationError, ValueError):
-                    return False
-
-            context = replace(context, expected_worker_binding=expected_worker_binding,
-                              validate_worker_reservation=current_worker_attestation)
         result = adapter.execute(call, context)
         # D-062: a continuation-capable channel that suspended for a
         # client tool registered the continuation through the context's

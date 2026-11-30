@@ -274,9 +274,6 @@ class ExecutionContext:
     #: nothing. ``None`` means this dispatch has no continuation surface
     #: (same bounded failure).
     register_continuation: Callable[["SuspensionHandle", str], bool] | None = None
-    # Server-only admission fact; never serialized into a worker request.
-    expected_worker_binding: tuple[str, str] | None = None
-    validate_worker_reservation: Callable[[], bool] | None = None
 
     def __post_init__(self) -> None:
         _ = v_safe_id(self.request_id, "execution_context.request_id")
@@ -555,7 +552,7 @@ class AdapterRegistry:
         return not isinstance(adapter, _ResourceBoundAdapter) or identity.resource_id in adapter.registered_resource_ids
 
     def ollama_binding(self, identity: ResourceIdentity) -> tuple[str, ...] | None:
-        if identity.provider != "ollama":
+        if identity.provider != "ollama" or identity.channel != "server_direct_http":
             return None
         adapter = self.resolve(identity.channel)
         return adapter.ollama_binding(identity.resource_id) if isinstance(adapter, _OllamaBindingAdapter) else None

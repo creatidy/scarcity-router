@@ -349,9 +349,6 @@ class WorkerSession:
         written after being sent (the worker MAY have received it --
         ambiguous).
         """
-        return self._deliver_execute(message, self._reserve_execute(message))
-
-    def _reserve_execute(self, message: ExecuteMessage) -> PendingAttempt:
         with self._endpoint._lock:  # pyright: ignore[reportPrivateUsage] - same-program endpoint seam
             if self._state.closed:
                 raise WorkerDispatchError(
@@ -374,9 +371,6 @@ class WorkerSession:
                 )
             attempt = PendingAttempt(message.attempt_id)
             self._state.pending[message.attempt_id] = attempt
-            return attempt
-
-    def _deliver_execute(self, message: ExecuteMessage, attempt: PendingAttempt) -> PendingAttempt:
         try:
             self._state.writer.write_message(message.to_payload())
         except (OSError, WorkerProtocolError) as exc:
@@ -1064,7 +1058,7 @@ class WorkerEndpoint:
         with self._lock:
             self._sessions[id(session)] = session
 
-    def session_for_resource(self, resource_id: str, *, expected_worker_id: str | None = None) -> WorkerSession:
+    def session_for_resource(self, resource_id: str) -> WorkerSession:
         """The one session that may execute ``resource_id`` — the CONFIGURED
         owner's live authenticated session, with the owner's own valid
         report as availability evidence.
@@ -1076,8 +1070,6 @@ class WorkerEndpoint:
         never a route to another worker.
         """
         configured = self.configured_owner(resource_id)
-        if expected_worker_id is not None and configured != expected_worker_id:
-            raise WorkerDispatchError("resource_unbound", "the selected resource's worker binding changed")
         if configured is None:
             raise WorkerDispatchError(
                 "resource_unbound",
@@ -1164,23 +1156,10 @@ class WorkerEndpoint:
         with self._lock:
             self._last_connected_at[worker_id] = stamp.replace("+00:00", "Z")
 
-    def submit_execute_for_resource(self, message: ExecuteMessage, resource_id: str, *,
-                                    expected_worker_id: str | None = None,
-                                    validate_reservation: Callable[[], bool] | None = None) -> PendingAttempt:
+    def submit_execute_for_resource(self, message: ExecuteMessage, resource_id: str) -> PendingAttempt:
         """Route one execute message to the session bound to ``resource_id``."""
-        session = self.session_for_resource(resource_id, expected_worker_id=expected_worker_id)
-        if expected_worker_id is None:
-            return session.submit_execute(message)
-        # Configuration writes share publication_lock. Do not hold it across
-        # transport I/O: reservation is the dispatch linearization point.
-        with self.publication_lock:
-            if (self.configured_owner(resource_id) != expected_worker_id
-                    or session.worker_id != expected_worker_id):
-                raise WorkerDispatchError("resource_unbound", "the selected resource's worker binding changed")
-            if validate_reservation is not None and not validate_reservation():
-                raise WorkerDispatchError("resource_unbound", "the selected resource's context evidence changed")
-            attempt = session._reserve_execute(message)  # pyright: ignore[reportPrivateUsage] - same-program endpoint seam
-        return session._deliver_execute(message, attempt)  # pyright: ignore[reportPrivateUsage] - same-program endpoint seam
+        session = self.session_for_resource(resource_id)
+        return session.submit_execute(message)
 
     def continuation_capable_resource_ids(
         self, resource_ids: "Iterable[str]"
