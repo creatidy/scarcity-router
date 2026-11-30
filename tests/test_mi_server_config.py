@@ -11,13 +11,16 @@ import unittest
 from dataclasses import asdict, replace
 from decimal import Decimal
 from pathlib import Path
-from typing import cast, override
+from typing import Callable, cast, override
 from unittest import mock
 
 from scarcity_router.control_api import ControlPlane, GenerationTester
 from scarcity_router.mi_server_config import load_mi_server_config
 from scarcity_router.mi_consumer import canonical, ollama_context_reference
 from scarcity_router.resource_state import ExecutionCapabilities, ResourceHealth, ResourceIdentity, ResourceRegistryEntry, ResourceStateSnapshot
+from scarcity_router.server_config import ServerConfiguration
+from scarcity_router.worker_bridged_adapter import WorkerBridgedAdapter
+from scarcity_router.worker_endpoint import WorkerEndpoint
 from scarcity_router.selector import canonical_instant
 from scarcity_router.server_store import ServerStore, ServerStoreError
 from scarcity_router.status import StatusCollectors
@@ -87,7 +90,7 @@ class MIServerConfigTests(unittest.TestCase):
                     context_evidence_ref=ollama_context_reference(
                         resource_id=resource_id, model="synthetic-model", revision="synthetic-revision",
                         physical_model_id=None, channel="server_direct_http", runtime_version="0.33.1",
-                        configuration=(("context", "8192"),)),
+                        configuration=(("context", "8192"),), execution_binding=("ollama", "http://127.0.0.1:11434", "")),
                 ), None, None, "never_observed", False,
             )
             for interface, matches in (("/v1/chat/completions", True), ("/api/generate", False)):
@@ -99,7 +102,18 @@ class MIServerConfigTests(unittest.TestCase):
                     config = load_mi_server_config(path)
                     config.consumer.load(config.publication, config.reference)
                     _, (binding,) = config.consumer.capture()
-                    self.assertEqual(matches, binding.matches_ollama_resource(attested, fixture.T))
+                    self.assertEqual(matches, binding.matches_ollama_resource(
+                        attested, fixture.T, ("ollama", "http://127.0.0.1:11434", "")))
+
+    def test_worker_reassignment_changes_ollama_binding(self) -> None:
+        owner = mock.Mock(return_value="worker-1")
+        endpoint = mock.Mock(configured_owner=owner)
+        adapter = WorkerBridgedAdapter(cast(WorkerEndpoint, endpoint), resource_adapter_map={"local": "ollama"})
+        self.assertEqual(("worker-1", "ollama"), adapter.ollama_binding("local"))
+        owner.return_value = "worker-2"
+        self.assertEqual(("worker-2", "ollama"), adapter.ollama_binding("local"))
+        owner.return_value = None
+        self.assertIsNone(adapter.ollama_binding("local"))
 
     def test_explicit_trust_configuration_and_publication_are_separate(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -260,7 +274,7 @@ class OllamaMIHTTPTests(ServerHarness):
                     "context_evidence_ref": ollama_context_reference(
                         resource_id=attested_id or resource_id, model="synthetic-model", revision=revision,
                         physical_model_id=None, channel="server_direct_http", runtime_version="0.33.1",
-                        configuration=(("context", context),)),
+                        configuration=(("context", context),), execution_binding=("ollama", "http://127.0.0.1:11434", "")),
                     "context_evidence_runtime_version": "0.33.1",
                     "context_evidence_verified_at": canonical_instant(fixture.T - fixture.DAY),
                     "context_evidence_valid_until": canonical_instant(fixture.T + fixture.DAY),
@@ -316,6 +330,22 @@ class OllamaMIHTTPTests(ServerHarness):
                 invalid = select(1)
                 self.assertIsNone(cast(dict[str, object], invalid["decision"])["selected"])
                 self.assertNotIn("public input 4096 tokens", canonical(invalid["decision"]).decode())
+
+        self.plane.service_remove_resource("matching")
+        register("matching")
+        self.assertIsNotNone(cast(dict[str, object], select(1)["decision"])["selected"])
+        baseline = self.plane.configuration
+        save = cast(Callable[[ServerConfiguration], None], getattr(self.plane, "_save_config"))
+        save(replace(baseline, providers=tuple(
+            replace(provider, base_url="http://127.0.0.1:11435") for provider in baseline.providers
+        )))
+        matching = self.plane.configuration.resource_by_id("matching")
+        assert matching is not None
+        self.plane.apply_resource_observation(ResourceStateSnapshot(
+            schema_version=1, identity=matching.registration.identity,
+            observed_at=canonical_instant(fixture.T), health=ResourceHealth(status="ok"),
+        ))
+        self.assertIsNone(cast(dict[str, object], select(1)["decision"])["selected"])
 
 
 class MIServerHTTPTests(ServerHarness):

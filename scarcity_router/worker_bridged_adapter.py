@@ -383,6 +383,11 @@ class WorkerBridgedAdapter:
         with self._suspended_lock:
             _ = self._suspended.pop(token, None)
 
+    def ollama_binding(self, resource_id: str) -> tuple[str, ...] | None:
+        adapter_id = self._resource_adapter_map.get(resource_id)
+        owner = self._endpoint.configured_owner(resource_id)
+        return (owner, adapter_id) if owner is not None and adapter_id == "ollama" else None
+
     def continuation_binding(self, resource_id: str) -> tuple[str, ...] | None:
         adapter_id = self._resource_adapter_map.get(resource_id)
         owner = self._endpoint.configured_owner(resource_id)

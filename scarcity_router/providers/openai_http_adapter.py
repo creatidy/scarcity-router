@@ -252,6 +252,12 @@ class OpenAICompatibleHttpAdapter:
     adapter_version: str = ADAPTER_VERSION
     _socket_timeout: float
 
+    def ollama_binding(self, resource_id: str) -> tuple[str, ...] | None:
+        binding = self._bindings.get(resource_id)
+        if binding is None or binding.preset.preset_id != "ollama" or binding.credential is not None:
+            return None
+        return (binding.preset.preset_id, binding.origin.origin, binding.wire_model or "")
+
     def __init__(
         self,
         bindings: Mapping[str, ResourceBinding] | None = None,

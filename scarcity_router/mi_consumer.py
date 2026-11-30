@@ -45,13 +45,15 @@ def canonical(value: object) -> bytes:
 
 def ollama_context_reference(*, resource_id: str, model: str, revision: str,
                              physical_model_id: str | None, channel: str,
-                             runtime_version: str, configuration: tuple[tuple[str, str | None], ...]) -> str:
+                             runtime_version: str, configuration: tuple[tuple[str, str | None], ...],
+                             execution_binding: tuple[str, ...]) -> str:
     """Reference for independently verified local chat facts, not the MI cut digest."""
     facts = canonical({
         "resource_id": resource_id, "provider": "ollama", "model": model,
         "revision": revision, "physical_model_id": physical_model_id, "channel": channel,
         "interface_id": _OLLAMA_CHAT, "runtime_version": runtime_version,
         "configuration": dict(configuration),
+        "execution_binding": execution_binding,
     })
     return "omictx1:" + base64.b32encode(hashlib.sha256(facts).digest()).decode("ascii").rstrip("=").lower()
 
@@ -72,10 +74,11 @@ class ModelBinding:
                 and self.subject.configuration is not None
                 and dict(self.subject.configuration).get("reasoning_effort") is None)
 
-    def matches_ollama_resource(self, entry: ResourceRegistryEntry, at: datetime) -> bool:
+    def matches_ollama_resource(self, entry: ResourceRegistryEntry, at: datetime,
+                                execution_binding: tuple[str, ...] | None) -> bool:
         subject = self.subject
         identity, caps = entry.identity, entry.capabilities
-        if (not self.needs_ollama_context or self.meaning != "input-allowance"
+        if (not execution_binding or not self.needs_ollama_context or self.meaning != "input-allowance"
                 or identity.provider != "ollama" or identity.entitlement != "local_ungated"
                 or identity.model != subject.provider_model_id or identity.channel != subject.channel
                 or identity.channel not in {"server_direct_http", "worker_bridged"}
@@ -91,6 +94,7 @@ class ModelBinding:
             resource_id=identity.resource_id, model=identity.model, revision=subject.revision,
             physical_model_id=subject.physical_model_id, channel=identity.channel,
             runtime_version=subject.interface_version, configuration=subject.configuration,
+            execution_binding=execution_binding,
         )
 
     def matches(self, entry: ModelCatalogEntry, scope: Applicability, *, ollama_context: bool = False) -> bool:

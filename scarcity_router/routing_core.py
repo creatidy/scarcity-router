@@ -2500,6 +2500,7 @@ class RouteRequest:
     mi_blocked: frozenset[ModelIdentity] = frozenset()
     mi_channels: tuple[tuple[ModelIdentity, str | None], ...] = ()
     mi_resources: tuple[tuple[ModelIdentity, frozenset[str]], ...] = ()
+    ollama_bindings: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     def __post_init__(self) -> None:
         _ = _v_instance_of(self.catalog, ModelCatalog, "route_request.catalog")
@@ -3011,12 +3012,14 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
     mi = request.mi_admission
     assert mi is not None
     cut, bindings = mi.captured
+    execution_bindings = dict(request.ollama_bindings)
     resources = (*request.mi_resources, *(
         (binding.identity, frozenset(
             entry.identity.resource_id for entry in request.registry_snapshot.entries
             if not request.request.requires_reasoning_controls
             and binding.identity in _bind_identities(entry, request.catalog)
-            and binding.matches_ollama_resource(entry, request.evaluated_at)
+            and binding.matches_ollama_resource(entry, request.evaluated_at,
+                                                execution_bindings.get(entry.identity.resource_id))
         )) for binding in bindings if cut is not None and binding.needs_ollama_context
     ))
     request = replace(request, mi_resources=resources)

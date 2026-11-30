@@ -1841,6 +1841,10 @@ class GatewayApplication:
             raise GatewayError.api("MI evidence state unavailable; reload the trusted publication", code="state_unavailable", http_status=503) from None
         try:
             state.strict_no_payg = client_grant.strict_no_payg
+            state.ollama_bindings = {
+                entry.identity.resource_id: facts for entry in registry_snapshot.entries
+                if (facts := adapters.ollama_binding(entry.identity)) is not None
+            } if mi_admission is not None else {}
             request_obj = RouteRequest(
                 catalog=self.catalog,
                 profiles=self.profiles,
@@ -1863,6 +1867,7 @@ class GatewayApplication:
                 available_adapter_resource_ids=(frozenset(entry.identity.resource_id for entry in registry_snapshot.entries
                     if adapters.supports_resource(entry.identity)) if current else None),
                 mi_admission=mi_admission,
+                ollama_bindings=tuple(state.ollama_bindings.items()),
             )
         except (CapacityValidationError, SelectionContractError, ValueError):
             raise GatewayError.api(
@@ -2103,7 +2108,10 @@ class GatewayApplication:
         if target.context_evidence_ref is not None:
             capabilities = current_entry.capabilities
             now_text = canonical_instant(assessed_at)
-            if (capabilities.context_evidence_ref != target.context_evidence_ref
+            admitted_binding = state.ollama_bindings.get(target.resource.resource_id)
+            if ((admitted_binding is not None and target.context_evidence_ref.startswith("omictx1:")
+                 and current_adapters.ollama_binding(current_entry.identity) != admitted_binding)
+                    or capabilities.context_evidence_ref != target.context_evidence_ref
                     or capabilities.context_evidence_runtime_version != target.context_evidence_runtime_version
                     or capabilities.context_evidence_verified_at != target.context_evidence_verified_at
                     or capabilities.context_evidence_valid_until != target.context_evidence_valid_until
@@ -2359,6 +2367,7 @@ class _LifecycleState:
         "limit_notes",
         "normalized_output_limit",
         "flow_notes",
+        "ollama_bindings",
     )
 
     def __init__(self, *, request_id: str, client_id: str, started_at: str) -> None:
@@ -2390,6 +2399,7 @@ class _LifecycleState:
         #: codes): ``suspended_for_client_tool``,
         #: ``continuation_resumed``, ``continuation_unavailable``.
         self.flow_notes: tuple[str, ...] = ()
+        self.ollama_bindings: dict[str, tuple[str, ...]] = {}
 
 
 def _request_id(factory: RequestFactory | None) -> str:

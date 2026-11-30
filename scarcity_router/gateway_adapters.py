@@ -500,6 +500,11 @@ class _ResourceBoundAdapter(Protocol):
     def registered_resource_ids(self) -> tuple[str, ...]: ...
 
 
+@runtime_checkable
+class _OllamaBindingAdapter(Protocol):
+    def ollama_binding(self, resource_id: str) -> tuple[str, ...] | None: ...
+
+
 class AdapterRegistry:
     """Channel-keyed adapter registry (one adapter per execution channel).
 
@@ -545,6 +550,12 @@ class AdapterRegistry:
             return False
         # Generic adapters serve their entire channel; bound adapters own exact IDs.
         return not isinstance(adapter, _ResourceBoundAdapter) or identity.resource_id in adapter.registered_resource_ids
+
+    def ollama_binding(self, identity: ResourceIdentity) -> tuple[str, ...] | None:
+        if identity.provider != "ollama":
+            return None
+        adapter = self.resolve(identity.channel)
+        return adapter.ollama_binding(identity.resource_id) if isinstance(adapter, _OllamaBindingAdapter) else None
 
 
 class AdapterPermanentError(Exception):

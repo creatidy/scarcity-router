@@ -1553,6 +1553,8 @@ class ControlPlane:
             continuation_capable_resource_ids=continuation_capable,
             execution_assurances=execution_assurances(snapshot.entries, application.adapters, grant.strict_no_payg),
             mi_admission=self._mi_server.admission(evaluated_at) if self._mi_server is not None else None,
+            ollama_bindings=tuple((entry.identity.resource_id, facts) for entry in snapshot.entries
+                                  if (facts := application.adapters.ollama_binding(entry.identity)) is not None),
             available_adapter_resource_ids=frozenset(
                 entry.identity.resource_id for entry in snapshot.entries
                 if application.adapters.supports_resource(entry.identity)
