@@ -1905,6 +1905,23 @@ class GatewayApplication:
             )
             _ = self._retain_mi(admission.mi_use, state.request_id, state.client_id)
             if not admission.approved:
+                if (admission.reason_codes == ("admission_rejected", "resource_blocked")
+                        and admission.mi_request_scope_mismatch):
+                    entry = next((item for item in registry_snapshot.entries
+                                  if item.identity.resource_id == resolved.pinned_target.resource_id), None)
+                    effective = _effective_authorization(
+                        request_obj.admin_constraints, request_obj.client_authorization, request_obj.routing_profile,
+                    )
+                    auth_codes = (() if entry is None else _authorization_failure_codes(
+                        entry, effective, execution_assurances=request_obj.execution_assurances,
+                        assessed_at=request_obj.evaluated_at,
+                    ))
+                    if entry is not None and not auth_codes:
+                        raise GatewayError.invalid_request(
+                            "the pinned Ollama input-limit evidence does not cover these output or streaming settings; "
+                            + "use the attested settings or request a fresh selection",
+                            code="mi_request_scope_mismatch",
+                        )
                 raise _admission_rejection(admission, retained_requirements=request.execution_requirements is not None)
             assert admission.target is not None
             state.decision_id = admission.bound_decision_id

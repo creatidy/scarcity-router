@@ -74,34 +74,59 @@ class ModelBinding:
                 and self.subject.configuration is not None
                 and dict(self.subject.configuration).get("reasoning_effort") is None)
 
-    def ollama_comparison_reference(self, entry: ResourceRegistryEntry, at: datetime,
-                                    execution_binding: tuple[str, ...] | None,
-                                    requested_output_tokens: int | None, stream: bool) -> str | None:
+    def _ollama_attested_request(self, entry: ResourceRegistryEntry, at: datetime,
+                                 execution_binding: tuple[str, ...] | None
+                                 ) -> tuple[str, int | None, bool] | None:
         subject = self.subject
         identity, caps = entry.identity, entry.capabilities
         configuration = dict(subject.configuration or ())
-        wire_limit = None if requested_output_tokens is None else str(requested_output_tokens)
+        raw_limit = configuration.get("max_output_tokens")
+        if raw_limit is None:
+            expected_limit = None
+        elif raw_limit.isascii() and raw_limit.isdecimal():
+            expected_limit = int(raw_limit)
+        else:
+            return None
+        raw_stream = configuration.get("stream")
+        if raw_stream not in {"true", "false"}:
+            return None
+        expected_stream = raw_stream == "true"
         if (not execution_binding or not self.needs_ollama_context or self.meaning != "input-allowance"
                 or identity.provider != "ollama" or identity.entitlement != "local_ungated"
                 or identity.model != subject.provider_model_id or identity.channel != subject.channel
                 or identity.channel != "server_direct_http"
                 or subject.interface_id != _OLLAMA_CHAT or subject.interface_provider_id != "ollama"
                 or not subject.revision or not subject.configuration or not subject.interface_version
-                or "max_output_tokens" not in configuration or configuration["max_output_tokens"] != wire_limit
-                or configuration.get("stream") != ("true" if stream else "false")
-                or (wire_limit is not None and caps.output_limit_control is not True)
+                or "max_output_tokens" not in configuration
+                or (expected_limit is not None and caps.output_limit_control is not True)
                 or caps.context_evidence_runtime_version != subject.interface_version
                 or caps.context_limit_tokens is None or caps.context_evidence_verified_at is None
                 or caps.context_evidence_valid_until is None
                 or not datetime.fromisoformat(caps.context_evidence_verified_at) <= at
                 < datetime.fromisoformat(caps.context_evidence_valid_until)):
             return None
-        return ollama_context_reference(
+        reference = ollama_context_reference(
             resource_id=identity.resource_id, model=identity.model, revision=subject.revision,
             physical_model_id=subject.physical_model_id, channel=identity.channel,
             runtime_version=subject.interface_version, configuration=subject.configuration,
             execution_binding=execution_binding,
         )
+        return reference, expected_limit, expected_stream
+
+    def ollama_comparison_reference(self, entry: ResourceRegistryEntry, at: datetime,
+                                    execution_binding: tuple[str, ...] | None,
+                                    requested_output_tokens: int | None, stream: bool) -> str | None:
+        attested = self._ollama_attested_request(entry, at, execution_binding)
+        if attested is None or attested[1:] != (requested_output_tokens, stream):
+            return None
+        return attested[0]
+
+    def ollama_request_shape_mismatch(self, entry: ResourceRegistryEntry, at: datetime,
+                                     execution_binding: tuple[str, ...] | None,
+                                     requested_output_tokens: int | None, stream: bool) -> bool:
+        attested = self._ollama_attested_request(entry, at, execution_binding)
+        return (attested is not None and attested[0] == entry.capabilities.context_evidence_ref
+                and attested[1:] != (requested_output_tokens, stream))
 
     def matches(self, entry: ModelCatalogEntry, scope: Applicability, *, ollama_context: bool = False) -> bool:
         configuration = self.subject.configuration

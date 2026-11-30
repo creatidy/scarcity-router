@@ -937,8 +937,8 @@ the envelope rather than discard that optional receipt. Selection continues to u
 ability to configure this Router-owned policy.
 
 **Local Ollama without declared effort (#274).** For a local/ungated Ollama
-chat resource on `server_direct_http`, an input-allowance binding may omit `reasoning_effort` or
-represent it as null. Neither represents the literal string `none` or matches
+chat resource on `server_direct_http`, an input-allowance binding may omit
+`reasoning_effort` or represent it as null. Neither represents the literal string `none` or matches
 a declared effort. The binding still needs an exact subject, model revision,
 Router channel, Ollama interface/version, and a nonempty effective configuration.
 Scope, subject and claim must agree. A raw `/api/generate` allowance does not
@@ -962,8 +962,9 @@ opting in. In the existing administrator-owned capability registration, set
 `scarcity_router.mi_consumer` using the **local** resource ID, model, artifact
 revision, physical model ID (if applicable), channel, Ollama runtime version
 and exact configuration pairs. For `execution_binding`, pass `("ollama", origin,
-wire_model)` (use the canonical `ProviderOrigin.origin` and an empty wire model
-for the normal configured model tag). Set `context_evidence_runtime_version`,
+wire_model, "/v1/chat/completions")` (use the canonical `ProviderOrigin.origin`
+and an empty wire model for the normal configured model tag). Custom presets with
+the same ID but a different `TranslationPolicy` cannot use this attestation. Set `context_evidence_runtime_version`,
 `context_evidence_verified_at` and `context_evidence_valid_until` to the
 independently attested version and window. Do not copy the publication's values
 to generate the local reference without verifying them. Each matching resource
@@ -976,6 +977,12 @@ not added to the public projection.
 Router does not probe out-of-band changes: withdraw the attestation when
 changing the model or runtime behind an unchanged binding. Leaving MI disabled or
 the identity unbound still uses ordinary Router policy.
+
+A pinned request whose valid Ollama input-limit attestation covers a different
+output reservation or stream mode fails closed with HTTP 400
+`mi_request_scope_mismatch` and directs the client to restore the attested
+settings or request a fresh selection. A genuine authorization denial retains
+the normal 403 response.
 
 **Actual source investigation, 2026-10-26T22:59:29Z:** the existing MI adapter at the
 accepted pin successfully fetched all three original models.dev files at

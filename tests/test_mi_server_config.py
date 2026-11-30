@@ -86,7 +86,7 @@ class MIServerConfigTests(unittest.TestCase):
             path = Path(tmp) / "trust.json"
             publication = Path(tmp) / "publication.json"
             resource_id = "local"
-            direct = ("ollama", "http://127.0.0.1:11434", "")
+            direct = ("ollama", "http://127.0.0.1:11434", "", "/v1/chat/completions")
             for channel, interface, execution_binding, matches in (
                 ("server_direct_http", "/v1/chat/completions", direct, True),
                 ("server_direct_http", "/api/generate", direct, False),
@@ -282,7 +282,7 @@ class OllamaMIHTTPTests(ServerHarness):
                         resource_id=attested_id or resource_id, model=model, revision=revision,
                         physical_model_id=None, channel="server_direct_http", runtime_version="0.33.1",
                         configuration=(("context", context), *OLLAMA_CONFIGURATION[1:]),
-                        execution_binding=("ollama", "http://127.0.0.1:11434", "")),
+                        execution_binding=("ollama", "http://127.0.0.1:11434", "", "/v1/chat/completions")),
                     "context_evidence_runtime_version": "0.33.1",
                     "context_evidence_verified_at": canonical_instant(fixture.T - fixture.DAY),
                     "context_evidence_valid_until": canonical_instant(fixture.T + fixture.DAY),
@@ -349,6 +349,29 @@ class OllamaMIHTTPTests(ServerHarness):
         }}
         baseline_execution = application.select_executable(client_id=self.client_id, document={**executable, "binding": {}})
         self.assertIsNotNone(baseline_execution["execution"])
+        executable_target = cast(dict[str, object], baseline_execution["execution"])
+        pinned_model = cast(str, executable_target["model"])
+        for options in ({"max_completion_tokens": 32}, {"stream": True}):
+            with self.subTest(pinned_options=options), self.assertRaises(GatewayError) as mismatch:
+                _ = application.execute(client_id=self.client_id, request=parse_chat_completion_request({
+                    "model": pinned_model, "messages": [{"role": "user", "content": "test"}], **options,
+                }))
+            self.assertEqual((400, "mi_request_scope_mismatch"),
+                             (mismatch.exception.http_status, mismatch.exception.code))
+
+        from scarcity_router.routing_core import ClientAuthorization
+        original_authorizations = application.client_authorizations
+        application.client_authorizations = {self.client_id: ClientAuthorization(blocked_resource_ids=("matching",))}
+        try:
+            with self.assertRaises(GatewayError) as denied:
+                _ = application.execute(client_id=self.client_id, request=parse_chat_completion_request({
+                    "model": pinned_model, "messages": [{"role": "user", "content": "test"}],
+                    "max_completion_tokens": 32,
+                }))
+            self.assertEqual((403, "unauthorized_target"), (denied.exception.http_status, denied.exception.code))
+        finally:
+            application.client_authorizations = original_authorizations
+
         changed_execution = application.select_executable(client_id=self.client_id, document={
             **executable, "binding": {"maximum_output_tokens": 32},
         })
@@ -374,7 +397,7 @@ class OllamaMIHTTPTests(ServerHarness):
             catalog=application.catalog, profiles=TaskProfileCatalog((profile,)), registry_snapshot=snapshot,
             policy=neutral_selector_policy(), evaluated_at=fixture.T, compatibility_cells=application.compatibility_cells,
             mi_admission=load_mi_server_config(self.data_dir / "trust.json").activate(self.plane.store).admission(fixture.T),
-            ollama_bindings=(("matching", ("ollama", "http://127.0.0.1:11434", "")),),
+            ollama_bindings=(("matching", ("ollama", "http://127.0.0.1:11434", "", "/v1/chat/completions")),),
         )
         ordinary_chat = route_request(typed)
         assert ordinary_chat.target is not None

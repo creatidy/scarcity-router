@@ -106,7 +106,7 @@ from .openai_http_core import (
     provider_error_note,
     safe_diagnostic_token,
 )
-from .openai_http_presets import ProviderPreset
+from .openai_http_presets import OLLAMA_PRESET, ProviderPreset
 
 #: Router-loop protection marker (D-044, docs/execution-surface.md): the
 #: same header the gateway server refuses on ingress. Outbound adapter
@@ -254,9 +254,12 @@ class OpenAICompatibleHttpAdapter:
 
     def ollama_binding(self, resource_id: str) -> tuple[str, ...] | None:
         binding = self._bindings.get(resource_id)
-        if binding is None or binding.preset.preset_id != "ollama" or binding.credential is not None:
+        if (binding is None or binding.preset.preset_id != "ollama"
+                or binding.preset.provider != "ollama" or binding.preset.policy != OLLAMA_PRESET.policy
+                or binding.credential is not None):
             return None
-        return (binding.preset.preset_id, binding.origin.origin, binding.wire_model or "")
+        return (binding.preset.preset_id, binding.origin.origin, binding.wire_model or "",
+                binding.preset.policy.endpoint_path)
 
     def __init__(
         self,
