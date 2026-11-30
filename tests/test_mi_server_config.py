@@ -81,6 +81,59 @@ def ollama_public(interface: str = "/v1/chat/completions", *, channel: str = "se
 
 
 class MIServerConfigTests(unittest.TestCase):
+    def test_partial_mi_gate_refusal_keeps_the_authorized_exact_pin(self) -> None:
+        from scarcity_router.observer_contract import project_route_decision
+        from scarcity_router.routing_core import public_route_document
+        from tests.test_mi_admission import ActiveMIAdmissionTests
+
+        request, admission = ActiveMIAdmissionTests().world(channel="server_direct_http")
+        maximum, medium = (entry.identity for entry in request.catalog.entries[:2])
+        pin = PinnedTarget("openai-sub", maximum)
+        request = replace(request, candidate_identities=(maximum, medium),
+                          request=RequestBinding(pinned_target=pin))
+        self.assertIsNotNone(route_request(request).target)
+        active = replace(request, mi_admission=admission)
+        denied = route_request(active)
+        self.assertIsNone(denied.target)
+        self.assertNotIn(pin.resource_id, {item.resource_id for item in denied.target_exclusions})
+        self.assertTrue(denied.mi_participated)
+        projected = project_route_decision(public_route_document(denied, active), mi_blocked=denied.observer_mi_blocked)
+        self.assertEqual(maximum.to_dict(), projected["model"])
+        self.assertEqual({"code": "resource_blocked", "stage": "authorization"}, projected["reason"])
+
+        restricted = replace(active, admin_constraints=replace(active.admin_constraints, blocked_resource_ids=(pin.resource_id,)))
+        denied = route_request(restricted)
+        projected = project_route_decision(public_route_document(denied, restricted), mi_blocked=denied.observer_mi_blocked)
+        self.assertIsNone(projected["model"])
+        self.assertFalse(denied.mi_participated)
+
+    def test_selector_output_refusal_preserves_cap_or_floor(self) -> None:
+        from scarcity_router.observer_contract import project_route_decision
+        from scarcity_router.routing_core import public_route_document
+        from tests.test_mi_admission import ActiveMIAdmissionTests
+
+        request, admission = ActiveMIAdmissionTests().world(amount=32, meaning="output-allowance")
+        registry = replace(request.registry_snapshot, entries=tuple(
+            replace(entry, capabilities=replace(entry.capabilities, output_limit_tokens=256, output_limit_control=True))
+            for entry in request.registry_snapshot.entries
+        ))
+        request = replace(request, registry_snapshot=registry)
+        identity = request.catalog.entries[0].identity
+        for field in ("maximum_output_tokens", "minimum_output_tokens"):
+            with self.subTest(field=field):
+                cap = 33 if field == "maximum_output_tokens" else None
+                minimum = 33 if field == "minimum_output_tokens" else None
+                route = replace(request, candidate_identities=(identity,), mi_admission=admission,
+                    request=RequestBinding(maximum_output_tokens=cap),
+                    task_requirement=TaskRequirement("L2", CapabilityMinima(), hard_constraints=HardConstraints(minimum_output_tokens=minimum)))
+                refused = route_request(route)
+                self.assertIsNone(refused.target)
+                projected = project_route_decision(public_route_document(refused, route),
+                                                  output_floor_from_cap=refused.observer_output_floor_from_cap)
+                reason = cast(dict[str, str], projected["reason"])
+                self.assertEqual(("hard_constraint", field, "33", "32"),
+                                 tuple(reason[key] for key in ("stage", "constraint", "required_value", "actual_value")))
+
     def test_mi_on_a_nonmatching_variant_does_not_count_as_use(self) -> None:
         from tests.test_mi_admission import ActiveMIAdmissionTests
 

@@ -1319,6 +1319,8 @@ class ControlPlane:
         try:
             projection = project_route_decision(result["route"], gate_exclusions=decision.observer_gate_exclusions,
                                                 candidate_identities=decision.observer_candidate_identities,
+                                                mi_blocked=decision.observer_mi_blocked,
+                                                output_floor_from_cap=decision.observer_output_floor_from_cap,
                                                 token_refusals=decision.observer_token_refusals)
             decision_id = cast(str, projection["decision_id"])
             # The producer has already verified and retained the MI receipt.

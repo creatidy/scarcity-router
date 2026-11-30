@@ -1729,7 +1729,7 @@ def _evaluate_resource(
     available_adapter_resource_ids: frozenset[str] | None = None,
     mi_blocked: frozenset[ModelIdentity] | None = None,
     mi_effort_required: frozenset[ModelIdentity] | None = None,
-    on_mi_exclusion: Callable[[ResourceIdentity, tuple[ModelIdentity, ...]], None] | None = None,
+    on_mi_check: Callable[[ResourceIdentity, tuple[ModelIdentity, ...], bool], None] | None = None,
     mi_baseline: ModelCatalog | None = None,
 ) -> _ResourceGate:
     """Run the frozen gate pipeline for one resource.
@@ -1773,8 +1773,8 @@ def _evaluate_resource(
             promotion_sources=promotion_sources,
         )
     mi_usable = tuple(identity for identity in bound if identity not in (mi_blocked or ()))
-    if on_mi_exclusion is not None and mi_usable != bound:
-        on_mi_exclusion(entry.identity, tuple(identity for identity in bound if identity not in mi_usable))
+    if on_mi_check is not None and mi_usable != bound:
+        on_mi_check(entry.identity, tuple(identity for identity in bound if identity not in mi_usable), True)
     if not mi_usable:
         return _ResourceGate(
             entry=entry, bound_identities=bound, qualified=False,
@@ -1831,13 +1831,13 @@ def _evaluate_resource(
         configured_reasoning_required=configured_reasoning_required,
         output_checks=output_checks,
     )
-    if mi_baseline is not None and on_mi_exclusion is not None:
+    if mi_baseline is not None and on_mi_check is not None:
         old_limit, _ = _request_output_context(request, entry, mi_baseline)
         new_limit, resolved = output_context
         if (resolved and new_limit is not None and old_limit is not None and new_limit < old_limit
                 and any(check[4] for check in output_checks)):
             variant = request.pinned_target.model.variant if request.pinned_target is not None else request.explicit_variant or entry.identity.variant
-            on_mi_exclusion(entry.identity, tuple(item for item in bound if item.variant == variant))
+            on_mi_check(entry.identity, tuple(item for item in bound if item.variant == variant), False)
     if compatibility_codes:
         token_refusals = [(code, constraint, required, actual) for constraint, code, required, actual, _ in output_checks
                           if code == "output_limit_insufficient" and actual is not None]
@@ -2246,6 +2246,8 @@ class RouteDecision:
     observer_gate_exclusions: tuple[tuple[str, ModelIdentity], ...] = field(default=(), compare=False, repr=False)
     observer_token_refusals: tuple[tuple[str, str, str, int, int], ...] = field(default=(), compare=False, repr=False)
     observer_candidate_identities: frozenset[ModelIdentity] | None = field(default=None, compare=False, repr=False)
+    observer_mi_blocked: frozenset[ModelIdentity] = field(default=frozenset(), compare=False, repr=False)
+    observer_output_floor_from_cap: bool = field(default=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         _ = _v_int(
@@ -3231,6 +3233,7 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
     has_required_identity = any(value is not None for value in (hard.required_provider, hard.required_model, hard.required_variant))
 
     mi_exclusions: set[tuple[str, ModelIdentity]] = set()
+    mi_blocked: set[ModelIdentity] = set()
 
     def matches_required_identity(identity: ModelIdentity) -> bool:
         return ((hard.required_provider is None or identity.provider == hard.required_provider)
@@ -3245,13 +3248,16 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
                 and matches_required_identity(identity)
                 and (request.candidate_identities is None or identity in request.candidate_identities))
 
-    def observe_mi_exclusion(resource: ResourceIdentity, identities: tuple[ModelIdentity, ...]) -> None:
+    def observe_mi_check(resource: ResourceIdentity, identities: tuple[ModelIdentity, ...], blocked: bool) -> None:
         nonlocal mi_participated
         if before_mi_request is None:
             return
         previous = _mi_resource_blocks(before_mi_request, resource)
-        mi_exclusions.update((resource.resource_id, identity) for identity in identities
-                             if identity not in previous and relevant(resource, identity))
+        matching = tuple(identity for identity in identities if identity not in previous and relevant(resource, identity))
+        mi_exclusions.update((resource.resource_id, identity) for identity in matching)
+        # Called only after this resource passed the originating client's authorization gate.
+        if blocked:
+            mi_blocked.update(matching)
         mi_participated = bool(mi_exclusions)
 
     def checked_mi_limit(entry: ModelCatalogEntry, evaluation: CandidateEvaluation,
@@ -3312,7 +3318,7 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
                 available_adapter_resource_ids=request.available_adapter_resource_ids,
                 mi_blocked=_mi_resource_blocks(request, entry.identity),
                 mi_effort_required=frozenset(identity for identity, _channel in request.mi_channels),
-                on_mi_exclusion=observe_mi_exclusion if before_mi_request is not None else None,
+                on_mi_check=observe_mi_check if before_mi_request is not None else None,
                 mi_baseline=mi_baseline,
             )
             for entry in request.registry_snapshot.entries
@@ -3477,7 +3483,10 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
             expired_promotions=expired_promotions,
             reason_codes=tuple(sorted({"no_eligible_target"} | codes_extra)),
             pinned=has_pin,
-        ), mi_participated=mi_participated, observer_candidate_identities=(
+        ), mi_participated=mi_participated, observer_mi_blocked=frozenset(mi_blocked),
+            observer_output_floor_from_cap=(request.request.maximum_output_tokens is not None
+                and request.request.maximum_output_tokens == hard.minimum_output_tokens),
+            observer_candidate_identities=(
             frozenset(entry.identity for entry in request.catalog.entries if matches_required_identity(entry.identity))
             if has_required_identity else None
         ), observer_token_refusals=tuple(

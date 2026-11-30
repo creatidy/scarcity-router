@@ -37,6 +37,8 @@ def is_route_decision_id(value: object) -> bool:
 
 def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, ModelIdentity], ...] = (),
                            candidate_identities: frozenset[ModelIdentity] | None = None,
+                           mi_blocked: frozenset[ModelIdentity] | None = None,
+                           output_floor_from_cap: bool = False,
                            token_refusals: tuple[tuple[str, str, str, int, int], ...] = ()) -> dict[str, object]:
     """Project from the originating client's authorization-filtered route."""
     document = _object(route)
@@ -62,7 +64,10 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
             failures = _list(candidate.get("hard_constraint_failures", []))
             if failures:
                 failure = _object(failures[0])
-                reason.update({"constraint": failure["constraint"], "reason": failure["reason"]})
+                constraint = failure["constraint"]
+                reason.update({"constraint": "maximum_output_tokens"
+                               if output_floor_from_cap and constraint == "minimum_output_tokens" else constraint,
+                               "reason": failure["reason"]})
                 if failure["constraint"] in ("minimum_input_context_tokens", "minimum_output_tokens"):
                     for field in ("required_value", "actual_value"):
                         value = failure.get(field)
@@ -75,7 +80,10 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
                 if code in codes:
                     reason = {"code": code}
                     break
-            if gate_exclusions:
+            if mi_blocked is not None and len(mi_blocked) == 1:
+                model = next(iter(mi_blocked)).to_dict()
+                reason = {"code": "resource_blocked", "stage": "authorization"}
+            elif gate_exclusions:
                 # Only use exclusions the route matched to the requested model
                 # and the public projection independently confirmed visible.
                 exclusions = [_object(item) for item in _list(document["target_exclusions"])]
