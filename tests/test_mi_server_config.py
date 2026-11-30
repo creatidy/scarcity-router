@@ -281,11 +281,11 @@ class OllamaMIHTTPTests(ServerHarness):
             self.assertEqual(200, status, response)
             return reference
 
-        def route(minimum: int, model: str = "synthetic-model") -> tuple[str, dict[str, object]]:
+        def route(minimum: int, model: str = "synthetic-model", *, tools: bool = False) -> tuple[str, dict[str, object]]:
             status, response, _ = self.exchange("POST", "/v1/route", {
                 "schema_version": 1, "model": model, "binding": {},
                 "requirement": {"task_level": "L0", "capability_minima": {},
-                                "hard_constraints": {"minimum_input_context_tokens": minimum}},
+                                "hard_constraints": {"minimum_input_context_tokens": minimum, "requires_tool_use": tools}},
             }, headers={"Authorization": f"Bearer {self.client_key}"}, with_session=False)
             self.assertEqual(200, status, response)
             envelope = cast(dict[str, object], response)
@@ -313,6 +313,12 @@ class OllamaMIHTTPTests(ServerHarness):
         with mock.patch.object(type(backend), "execute", side_effect=AssertionError("unexpected dispatch")) as execute:
             accepted, yes = route(992)
             rejected, no = route(993)
+            excluded, blocked = route(992, tools=True)
+            self.assertIsNone(blocked["execution"])
+            status, unavailable = lookup(excluded, observer["api_key"])
+            self.assertEqual(200, status, unavailable)
+            self.assertEqual({"status": "verified", "publication": asdict(original)},
+                             cast(dict[str, object], unavailable)["mi_evidence"])
             unrelated, other_route = route(993, "observer-unbound-model")
             self.assertIsNotNone(other_route["execution"])
             status, unbound = lookup(unrelated, observer["api_key"])
@@ -342,6 +348,13 @@ class OllamaMIHTTPTests(ServerHarness):
         self.assertEqual(missing, lookup(accepted, other["api_key"]))
         self.assertEqual(missing, lookup(accepted, unscoped["api_key"]))
         self.assertEqual(401, lookup(accepted, self.client_key)[0])
+        for occupied in ({observer["client_id"]}, {other["client_id"], cast(str, unscoped["client_id"])}):
+            with mock.patch.object(self.plane, "_observer_proofs", occupied):
+                with mock.patch("scarcity_router.mi_server_config.verify_route_publication") as verifier:
+                    status, result = lookup(accepted, observer["api_key"])
+                    self.assertEqual(503, status, result)
+                    self.assertEqual("observer_proof_busy", cast(dict[str, str], cast(dict[str, object], result)["error"])["code"])
+                    verifier.assert_not_called()
         for value in (None, b"tampered cut"):
             with mock.patch.object(self.plane.store, "get_retained_mi_cut", return_value=value):
                 status, result = lookup(rejected, observer["api_key"])

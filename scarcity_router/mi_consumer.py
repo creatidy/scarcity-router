@@ -411,6 +411,10 @@ class MIUse:
             )
             if retained != self.cut.public:
                 raise ValueError("mi_retained_cut_mismatch")
+        return self.envelope_for_decoded_cut(decision)
+
+    def envelope_for_decoded_cut(self, decision: dict[str, object]) -> dict[str, object]:
+        """Verify utilization after the caller has verified the cut bytes."""
         result: dict[str, object] = {
             "schema_version": 1,
             "decision": decision,

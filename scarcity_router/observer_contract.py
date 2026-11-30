@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import json
 import re
-from typing import cast
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from .routing_core import PinnedTarget
 
 _NULLABLE = frozenset({
     "worker_connected", "observed_at", "inventory_observed_at", "health", "variant", "reason", "lifecycle",
@@ -32,7 +35,7 @@ def is_route_decision_id(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"rd-[0-9a-f]{32}", value) is not None
 
 
-def project_route_decision(route: object) -> dict[str, object]:
+def project_route_decision(route: object, *, excluded_pin: PinnedTarget | None = None) -> dict[str, object]:
     """Project from the originating client's authorization-filtered route."""
     document = _object(route)
     decision_id = document["decision_id"]
@@ -67,6 +70,16 @@ def project_route_decision(route: object) -> dict[str, object]:
                 if code in codes:
                     reason = {"code": code}
                     break
+            if excluded_pin is not None:
+                # The producer proved the exact identity was bound. The public
+                # route still has to confirm visibility of that resource.
+                matches = [exclusion for item in _list(document["target_exclusions"])
+                           if (exclusion := _object(item)).get("resource_id") == excluded_pin.resource_id
+                           and exclusion.get("provider") == excluded_pin.model.provider
+                           and exclusion.get("model") == excluded_pin.model.model]
+                if len(matches) == 1:
+                    model = excluded_pin.model.to_dict()
+                    reason = {"code": _list(matches[0]["reason_codes"])[0], "stage": matches[0]["stage"]}
     return {"schema_version": 1, "decision_id": decision_id,
             "outcome": "selected" if target is not None else "rejected", "model": model, "reason": reason}
 

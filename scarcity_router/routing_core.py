@@ -1729,6 +1729,7 @@ def _evaluate_resource(
     available_adapter_resource_ids: frozenset[str] | None = None,
     mi_blocked: frozenset[ModelIdentity] | None = None,
     mi_effort_required: frozenset[ModelIdentity] | None = None,
+    on_mi_exclusion: Callable[[ResourceIdentity, tuple[ModelIdentity, ...]], None] | None = None,
 ) -> _ResourceGate:
     """Run the frozen gate pipeline for one resource.
 
@@ -1771,6 +1772,8 @@ def _evaluate_resource(
             promotion_sources=promotion_sources,
         )
     mi_usable = tuple(identity for identity in bound if identity not in (mi_blocked or ()))
+    if on_mi_exclusion is not None and mi_usable != bound:
+        on_mi_exclusion(entry.identity, tuple(identity for identity in bound if identity not in mi_usable))
     if not mi_usable:
         return _ResourceGate(
             entry=entry, bound_identities=bound, qualified=False,
@@ -2221,7 +2224,8 @@ class RouteDecision:
     schema_version: int = ROUTE_DECISION_SCHEMA_VERSION
     mi_use: MIUse | None = None
     ollama_mi_applied: bool = False
-    mi_limit_participated: bool = field(default=False, compare=False, repr=False)
+    mi_participated: bool = field(default=False, compare=False, repr=False)
+    observer_excluded_pin: PinnedTarget | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         _ = _v_int(
@@ -3188,17 +3192,34 @@ def route_request(request: RouteRequest) -> RouteDecision:
         from .mi_consumer import bind_use, canonical
 
         effective_request, baseline, context = _mi_inputs(request)
-        decision = _route_request(effective_request, mi_baseline=baseline)
-        context["route_mi_limit_participated"] = decision.mi_limit_participated
+        decision = _route_request(effective_request, mi_baseline=baseline, before_mi_request=request)
+        context["route_mi_participated"] = decision.mi_participated
         return replace(decision, ollama_mi_applied=_ollama_mi_applied(effective_request, decision.target),
                        mi_use=bind_use(decision.to_dict(), request.mi_admission.captured, at=request.evaluated_at, context=canonical(context)))
     return _route_request(request)
 
 
-def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = None) -> RouteDecision:
+def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = None,
+                   before_mi_request: RouteRequest | None = None) -> RouteDecision:
     requirement, profile_id = _resolve_requirement(request)
     before_mi = {entry.identity: entry.hard_properties for entry in mi_baseline.entries} if mi_baseline is not None else {}
-    mi_limit_participated = False
+    mi_participated = False
+    pin = request.request.pinned_target
+    pin_model = request.request.explicit_model
+    pin_variant = request.request.explicit_variant
+
+    def observe_mi_exclusion(resource: ResourceIdentity, identities: tuple[ModelIdentity, ...]) -> None:
+        nonlocal mi_participated
+        if mi_participated or before_mi_request is None or (pin is not None and pin.resource_id != resource.resource_id):
+            return
+        previous = _mi_resource_blocks(before_mi_request, resource)
+        mi_participated = any(
+            identity not in previous and (pin is None or identity == pin.model)
+            and (pin_model is None or (identity.provider, identity.model) == (pin_model.provider, pin_model.model))
+            and (pin_variant is None or identity.variant == pin_variant)
+            and (request.candidate_identities is None or identity in request.candidate_identities)
+            for identity in identities
+        )
 
     def checked_mi_limit(entry: ModelCatalogEntry, evaluation: CandidateEvaluation,
                          resource: ResourceRegistryEntry | None = None) -> bool:
@@ -3257,6 +3278,7 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
                 available_adapter_resource_ids=request.available_adapter_resource_ids,
                 mi_blocked=_mi_resource_blocks(request, entry.identity),
                 mi_effort_required=frozenset(identity for identity, _channel in request.mi_channels),
+                on_mi_exclusion=observe_mi_exclusion if before_mi_request is not None else None,
             )
             for entry in request.registry_snapshot.entries
         ),
@@ -3270,9 +3292,6 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
         for identity in gate.bound_identities:
             qualified_by_identity.setdefault(_identity_key(identity), []).append(gate)
 
-    pin = request.request.pinned_target
-    pin_model = request.request.explicit_model
-    pin_variant = request.request.explicit_variant
     has_pin = pin is not None or pin_model is not None or pin_variant is not None
 
     codes_extra: set[str] = set()
@@ -3354,8 +3373,8 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
                 evaluated = _run_selection(request, local, requirement, profile_id,
                                            resource_snapshots=_resource_snapshots(gate, entry))
                 evaluation = evaluated.selected or (evaluated.excluded[0] if evaluated.excluded else None)
-                if not mi_limit_participated and evaluation is not None:
-                    mi_limit_participated = checked_mi_limit(entry, evaluation, gate.entry)
+                if not mi_participated and evaluation is not None:
+                    mi_participated = checked_mi_limit(entry, evaluation, gate.entry)
                 if evaluated.selected is not None:
                     evaluations_by_resource[gate.entry.identity.resource_id] = evaluated.selected
                     rank = candidate_ranking_key(evaluated.selected, request.policy.preference_order,
@@ -3396,12 +3415,12 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
     else:
         narrowed = _narrowed_catalog(request, routable_keys, gates)
         selection = _run_selection(request, narrowed, requirement, profile_id)
-        if before_mi:
+        if before_mi and not mi_participated:
             entries = {entry.identity: entry for entry in narrowed.entries}
             evaluations = (*selection.alternatives, *selection.excluded)
             if selection.selected is not None:
                 evaluations = (*evaluations, selection.selected)
-            mi_limit_participated = any(checked_mi_limit(entries[item.identity], item) for item in evaluations)
+            mi_participated = any(checked_mi_limit(entries[item.identity], item) for item in evaluations)
     target_exclusions = tuple(sorted(
         (*(_target_exclusion(gate) for gate in gates if not gate.qualified), *resource_exclusions),
         key=lambda item: (item.resource_id, item.model or "", item.variant or "", item.stage),
@@ -3421,7 +3440,10 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
             expired_promotions=expired_promotions,
             reason_codes=tuple(sorted({"no_eligible_target"} | codes_extra)),
             pinned=has_pin,
-        ), mi_limit_participated=mi_limit_participated)
+        ), mi_participated=mi_participated, observer_excluded_pin=(
+            pin if pin is not None and pinned_gate is not None and pin.model in pinned_gate.bound_identities
+            and not pinned_gate.qualified else None
+        ))
 
     selected_identity = selection.selected.identity
     selected_gates = (
@@ -3486,7 +3508,7 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
         expired_promotions=expired_promotions,
         pinned=has_pin,
         reason_codes=("route_selected",),
-        mi_limit_participated=mi_limit_participated,
+        mi_participated=mi_participated,
     )
 
 

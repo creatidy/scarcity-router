@@ -125,6 +125,7 @@ from .resource_state import (
     WorkerStateReport,
 )
 from .routing_core import (
+    RouteDecision,
     AdministratorConstraints,
     ClientAuthorization,
     ClientRoutingProfile,
@@ -484,6 +485,8 @@ class ControlPlane:
         mi_config_path: Path | None = None,
     ) -> None:
         self._state_lock = threading.RLock()
+        self._observer_proof_lock: threading.Lock = threading.Lock()
+        self._observer_proofs: set[str] = set()
         self._producer_condition = threading.Condition(self._state_lock)
         self._application_generation = 0
         self._producer_ready = False
@@ -1311,14 +1314,21 @@ class ControlPlane:
             raise ControlHTTPError.unauthenticated("invalid API key")
         return client_id
 
-    def retain_observer_route(self, client_id: str, result: Mapping[str, object]) -> None:
+    def retain_observer_route(self, client_id: str, result: Mapping[str, object], decision: RouteDecision) -> None:
         """Index completed HTTP route decisions without changing the route response."""
         try:
-            projection = project_route_decision(result["route"])
+            projection = project_route_decision(result["route"], excluded_pin=decision.observer_excluded_pin)
             decision_id = cast(str, projection["decision_id"])
-            projection["mi_utilization"] = result.get("mi_utilization")
+            # The producer has already verified and retained the MI receipt.
+            # Equal projections and cuts are equivalent even across receipt IDs.
+            reference = result.get("mi_utilization")
+            cut = decision.mi_use.cut if decision.mi_use is not None else None
+            provenance = {"receipt": reference is not None, "mi_participated": decision.mi_participated,
+                          "cut": asdict(cut.reference) if cut is not None else None}
+            equivalence = json.dumps([projection, provenance], sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+            projection["mi_utilization"] = reference
             payload = json.dumps(projection, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-            self._store.retain_observer_route(client_id, decision_id, payload)
+            self._store.retain_observer_route(client_id, decision_id, payload, equivalence=equivalence)
         except (ValueError, KeyError, IndexError, sqlite3.Error):
             # An optional diagnostic index cannot change the routing outcome.
             return
@@ -1357,12 +1367,19 @@ class ControlPlane:
             if reference is None:
                 result["mi_evidence"] = {"status": "not_used"}
             else:
+                with self._observer_proof_lock:
+                    if observer_id in self._observer_proofs or len(self._observer_proofs) >= 2:
+                        raise ControlHTTPError(503, "observer_proof_busy", "observer proof verification is busy; retry later")
+                    self._observer_proofs.add(observer_id)
                 try:
                     from .mi_server_config import verify_route_publication
 
                     result["mi_evidence"] = verify_route_publication(self._store, identifier, reference)
                 except (ImportError, sqlite3.Error):
                     result["mi_evidence"] = {"status": "unverifiable"}
+                finally:
+                    with self._observer_proof_lock:
+                        self._observer_proofs.remove(observer_id)
             self._send_json(handler, HTTPStatus.OK, result)
             return
         if path == "/observer/v1/snapshot":

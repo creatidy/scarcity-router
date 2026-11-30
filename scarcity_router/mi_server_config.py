@@ -218,7 +218,7 @@ def verify_route_publication(store: ServerStore, decision_id: str, reference: ob
                 if not isinstance(document, dict):
                     return {"status": "unverifiable"}
                 context = cast(dict[str, object], document)
-                participation = context.get("route_mi_limit_participated")
+                participation = context.get("route_mi_participated")
                 if context.get("operation") != "route" or type(participation) is not bool:
                     return {"status": "unverifiable"}
                 if not participation:
@@ -255,7 +255,7 @@ def _verify_retained_use(store: ServerStore, receipt_id: str, reference: object)
     decision = _encoded_bytes(retained["decision"])
     use = MIUse(cut, datetime.fromisoformat(_text(retained["evaluated_at"])),
                 _encoded_bytes(retained["context"]), decision, utilization, EvidenceRef.from_dict(reference))
-    _ = use.envelope(cast(dict[str, object], json.loads(decision)))
+    _ = use.envelope_for_decoded_cut(cast(dict[str, object], json.loads(decision)))
     return use
 
 

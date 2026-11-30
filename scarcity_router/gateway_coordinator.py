@@ -1663,11 +1663,12 @@ class GatewayApplication:
                 param="max_completion_tokens",
             )
 
-    def select_executable(self, *, client_id: str, document: object) -> dict[str, object]:
+    def select_executable(self, *, client_id: str, document: object,
+                          observe: Callable[[Mapping[str, object], RouteDecision], None] | None = None) -> dict[str, object]:
         """Select without inference, concurrency reservation or Attempt ownership."""
         view = self._published_executable_view(client_id)
         if view is not self:
-            return view.select_executable(client_id=client_id, document=document)
+            return view.select_executable(client_id=client_id, document=document, observe=observe)
         model, requirement, demands = parse_executable_request(document)
         if self.client_key_directory is not None:
             pending: list[object] = [model, requirement.to_dict(), demands.to_dict()]
@@ -1730,6 +1731,8 @@ class GatewayApplication:
         result: dict[str, object] = {"schema_version": decision.schema_version, "route": public_route, "execution": execution}
         if mi_reference is not None:
             result["mi_utilization"] = mi_reference
+        if observe is not None:
+            observe(result, decision)
         return result
 
     def _enforce_executable_limits(self, route: RouteRequest, caps: RequestCapabilities) -> None:

@@ -173,18 +173,22 @@ from an authenticated `POST /v1/route` response and is not an access token.
 The response contains `schema_version: 1`, `decision_id`, `outcome` (`selected`
 or `rejected`), `model` (provider/model/variant, or null), a structured `reason`
 and `mi_evidence`. On refusal, Router reports one retained closest/excluded
-candidate from the route's evaluated candidates, if available, or a route-level
-reason with no model. Only input and output token constraints expose required
+candidate from the route's evaluated candidates or an exact bound, visible
+pin exclusion. Otherwise it reports a route-level reason with no model.
+Only input and output token constraints expose required
 and actual values, as decimal strings when retained. The response has no
 execution pin, source IDs, raw receipts, prompts or completions. No listing,
 rerouting, provider queries or inference occurs on lookup.
 
 `mi_evidence.status` is `verified` only when the retained utilization proves
-the publication supplied a tighter limit used to check a candidate's requested
-token minimum. Only then is `publication` returned (`format_version`,
-`payload_schema`, `sha256`). `not_used` indicates no such limit participated;
+the publication supplied a tighter limit checked against a candidate's requested
+token minimum or excluded a relevant candidate at an MI admission gate.
+Only then is `publication` returned (`format_version`,
+`payload_schema`, `sha256`). `not_used` indicates neither occurred;
 `unverifiable` indicates missing or invalid evidence.
 Changing the active publication does not relabel past decisions.
+Receipt verification allows one concurrent proof per observer and two in total.
+If busy, lookup returns `503` (`observer_proof_busy`) without a verification claim.
 
 Store migration 7 starts an empty index; there is no backfill. Router captures
 completed `/v1/route` decisions only while at least one active observer grant

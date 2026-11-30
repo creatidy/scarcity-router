@@ -19,7 +19,8 @@ from scarcity_router.capacity import CapacityWindow
 from scarcity_router.model_inventory import DiscoveredModel, ModelInventoryReport, SourceInventory
 from scarcity_router.observer_contract import project_route_decision, project_snapshot
 from scarcity_router.resource_state import QuotaFact, ResourceHealth, ResourceIdentity, ResourceRegistration, ResourceStateSnapshot
-from scarcity_router.routing_core import ClientAuthorization
+from scarcity_router.routing_core import ClientAuthorization, PinnedTarget
+from scarcity_router.selection_types import ModelIdentity
 from scarcity_router.server_config import ResourceConfig, ServerConfiguration, SourceConfig
 from scarcity_router.server_store import MIGRATIONS, STORE_FILE_NAME, ServerStore, ServerStoreError
 from scarcity_router.worker_identity_store import WorkerIdentityError
@@ -61,11 +62,16 @@ class ObserverAccessTests(ServerHarness):
         payload = json.dumps({**projected, "mi_utilization": None}).encode()
         store = self.plane.store
         with patch("scarcity_router.server_store._OBSERVER_ROUTE_LIMIT", 1):
-            store.retain_observer_route(self.client_id, "rd-" + "0" * 32, b"older")
-            store.retain_observer_route(self.client_id, decision_id, payload)
+            store.retain_observer_route(self.client_id, "rd-" + "0" * 32, b"older", equivalence=b"older")
+            store.retain_observer_route(self.client_id, decision_id, payload, equivalence=b"same cut")
             self.assertIsNone(store.get_observer_route(cast(str, scoped["client_id"]), "rd-" + "0" * 32))
         self.assertEqual((200, {**projected, "mi_evidence": {"status": "not_used"}}),
                          self.exchange("POST", path, query, headers=headers, with_session=False)[:2])
+        store.retain_observer_route(self.client_id, decision_id, b"another receipt", equivalence=b"same cut")
+        self.assertEqual(payload, store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
+        store.retain_observer_route(self.client_id, decision_id, b"different receipt", equivalence=b"different cut")
+        store.retain_observer_route(self.client_id, decision_id, payload, equivalence=b"same cut")
+        self.assertEqual(404, self.exchange("POST", path, query, headers=headers, with_session=False)[0])
         for invalid in ({"decision_id": "rd-1"}, {**query, "extra": True}, {"decision_id": "0" * 257}):
             self.assertEqual(400, self.exchange("POST", path, invalid, headers=headers, with_session=False)[0])
         self.assertEqual(401, self.exchange("GET", "/v1/models", headers=headers, with_session=False)[0])
@@ -332,6 +338,21 @@ class ObserverAccessTests(ServerHarness):
 
 
 class ObserverDecisionProjectionTests(TestCase):
+    def test_exact_pin_exclusion_requires_visibility_and_identity(self) -> None:
+        model = ModelIdentity("ollama", "example", "unconfigured")
+        pin = PinnedTarget(resource_id="known", model=model)
+        exclusion = {"resource_id": "known", "provider": model.provider, "model": model.model,
+                     "stage": "availability", "reason_codes": ["adapter_unavailable"]}
+        decision: dict[str, object] = {"decision_id": "rd-" + "3" * 32, "target": None,
+                    "reason_codes": ["pinned_request_failed"], "selection": {"closest_candidates": [], "excluded": []}}
+        actual = project_route_decision({**decision, "target_exclusions": [exclusion]}, excluded_pin=pin)
+        self.assertEqual(model.to_dict(), actual["model"])
+        self.assertEqual({"code": "adapter_unavailable", "stage": "availability"}, actual["reason"])
+        restricted = {"resource_id": "restricted", "stage": "availability", "reason_codes": ["adapter_unavailable"]}
+        actual = project_route_decision({**decision, "target_exclusions": [restricted]}, excluded_pin=pin)
+        self.assertIsNone(actual["model"])
+        self.assertEqual({"code": "pinned_request_failed"}, actual["reason"])
+
     def test_only_token_constraints_expose_values(self) -> None:
         candidate = {
             "identity": {"provider": "ollama", "model": "model", "variant": "unconfigured"},

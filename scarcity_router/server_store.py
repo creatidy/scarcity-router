@@ -250,7 +250,7 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
         (
             "ALTER TABLE client_keys ADD COLUMN observe_route_client_id TEXT REFERENCES client_keys(client_id)",
             "CREATE INDEX route_observer_grants ON client_keys(observe_route_client_id) WHERE revoked_at IS NULL AND role = 'observer'",
-            "CREATE TABLE observer_route_decisions (sequence INTEGER PRIMARY KEY, client_id TEXT NOT NULL, decision_id TEXT NOT NULL, payload BLOB, digest TEXT, UNIQUE(client_id, decision_id))",
+            "CREATE TABLE observer_route_decisions (sequence INTEGER PRIMARY KEY, client_id TEXT NOT NULL, decision_id TEXT NOT NULL, payload BLOB, digest TEXT, equivalence TEXT, UNIQUE(client_id, decision_id))",
         ),
     ),
 )
@@ -1690,23 +1690,26 @@ class ServerStore:
             )
         return {cast(str, row["client_id"]): cast(str, row["key_hash"]) for row in rows}
 
-    def retain_observer_route(self, client_id: str, decision_id: str, payload: bytes) -> None:
+    def retain_observer_route(self, client_id: str, decision_id: str, payload: bytes, *, equivalence: bytes) -> None:
         """Keep a bounded index of safe projections, only for opted-in clients."""
         if len(payload) > _OBSERVER_ROUTE_BYTES:
             return
         digest = self._observer_route_digest(client_id, decision_id, payload)
+        equivalent = hashlib.sha256(equivalence).hexdigest()
+        grant_query = "SELECT 1 FROM client_keys WHERE observe_route_client_id = ? AND revoked_at IS NULL AND role = 'observer'"
         with self._lock:
+            if _fetch_row(self._connection, grant_query + " LIMIT 1", (client_id,)) is None:
+                return
             try:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
-                # If an identical ID has different evidence, it is ambiguous.
+                # If an identical ID has conflicting provenance, it is ambiguous.
                 # Keep a tombstone until normal eviction rather than relabel it.
                 _ = self._connection.execute(
-                    "INSERT INTO observer_route_decisions(client_id, decision_id, payload, digest) "
-                    + "SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM client_keys "
-                    + "WHERE observe_route_client_id = ? AND revoked_at IS NULL AND role = 'observer') "
-                    + "ON CONFLICT(client_id, decision_id) DO UPDATE SET payload = NULL, digest = NULL "
-                    + "WHERE observer_route_decisions.digest <> excluded.digest",
-                    (client_id, decision_id, payload, digest, client_id),
+                    "INSERT INTO observer_route_decisions(client_id, decision_id, payload, digest, equivalence) "
+                    + "SELECT ?, ?, ?, ?, ? WHERE EXISTS (" + grant_query + ") "
+                    + "ON CONFLICT(client_id, decision_id) DO UPDATE SET payload = NULL, digest = NULL, equivalence = NULL "
+                    + "WHERE observer_route_decisions.equivalence <> excluded.equivalence",
+                    (client_id, decision_id, payload, digest, equivalent, client_id),
                 )
                 _ = self._connection.execute(
                     "DELETE FROM observer_route_decisions WHERE sequence <= "
