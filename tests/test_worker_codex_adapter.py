@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
@@ -24,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast, override
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
@@ -1767,6 +1768,25 @@ class CodexAdapterTests(CodexAdapterHarness):
                         closer.join(timeout=2)
                     else:
                         _ = session.close()
+
+    @unittest.skipUnless(hasattr(os, "waitid"), "requires a waitable POSIX process group")
+    def test_owned_group_cleanup_precedes_reap_of_an_exited_leader(self) -> None:
+        operations = Mock()
+        peek, group_signal, reap, terminate = Mock(return_value=object()), Mock(), Mock(), Mock()
+        operations.attach_mock(peek, "peek")
+        operations.attach_mock(group_signal, "group_signal")
+        operations.attach_mock(reap, "reap")
+        process = Mock(stdin=None, pid=123, wait=reap, terminate=terminate)
+        with (patch.object(os, "getpgid", return_value=123),
+              patch.object(os, "waitid", peek),
+              patch.object(os, "killpg", group_signal)):
+            self.assertTrue(terminate_codex_process(cast(CodexProcess, process)))
+        self.assertEqual([
+            ("peek", (os.P_PID, 123, os.WEXITED | os.WNOHANG | os.WNOWAIT), {}),
+            ("group_signal", (123, signal.SIGKILL), {}),
+            ("reap", (), {"timeout": 2.0}),
+        ], operations.mock_calls)
+        terminate.assert_not_called()
 
     def test_unadopted_controlled_home_fails_closed(self) -> None:
         harness = self._harness(_scenario(init="mismatch-home"))

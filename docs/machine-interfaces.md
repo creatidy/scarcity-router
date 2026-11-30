@@ -948,8 +948,9 @@ An Ollama chat claim must state its output reservation (`max_output_tokens`) in 
 configuration as a decimal string, or as null to attest the independently
 verified default with the parameter omitted. An explicit reservation must
 match the requested output limit and the channel must attest output-limit
-control. Requests with additional generation parameters, tools or structured
-output do not use the claim; Router does not infer their applicability.
+control. Requests with additional generation parameters, tools (including
+historical tool calls) or structured output do not use the claim; Router does
+not infer their applicability.
 
 Independently verify the local resource facts and its input ceiling before
 opting in. In the existing administrator-owned capability registration, set
@@ -967,6 +968,9 @@ to generate the local reference without verifying them. Each matching resource
 needs its own attestation; a sibling serving the same tag does not inherit it.
 A missing, changed or expired attestation refuses the opted-in binding. Changing
 the configured endpoint or reassigning the worker invalidates the reference.
+The private retained evaluation context preserves the comparison digest beside
+the registered resource snapshot; raw endpoint and worker binding values are
+not added to the public projection.
 Router does not probe out-of-band changes: withdraw the attestation when
 changing the model or runtime behind an unchanged binding. Leaving MI disabled or
 the identity unbound still uses ordinary Router policy.

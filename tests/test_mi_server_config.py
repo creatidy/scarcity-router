@@ -19,7 +19,7 @@ from scarcity_router.gateway_contracts import GatewayError
 from scarcity_router.gateway_openai import parse_chat_completion_request
 from scarcity_router.mi_server_config import load_mi_server_config
 from scarcity_router.mi_consumer import canonical, ollama_context_reference
-from scarcity_router.resource_state import ExecutionCapabilities, ResourceHealth, ResourceIdentity, ResourceRegistryEntry, ResourceStateSnapshot
+from scarcity_router.resource_state import ExecutionCapabilities, RegistrySnapshot, ResourceHealth, ResourceIdentity, ResourceRegistryEntry, ResourceStateSnapshot
 from scarcity_router.server_config import ServerConfiguration
 from scarcity_router.worker_bridged_adapter import WorkerBridgedAdapter
 from scarcity_router.worker_endpoint import WorkerEndpoint
@@ -107,8 +107,9 @@ class MIServerConfigTests(unittest.TestCase):
                     config = load_mi_server_config(path)
                     config.consumer.load(config.publication, config.reference)
                     _, (binding,) = config.consumer.capture()
-                    self.assertEqual(matches, binding.matches_ollama_resource(
-                        attested, fixture.T, ("ollama", "http://127.0.0.1:11434", ""), None))
+                    observed = binding.ollama_comparison_reference(
+                        attested, fixture.T, ("ollama", "http://127.0.0.1:11434", ""), None)
+                    self.assertEqual(matches, observed == attested.capabilities.context_evidence_ref)
 
     def test_worker_reassignment_changes_ollama_binding(self) -> None:
         owner = mock.Mock(return_value="worker-1")
@@ -317,19 +318,31 @@ class OllamaMIHTTPTests(ServerHarness):
         self.assertIsNone(refused["selected"])
         self.assertIn(canonical({"constraint": "minimum_input_context_tokens", "reason": "insufficient",
                                  "required_value": "4097", "actual_value": "4096"}), canonical(refused))
-        for response in (at_limit, above):
+        def check_retained(response: dict[str, object], *, matching: bool) -> None:
             reference = cast(dict[str, str], response["mi_utilization"])
             receipt_id = reference["identifier"].removeprefix("urn:mi:utilization:sha256:")
             receipt = self.plane.store.get_mi_receipt(receipt_id)
             assert receipt is not None
             retained = cast(dict[str, object], json.loads(receipt))
             self.assertEqual(asdict(fixture.encoded(ollama_public())[1]), retained["cut_reference"])
+            context_bytes = base64.b64decode(cast(str, retained["context"]))
+            self.assertNotIn(b"127.0.0.1", context_bytes)
+            context = cast(dict[str, object], json.loads(context_bytes))
+            refs = cast(list[dict[str, str | None]], context["ollama_binding_comparisons"])
+            observed = next(row["observed_reference"] for row in refs if row["resource_id"] == "matching")
+            self.assertIsNotNone(observed)
+            registry = RegistrySnapshot.from_dict(context["registry"])
+            resource = next(entry for entry in registry.entries if entry.identity.resource_id == "matching")
+            self.assertEqual(matching, resource.capabilities.context_evidence_ref == observed)
             verify = {"projection": response["mi_projection"], **{
                 key: response[key] for key in ("decision", "route", "mi_utilization")
             }}
             status, verified, _ = self.exchange("POST", "/v1/mi/verify-projection", verify,
                                                 headers=headers, with_session=False)
             self.assertEqual((200, {"schema_version": 1, "valid": True}), (status, verified))
+
+        for response in (at_limit, above):
+            check_retained(response, matching=True)
 
         application = self.plane.current_application()
         executable: dict[str, object] = {"schema_version": 1, "model": "synthetic-model", "requirement": {
@@ -347,12 +360,23 @@ class OllamaMIHTTPTests(ServerHarness):
         offline = ScriptedAdapter()
         chat: dict[str, object] = {"model": "synthetic-model", "messages": [{"role": "user", "content": "test"}]}
         with mock.patch.object(type(backend), "execute", side_effect=offline.execute):
-            _ = application.execute(client_id=self.client_id, request=parse_chat_completion_request(chat))
+            plain_history: dict[str, object] = {**chat, "messages": [
+                {"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"},
+                {"role": "user", "content": "test"},
+            ]}
+            _ = application.execute(client_id=self.client_id, request=parse_chat_completion_request(plain_history))
             self.assertEqual(1, offline.dispatch_count)
             self.assertIsNone(offline.dispatches[0].max_output_tokens)
-            for options in ({"max_completion_tokens": 32}, {"temperature": 0.5}):
+            tool_history: dict[str, object] = {"messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "tool_calls": [{"id": "tool-1", "type": "function",
+                  "function": {"name": "synthetic", "arguments": "{}"}}]},
+                {"role": "user", "content": "test"},
+            ]}
+            for options in ({"max_completion_tokens": 32}, {"temperature": 0.5}, tool_history):
+                parsed = parse_chat_completion_request({**chat, **options})
                 with self.subTest(options=options), self.assertRaises(GatewayError):
-                    _ = application.execute(client_id=self.client_id, request=parse_chat_completion_request({**chat, **options}))
+                    _ = application.execute(client_id=self.client_id, request=parsed)
             self.assertEqual(1, offline.dispatch_count)
 
         for change in ({"revision": "changed-revision"}, {"context": "16384"}):
@@ -377,7 +401,10 @@ class OllamaMIHTTPTests(ServerHarness):
             schema_version=1, identity=matching.registration.identity,
             observed_at=canonical_instant(fixture.T), health=ResourceHealth(status="ok"),
         ))
-        self.assertIsNone(cast(dict[str, object], select(1)["decision"])["selected"])
+        mismatched = select(1)
+        self.assertIsNone(cast(dict[str, object], mismatched["decision"])["selected"])
+        check_retained(at_limit, matching=True)
+        check_retained(mismatched, matching=False)
 
 
 class MIServerHTTPTests(ServerHarness):

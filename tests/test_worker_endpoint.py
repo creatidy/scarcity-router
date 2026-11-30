@@ -159,15 +159,29 @@ class PairingEndpointTests(EndpointTestCase):
         replacement_session = self.bound_session()
         message = ExecuteMessage(request_id="chatcmpl-pinned", attempt_id="wa-pinned",
                                  adapter_id="synthetic", deadline="2030-01-01T00:00:00.000Z", call=_worker_call())
-        with patch.object(WorkerSession, "submit_execute", autospec=True) as submit:
+        with patch.object(WorkerSession, "_deliver_execute", autospec=True) as deliver:
             with self.assertRaises(AdapterPermanentError):
                 _ = adapter.execute(message.call, ExecutionContext(
                     request_id=message.request_id, deadline=message.deadline,
                     expected_worker_binding=(first_id, "ollama"),
                 ))
-            submit.assert_not_called()
+            deliver.assert_not_called()
+
+            def change_binding_after_lookup(resource_id: str, *, expected_worker_id: str | None = None) -> WorkerSession:
+                self.assertEqual((RESOURCE_ID, replacement_id), (resource_id, expected_worker_id))
+                with self.endpoint.publication_lock:
+                    self.assign(resource_id, first_id)
+                return replacement_session
+
+            with patch.object(self.endpoint, "session_for_resource", side_effect=change_binding_after_lookup):
+                with self.assertRaises(WorkerDispatchError) as raised:
+                    _ = self.endpoint.submit_execute_for_resource(message, RESOURCE_ID, expected_worker_id=replacement_id)
+                self.assertEqual("resource_unbound", raised.exception.code)
+            deliver.assert_not_called()
+            self.assign(RESOURCE_ID, replacement_id)
             _ = self.endpoint.submit_execute_for_resource(message, RESOURCE_ID, expected_worker_id=replacement_id)
-            submit.assert_called_once_with(replacement_session, message)
+            deliver.assert_called_once()
+            self.assertEqual((replacement_session, message), deliver.call_args.args[:2])
 
     def test_pairing_issues_a_working_identity(self) -> None:
         worker = self.connect_worker()

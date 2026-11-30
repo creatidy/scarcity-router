@@ -1872,6 +1872,7 @@ class GatewayApplication:
                 ollama_request_options_supported=not (
                     request.generation_params or request.tool_choice is not None or request.response_format is not None
                     or caps.requires_tool_calls or caps.requires_tool_results or caps.requires_structured_output
+                    or any(message.tool_calls or message.tool_call_id is not None for message in request.messages)
                 ),
             )
         except (CapacityValidationError, SelectionContractError, ValueError):

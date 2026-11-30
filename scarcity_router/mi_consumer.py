@@ -74,9 +74,9 @@ class ModelBinding:
                 and self.subject.configuration is not None
                 and dict(self.subject.configuration).get("reasoning_effort") is None)
 
-    def matches_ollama_resource(self, entry: ResourceRegistryEntry, at: datetime,
-                                execution_binding: tuple[str, ...] | None,
-                                requested_output_tokens: int | None) -> bool:
+    def ollama_comparison_reference(self, entry: ResourceRegistryEntry, at: datetime,
+                                    execution_binding: tuple[str, ...] | None,
+                                    requested_output_tokens: int | None) -> str | None:
         subject = self.subject
         identity, caps = entry.identity, entry.capabilities
         configuration = dict(subject.configuration or ())
@@ -94,8 +94,8 @@ class ModelBinding:
                 or caps.context_evidence_valid_until is None
                 or not datetime.fromisoformat(caps.context_evidence_verified_at) <= at
                 < datetime.fromisoformat(caps.context_evidence_valid_until)):
-            return False
-        return caps.context_evidence_ref == ollama_context_reference(
+            return None
+        return ollama_context_reference(
             resource_id=identity.resource_id, model=identity.model, revision=subject.revision,
             physical_model_id=subject.physical_model_id, channel=identity.channel,
             runtime_version=subject.interface_version, configuration=subject.configuration,

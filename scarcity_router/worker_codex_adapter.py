@@ -86,6 +86,7 @@ import queue
 import re
 import selectors
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -923,6 +924,32 @@ def _kill_process_group(proc: CodexProcess) -> None:
         return
 
 
+def _terminate_owned_group_before_reap(proc: CodexProcess) -> bool:
+    """On POSIX, keep the leader waitable until the last group signal."""
+    if not hasattr(os, "waitid") or not hasattr(os, "killpg") or not hasattr(os, "getpgid"):
+        return False
+    try:
+        if os.getpgid(proc.pid) != proc.pid:
+            return False
+        flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+        # Check this is still our waitable child before signalling its group.
+        exited = os.waitid(os.P_PID, proc.pid, flags)
+        if exited is None:
+            os.killpg(proc.pid, signal.SIGTERM)
+            deadline = time.monotonic() + TERMINATE_TIMEOUT_SECONDS
+            while time.monotonic() < deadline:
+                if os.waitid(os.P_PID, proc.pid, flags) is not None:
+                    break
+                time.sleep(0.01)
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        # An exited leader can remain waitable after its entire group is gone.
+        return False
+    except (OSError, TypeError):
+        return False
+    return True
+
+
 def terminate_codex_process(proc: CodexProcess) -> bool:
     """Close stdin, terminate, bounded wait, kill the group; prove the reap.
 
@@ -935,6 +962,12 @@ def terminate_codex_process(proc: CodexProcess) -> bool:
             stdin.close()
         except (OSError, ValueError):
             pass
+    if _terminate_owned_group_before_reap(proc):
+        try:
+            _ = proc.wait(timeout=TERMINATE_TIMEOUT_SECONDS)
+            return True
+        except (subprocess.TimeoutExpired, OSError):
+            return False
     try:
         proc.terminate()
     except OSError:

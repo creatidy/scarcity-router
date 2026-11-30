@@ -3015,16 +3015,25 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
     assert mi is not None
     cut, bindings = mi.captured
     execution_bindings = dict(request.ollama_bindings)
-    resources = (*request.mi_resources, *(
-        (binding.identity, frozenset(
-            entry.identity.resource_id for entry in request.registry_snapshot.entries
-            if request.ollama_request_options_supported and not request.request.requires_reasoning_controls
-            and binding.identity in _bind_identities(entry, request.catalog)
-            and binding.matches_ollama_resource(entry, request.evaluated_at,
-                                                execution_bindings.get(entry.identity.resource_id),
-                                                request.ollama_output_limit)
-        )) for binding in bindings if cut is not None and binding.needs_ollama_context
-    ))
+    resource_constraints = list(request.mi_resources)
+    comparisons: list[dict[str, object]] = []
+    for binding in bindings:
+        if cut is None or not binding.needs_ollama_context:
+            continue
+        matched: set[str] = set()
+        for entry in request.registry_snapshot.entries:
+            if binding.identity not in _bind_identities(entry, request.catalog):
+                continue
+            resource_id = entry.identity.resource_id
+            reference = binding.ollama_comparison_reference(
+                entry, request.evaluated_at, execution_bindings.get(resource_id), request.ollama_output_limit,
+            ) if request.ollama_request_options_supported and not request.request.requires_reasoning_controls else None
+            comparisons.append({"identity": binding.identity.to_dict(), "resource_id": resource_id,
+                                "observed_reference": reference})
+            if reference is not None and reference == entry.capabilities.context_evidence_ref:
+                matched.add(resource_id)
+        resource_constraints.append((binding.identity, frozenset(matched)))
+    resources = tuple(resource_constraints)
     request = replace(request, mi_resources=resources)
     local_catalog = request.catalog
     if local_catalog.catalog_version is None:
@@ -3080,6 +3089,7 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
         "channel_constraints": [{"identity": identity.to_dict(), "channel": channel} for identity, channel in request.mi_channels],
         **({"ollama_output_limit": request.ollama_output_limit,
             "ollama_request_options_supported": request.ollama_request_options_supported,
+            "ollama_binding_comparisons": comparisons,
             "ollama_resource_constraints": [
             {"identity": identity.to_dict(), "resource_ids": sorted(resource_ids)}
             for identity, resource_ids in resources
