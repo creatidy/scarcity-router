@@ -1829,19 +1829,16 @@ def _evaluate_resource(
         *output_context,
         configured_reasoning_required=configured_reasoning_required,
     )
-    if mi_baseline is not None and on_mi_exclusion is not None and "output_limit_insufficient" in compatibility_codes:
+    if mi_baseline is not None and on_mi_exclusion is not None:
         old_limit, _ = _request_output_context(request, entry, mi_baseline)
         new_limit, resolved = output_context
-        if resolved and new_limit is not None and (old_limit is None or new_limit < old_limit):
-            for demand, enforce in ((request.maximum_output_tokens, True), (requirement.hard_constraints.minimum_output_tokens, False)):
-                if (route_output_code(entry.capabilities, hard_output_tokens=new_limit, requested_output_tokens=demand,
-                                      variant_resolved=True, enforce_limit=enforce) == "output_limit_insufficient"
-                        and route_output_code(entry.capabilities, hard_output_tokens=old_limit, requested_output_tokens=demand,
-                                              variant_resolved=True, enforce_limit=enforce) is None):
-                    variant = (request.explicit_variant or (request.pinned_target.model.variant if request.pinned_target is not None
-                                                          else entry.identity.variant))
-                    on_mi_exclusion(entry.identity, tuple(item for item in bound if item.variant == variant))
-                    break
+        ceiling = entry.capabilities.output_limit_tokens
+        if (resolved and new_limit is not None and old_limit is not None and new_limit < old_limit
+                and ((request.maximum_output_tokens is not None and entry.capabilities.output_limit_control is False)
+                     or ((request.maximum_output_tokens is not None or requirement.hard_constraints.minimum_output_tokens is not None)
+                         and (ceiling is None or new_limit < ceiling)))):
+            variant = request.pinned_target.model.variant if request.pinned_target is not None else request.explicit_variant or entry.identity.variant
+            on_mi_exclusion(entry.identity, tuple(item for item in bound if item.variant == variant))
     if compatibility_codes:
         return _ResourceGate(
             entry=entry,
@@ -3363,6 +3360,7 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
 
     eligible_gates: dict[tuple[str, str, str], list[_ResourceGate]] = {}
     resource_exclusions: list[TargetExclusion] = []
+    effort_exclusions: list[tuple[str, ModelIdentity]] = []
     scoped_evaluations: list[CandidateEvaluation] = []
     if request.catalog.catalog_version is None:
         entries_by_key = {_identity_key(entry.identity): entry for entry in request.catalog.entries}
@@ -3383,6 +3381,7 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
                 entry = local.entries[0]
                 pin_effort = request.request.pinned_target.reasoning_effort if request.request.pinned_target is not None else None
                 if pin_effort is not None and entry.reasoning_effort != pin_effort:
+                    effort_exclusions.append((gate.entry.identity.resource_id, entry.identity))
                     resource_exclusions.append(TargetExclusion(
                         resource_id=gate.entry.identity.resource_id, stage="binding",
                         reason_codes=("reasoning_effort_unverified",), channel=gate.entry.identity.channel,
@@ -3460,13 +3459,13 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
             expired_promotions=expired_promotions,
             reason_codes=tuple(sorted({"no_eligible_target"} | codes_extra)),
             pinned=has_pin,
-        ), mi_participated=mi_participated, observer_gate_exclusions=tuple(
+        ), mi_participated=mi_participated, observer_gate_exclusions=(*effort_exclusions, *(
             (gate.entry.identity.resource_id, identity)
             for gate in gates if not gate.qualified
             for identity in gate.bound_identities
             if (pin is not None or pin_model is not None) and relevant(gate.entry.identity, identity)
             and (gate.stage in ("availability", "compatibility") or (gate.entry.identity.resource_id, identity) in mi_exclusions)
-        ))
+        )))
 
     selected_identity = selection.selected.identity
     selected_gates = (

@@ -72,6 +72,28 @@ def serialized_identities(value: object) -> set[tuple[str, str, str]]:
 
 
 class ExecutableContractTests(unittest.TestCase):
+    def test_observer_projection_keeps_exact_pin_effort_refusal(self) -> None:
+        from scarcity_router.model_inventory import DiscoveredModel
+        from scarcity_router.observer_contract import project_route_decision
+        from tests.test_logical_model_resolution import derived_world, make_derived_application
+
+        registry, catalog = derived_world((DiscoveredModel("synthetic-model", ("high",)),))
+        application = make_derived_application(registry, catalog)
+        projections: list[dict[str, object]] = []
+        result = application.select_executable(client_id=CLIENT_ID, document={
+            "schema_version": 1,
+            "model": "sr-pin:personal-openai:synthetic-model:high/openai/synthetic-model/high~low",
+            "requirement": {"task_level": "L0", "capability_minima": {}, "hard_constraints": {}},
+            "binding": {},
+        }, observe=lambda response, decision: projections.append(project_route_decision(
+            response["route"], gate_exclusions=decision.observer_gate_exclusions)))
+        self.assertIsNone(result["execution"])
+        self.assertEqual(1, len(projections))
+        self.assertEqual({"provider": "openai", "model": "synthetic-model", "variant": "high"}, projections[0]["model"])
+        self.assertEqual({"code": "reasoning_effort_unverified", "stage": "binding"}, projections[0]["reason"])
+        self.assertNotIn("personal-openai", repr(projections[0]))
+        self.assertNotIn("'low'", repr(projections[0]))
+
     def test_runtime_inventory_select_prepare_admit_and_dispatch_round_trip(self) -> None:
         from tests.test_logical_model_resolution import derived_world, make_derived_application
         from scarcity_router.model_inventory import DiscoveredModel

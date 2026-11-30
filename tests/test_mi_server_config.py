@@ -92,6 +92,13 @@ class MIServerConfigTests(unittest.TestCase):
         decision = route_request(replace(request, mi_admission=admission))
         self.assertIsNone(decision.target)
         self.assertIn("output_limit_insufficient", next(item for item in decision.target_exclusions if item.resource_id == pin.resource_id).reason_codes)
+        compatible_limit = replace(request, request=RequestBinding(pinned_target=pin, requires_streaming=True),
+            task_requirement=TaskRequirement("L2", CapabilityMinima(), hard_constraints=HardConstraints(minimum_output_tokens=32)))
+        incompatible = route_request(replace(compatible_limit, mi_admission=admission))
+        self.assertIsNone(incompatible.target)
+        exclusion = next(item for item in incompatible.target_exclusions if item.resource_id == pin.resource_id)
+        self.assertEqual(("compatibility_unknown",), exclusion.reason_codes)
+        assert incompatible.mi_use is not None and incompatible.decision_id is not None
         assert decision.mi_use is not None and decision.mi_use.cut is not None and decision.decision_id is not None
         cut = decision.mi_use.cut
         with tempfile.TemporaryDirectory() as tmp:
@@ -99,6 +106,7 @@ class MIServerConfigTests(unittest.TestCase):
             self.addCleanup(store.close)
             server = MIServer(fixture.consumer(fixture.public()), cut.reference, store, hashlib.sha256(cut.data).hexdigest())
             ref = server.retain(decision.mi_use)
+            incompatible_ref = server.retain(incompatible.mi_use)
             replacement = fixture.public()
             publication = Path(tmp) / "replacement.json"
             data, replacement_ref = fixture.encoded(replacement)
@@ -109,6 +117,8 @@ class MIServerConfigTests(unittest.TestCase):
             self.assertNotEqual(cut.reference, server.reference)
             self.assertEqual({"status": "verified", "publication": asdict(cut.reference)},
                              verify_route_publication(store, decision.decision_id, ref))
+            self.assertEqual({"status": "verified", "publication": asdict(cut.reference)},
+                             verify_route_publication(store, incompatible.decision_id, incompatible_ref))
 
     def test_no_effort_ollama_requires_a_direct_chat_binding(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
