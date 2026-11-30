@@ -438,6 +438,19 @@ def _probe_codex_version(
                             if len(output) + len(chunk) > MAX_PROBE_OUTPUT_BYTES:
                                 return None, None, "version_unparseable"
                             output.extend(chunk)
+            # EOF is not process completion. Observe exit without reaping so
+            # cleanup still owns the group even if the leader has exited.
+            flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None, None, "version_probe_failed"
+                exited = os.waitid(os.P_PID, proc.pid, flags)
+                if exited is not None:
+                    if exited.si_code != os.CLD_EXITED or exited.si_status != 0:
+                        return None, None, "version_probe_failed"
+                    break
+                time.sleep(min(0.01, remaining))
         except (OSError, ValueError, AttributeError):
             return None, None, "version_probe_failed"
     finally:

@@ -1842,6 +1842,21 @@ class CodexAdapterTests(CodexAdapterHarness):
                 if probe.ident is not None:
                     probe.join(timeout=2)
 
+    @unittest.skipUnless(hasattr(os, "waitid"), "requires a waitable POSIX child")
+    def test_version_probe_requires_child_exit_after_pipe_eof(self) -> None:
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as stdout, os.fdopen(write_fd, "wb") as writer:
+            _ = writer.write(b"codex-cli 0.155.1\n")
+            writer.close()
+            proc = Mock(stdin=None, stdout=stdout, stderr=None, pid=123)
+            with (patch.object(os, "waitid", return_value=None) as observe,
+                  patch("scarcity_router.worker_codex_adapter.terminate_codex_process", return_value=True) as cleanup):
+                result = probe_codex_version(FAKE, spawner=lambda _: cast(CodexProcess, proc), timeout=0.1)
+            self.assertEqual((None, "version_probe_failed"), result)
+            observe.assert_called_with(os.P_PID, 123, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            cleanup.assert_called_once_with(proc)
+            self.assertTrue(stdout.closed)
+
     # ── resource snapshots ─────────────────────────────────────────────
 
     def test_snapshot_ok_when_every_gate_passes(self) -> None:
