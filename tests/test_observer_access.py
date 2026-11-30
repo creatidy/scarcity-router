@@ -19,7 +19,7 @@ from scarcity_router.capacity import CapacityWindow
 from scarcity_router.model_inventory import DiscoveredModel, ModelInventoryReport, SourceInventory
 from scarcity_router.observer_contract import project_route_decision, project_snapshot
 from scarcity_router.resource_state import QuotaFact, ResourceHealth, ResourceIdentity, ResourceRegistration, ResourceStateSnapshot
-from scarcity_router.routing_core import ClientAuthorization, PinnedTarget
+from scarcity_router.routing_core import ClientAuthorization
 from scarcity_router.selection_types import ModelIdentity
 from scarcity_router.server_config import ResourceConfig, ServerConfiguration, SourceConfig
 from scarcity_router.server_store import MIGRATIONS, STORE_FILE_NAME, ServerStore, ServerStoreError
@@ -75,8 +75,13 @@ class ObserverAccessTests(ServerHarness):
         for invalid in ({"decision_id": "rd-1"}, {**query, "extra": True}, {"decision_id": "0" * 257}):
             self.assertEqual(400, self.exchange("POST", path, invalid, headers=headers, with_session=False)[0])
         self.assertEqual(401, self.exchange("GET", "/v1/models", headers=headers, with_session=False)[0])
+        readable_id = "rd-" + "4" * 32
+        readable = json.dumps({**projected, "decision_id": readable_id, "mi_utilization": None}).encode()
+        store.retain_observer_route(self.client_id, readable_id, readable, equivalence=readable)
+        readable_query = {"decision_id": readable_id}
+        self.assertEqual(200, self.exchange("POST", path, readable_query, headers=headers, with_session=False)[0])
         self.plane.service_revoke_client_key(self.client_id)
-        self.assertEqual(404, self.exchange("POST", path, query, headers=headers, with_session=False)[0])
+        self.assertEqual(404, self.exchange("POST", path, readable_query, headers=headers, with_session=False)[0])
 
     def test_roles_are_hash_only_isolated_and_individually_revocable(self) -> None:
         records = {record.client_id: record for record in self.plane.store.list_client_keys()}
@@ -340,16 +345,16 @@ class ObserverAccessTests(ServerHarness):
 class ObserverDecisionProjectionTests(TestCase):
     def test_exact_pin_exclusion_requires_visibility_and_identity(self) -> None:
         model = ModelIdentity("ollama", "example", "unconfigured")
-        pin = PinnedTarget(resource_id="known", model=model)
+        scoped = (("known", model),)
         exclusion = {"resource_id": "known", "provider": model.provider, "model": model.model,
                      "stage": "availability", "reason_codes": ["adapter_unavailable"]}
         decision: dict[str, object] = {"decision_id": "rd-" + "3" * 32, "target": None,
                     "reason_codes": ["pinned_request_failed"], "selection": {"closest_candidates": [], "excluded": []}}
-        actual = project_route_decision({**decision, "target_exclusions": [exclusion]}, excluded_pin=pin)
+        actual = project_route_decision({**decision, "target_exclusions": [exclusion]}, gate_exclusions=scoped)
         self.assertEqual(model.to_dict(), actual["model"])
         self.assertEqual({"code": "adapter_unavailable", "stage": "availability"}, actual["reason"])
         restricted = {"resource_id": "restricted", "stage": "availability", "reason_codes": ["adapter_unavailable"]}
-        actual = project_route_decision({**decision, "target_exclusions": [restricted]}, excluded_pin=pin)
+        actual = project_route_decision({**decision, "target_exclusions": [restricted]}, gate_exclusions=scoped)
         self.assertIsNone(actual["model"])
         self.assertEqual({"code": "pinned_request_failed"}, actual["reason"])
 

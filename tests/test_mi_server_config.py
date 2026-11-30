@@ -17,7 +17,7 @@ from unittest import mock
 from scarcity_router.control_api import ControlPlane, GenerationTester
 from scarcity_router.gateway_contracts import GatewayError
 from scarcity_router.gateway_openai import parse_chat_completion_request
-from scarcity_router.mi_server_config import load_mi_server_config, verify_route_publication
+from scarcity_router.mi_server_config import MIServer, load_mi_server_config, verify_route_publication
 from scarcity_router.mi_consumer import canonical, ollama_context_reference
 from scarcity_router.resource_state import ExecutionCapabilities, RegistrySnapshot, ResourceHealth, ResourceIdentity, ResourceRegistryEntry, ResourceStateSnapshot
 from scarcity_router.routing_core import ClientRoutingProfile, PinnedTarget, RequestBinding, RouteRequest, admit_pinned_target, route_request
@@ -81,6 +81,35 @@ def ollama_public(interface: str = "/v1/chat/completions", *, channel: str = "se
 
 
 class MIServerConfigTests(unittest.TestCase):
+    def test_exact_pin_output_gate_retains_the_original_mi_publication(self) -> None:
+        from tests.test_mi_admission import ActiveMIAdmissionTests
+
+        request, admission = ActiveMIAdmissionTests().world(amount=32, meaning="output-allowance")
+        pin = PinnedTarget("openai-sub", request.catalog.entries[0].identity)
+        request = replace(request, request=RequestBinding(pinned_target=pin),
+            task_requirement=TaskRequirement("L2", CapabilityMinima(), hard_constraints=HardConstraints(minimum_output_tokens=33)))
+        self.assertIsNotNone(route_request(request).target)
+        decision = route_request(replace(request, mi_admission=admission))
+        self.assertIsNone(decision.target)
+        self.assertIn("output_limit_insufficient", next(item for item in decision.target_exclusions if item.resource_id == pin.resource_id).reason_codes)
+        assert decision.mi_use is not None and decision.mi_use.cut is not None and decision.decision_id is not None
+        cut = decision.mi_use.cut
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ServerStore.open(Path(tmp))
+            self.addCleanup(store.close)
+            server = MIServer(fixture.consumer(fixture.public()), cut.reference, store, hashlib.sha256(cut.data).hexdigest())
+            ref = server.retain(decision.mi_use)
+            replacement = fixture.public()
+            publication = Path(tmp) / "replacement.json"
+            data, replacement_ref = fixture.encoded(replacement)
+            _ = publication.write_bytes(data)
+            config = Path(tmp) / "trust.json"
+            _ = config.write_text(json.dumps(configuration(publication, replacement, replacement_ref)))
+            server.reload(config)
+            self.assertNotEqual(cut.reference, server.reference)
+            self.assertEqual({"status": "verified", "publication": asdict(cut.reference)},
+                             verify_route_publication(store, decision.decision_id, ref))
+
     def test_no_effort_ollama_requires_a_direct_chat_binding(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "trust.json"
@@ -319,6 +348,9 @@ class OllamaMIHTTPTests(ServerHarness):
             self.assertEqual(200, status, unavailable)
             self.assertEqual({"status": "verified", "publication": asdict(original)},
                              cast(dict[str, object], unavailable)["mi_evidence"])
+            refused = cast(dict[str, object], unavailable)
+            self.assertEqual({"provider": "ollama", "model": "synthetic-model", "variant": "unconfigured"}, refused["model"])
+            self.assertEqual({"code": "resource_blocked", "stage": "authorization"}, refused["reason"])
             unrelated, other_route = route(993, "observer-unbound-model")
             self.assertIsNotNone(other_route["execution"])
             status, unbound = lookup(unrelated, observer["api_key"])

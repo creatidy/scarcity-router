@@ -11,7 +11,7 @@ import re
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
-    from .routing_core import PinnedTarget
+    from .selection_types import ModelIdentity
 
 _NULLABLE = frozenset({
     "worker_connected", "observed_at", "inventory_observed_at", "health", "variant", "reason", "lifecycle",
@@ -35,7 +35,7 @@ def is_route_decision_id(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"rd-[0-9a-f]{32}", value) is not None
 
 
-def project_route_decision(route: object, *, excluded_pin: PinnedTarget | None = None) -> dict[str, object]:
+def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, ModelIdentity], ...] = ()) -> dict[str, object]:
     """Project from the originating client's authorization-filtered route."""
     document = _object(route)
     decision_id = document["decision_id"]
@@ -70,16 +70,17 @@ def project_route_decision(route: object, *, excluded_pin: PinnedTarget | None =
                 if code in codes:
                     reason = {"code": code}
                     break
-            if excluded_pin is not None:
-                # The producer proved the exact identity was bound. The public
-                # route still has to confirm visibility of that resource.
-                matches = [exclusion for item in _list(document["target_exclusions"])
-                           if (exclusion := _object(item)).get("resource_id") == excluded_pin.resource_id
-                           and exclusion.get("provider") == excluded_pin.model.provider
-                           and exclusion.get("model") == excluded_pin.model.model]
+            if gate_exclusions:
+                # Only use exclusions the route matched to the requested model
+                # and the public projection independently confirmed visible.
+                exclusions = [_object(item) for item in _list(document["target_exclusions"])]
+                matches = {(identity, cast(str, exclusion["stage"]), cast(str, _list(exclusion["reason_codes"])[0]))
+                           for resource_id, identity in gate_exclusions for exclusion in exclusions
+                           if exclusion.get("resource_id") == resource_id and exclusion.get("provider") == identity.provider
+                           and exclusion.get("model") == identity.model}
                 if len(matches) == 1:
-                    model = excluded_pin.model.to_dict()
-                    reason = {"code": _list(matches[0]["reason_codes"])[0], "stage": matches[0]["stage"]}
+                    identity, stage, code = next(iter(matches))
+                    model, reason = identity.to_dict(), {"code": code, "stage": stage}
     return {"schema_version": 1, "decision_id": decision_id,
             "outcome": "selected" if target is not None else "rejected", "model": model, "reason": reason}
 
