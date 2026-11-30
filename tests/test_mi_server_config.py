@@ -371,7 +371,8 @@ class OllamaMIHTTPTests(ServerHarness):
 
         def route(minimum: int, model: str = "synthetic-model", *, tools: bool = False,
                   output_minimum: int | None = None, output_maximum: int | None = None) -> tuple[str, dict[str, object]]:
-            constraints: dict[str, object] = {"minimum_input_context_tokens": minimum, "requires_tool_use": tools}
+            constraints: dict[str, object] = {"minimum_input_context_tokens": minimum, "requires_tool_use": tools,
+                                              "required_model": {"provider": "ollama", "model": model}}
             if output_minimum is not None:
                 constraints["minimum_output_tokens"] = output_minimum
             status, response, _ = self.exchange("POST", "/v1/route", {

@@ -3232,7 +3232,8 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
 
     def matches_required_identity(identity: ModelIdentity) -> bool:
         return ((hard.required_provider is None or identity.provider == hard.required_provider)
-                and (hard.required_model is None or identity.model == hard.required_model)
+                and (hard.required_model is None or (identity.provider, identity.model)
+                     == (hard.required_model.provider, hard.required_model.model))
                 and (hard.required_variant is None or identity.variant == hard.required_variant))
 
     def relevant(resource: ResourceIdentity, identity: ModelIdentity) -> bool:
