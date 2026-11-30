@@ -84,6 +84,7 @@ import os
 import platform as _platform
 import queue
 import re
+import selectors
 import shutil
 import subprocess
 import sys
@@ -640,6 +641,7 @@ class CodexSession:
         self._unknown_notifications: int = 0
         self._closed: bool = False
         self._drainer: threading.Thread | None = None
+        self._stop_stderr: threading.Event = threading.Event()
         #: D-062: when set (tool-bridge sessions only), an
         #: ``item/tool/call`` server request is HELD for the turn loop —
         #: it is answered only with the harness's result, never refused
@@ -664,15 +666,33 @@ class CodexSession:
     def _drain_stderr(self, stream: IO[bytes]) -> None:
         """Discard stderr in fixed-size chunks and saturate its byte count."""
         try:
-            # Stopping at the cap can fill the pipe and block the child
-            # before it writes its terminal event to stdout.
-            while True:
-                chunk = stream.read(4096)
-                if not chunk:
-                    return
-                self._stderr_bytes_seen = min(self._stderr_cap, self._stderr_bytes_seen + len(chunk))
+            try:
+                fd = stream.fileno()
+            except (AttributeError, OSError, ValueError):
+                # In-memory streams supplied by injected spawners.
+                while not self._stop_stderr.is_set() and (chunk := stream.read(4096)):
+                    self._stderr_bytes_seen = min(self._stderr_cap, self._stderr_bytes_seen + len(chunk))
+                return
+            os.set_blocking(fd, False)
+            with selectors.PollSelector() as poller:
+                _ = poller.register(fd, selectors.EVENT_READ)
+                while not self._stop_stderr.is_set():
+                    if not poller.select(timeout=0.05):
+                        continue
+                    try:
+                        chunk = os.read(fd, 4096)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        return
+                    self._stderr_bytes_seen = min(self._stderr_cap, self._stderr_bytes_seen + len(chunk))
         except (OSError, ValueError):
-            return
+            pass
+        finally:
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
 
     # -- writing -----------------------------------------------------------
 
@@ -858,10 +878,8 @@ class CodexSession:
     def close(self) -> bool:
         """Graceful stdin-close shutdown, then bounded terminate/kill/reap.
 
-        Shutdown owns every activity it started: the reader thread is
-        stopped and joined, the stderr drainer is joined, and both pipe
-        handles are closed explicitly once the child is reaped (both are
-        at EOF then) — no descriptor or thread outlives the session.
+        Stop and join both reader threads without requiring EOF. Each
+        running reader owns its stream and closes it itself.
         """
         if self._closed:
             return True
@@ -869,15 +887,15 @@ class CodexSession:
         reaped = terminate_codex_process(self._proc)
         self._reader.close()
         self._reader.join(timeout=1.0)
+        self._stop_stderr.set()
         if self._drainer is not None:
             self._drainer.join(timeout=1.0)
             self._drainer = None
-        for stream in (self._proc.stdout, self._proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except (OSError, ValueError):
-                    pass
+        elif self._proc.stderr is not None:
+            try:
+                self._proc.stderr.close()
+            except (OSError, ValueError):
+                pass
         return reaped
 
     @property

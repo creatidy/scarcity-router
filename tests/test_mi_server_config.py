@@ -15,6 +15,8 @@ from typing import Callable, cast, override
 from unittest import mock
 
 from scarcity_router.control_api import ControlPlane, GenerationTester
+from scarcity_router.gateway_contracts import GatewayError
+from scarcity_router.gateway_openai import parse_chat_completion_request
 from scarcity_router.mi_server_config import load_mi_server_config
 from scarcity_router.mi_consumer import canonical, ollama_context_reference
 from scarcity_router.resource_state import ExecutionCapabilities, ResourceHealth, ResourceIdentity, ResourceRegistryEntry, ResourceStateSnapshot
@@ -25,10 +27,13 @@ from scarcity_router.selector import canonical_instant
 from scarcity_router.server_store import ServerStore, ServerStoreError
 from scarcity_router.status import StatusCollectors
 from tests import test_mi_consumer as fixture
+from tests.gateway_fixtures import ScriptedAdapter
 from tests.server_fixtures import ServerHarness
 from model_intelligence.contract import PublicEvidence
 from model_intelligence.evidence import ModelClaim, NativeLimit
 from model_intelligence.publication import CutReference
+
+OLLAMA_CONFIGURATION = (("context", "8192"), ("max_output_tokens", None))
 
 
 def configuration(publication: Path, public: PublicEvidence | None = None,
@@ -67,7 +72,7 @@ def ollama_public(interface: str = "/v1/chat/completions") -> PublicEvidence:
     subject = replace(fixture.SUBJECT, model_id="ollama/synthetic-model", provider_id="ollama",
                       channel="server_direct_http", revision="synthetic-revision", interface_id=interface,
                       interface_provider_id="ollama", interface_version="0.33.1",
-                      configuration=(("context", "8192"),))
+                      configuration=OLLAMA_CONFIGURATION)
     claim = public.evidence.claims[0]
     assert isinstance(claim, ModelClaim)
     return replace(public, applicability=replace(public.applicability, channel=subject.channel,
@@ -90,7 +95,7 @@ class MIServerConfigTests(unittest.TestCase):
                     context_evidence_ref=ollama_context_reference(
                         resource_id=resource_id, model="synthetic-model", revision="synthetic-revision",
                         physical_model_id=None, channel="server_direct_http", runtime_version="0.33.1",
-                        configuration=(("context", "8192"),), execution_binding=("ollama", "http://127.0.0.1:11434", "")),
+                        configuration=OLLAMA_CONFIGURATION, execution_binding=("ollama", "http://127.0.0.1:11434", "")),
                 ), None, None, "never_observed", False,
             )
             for interface, matches in (("/v1/chat/completions", True), ("/api/generate", False)):
@@ -103,7 +108,7 @@ class MIServerConfigTests(unittest.TestCase):
                     config.consumer.load(config.publication, config.reference)
                     _, (binding,) = config.consumer.capture()
                     self.assertEqual(matches, binding.matches_ollama_resource(
-                        attested, fixture.T, ("ollama", "http://127.0.0.1:11434", "")))
+                        attested, fixture.T, ("ollama", "http://127.0.0.1:11434", ""), None))
 
     def test_worker_reassignment_changes_ollama_binding(self) -> None:
         owner = mock.Mock(return_value="worker-1")
@@ -271,10 +276,13 @@ class OllamaMIHTTPTests(ServerHarness):
                 "freshness_ttl_seconds": 300,
                 "capabilities": {
                     "context_limit_tokens": 8192,
+                    "output_limit_tokens": 256,
+                    "output_limit_control": True,
                     "context_evidence_ref": ollama_context_reference(
                         resource_id=attested_id or resource_id, model="synthetic-model", revision=revision,
                         physical_model_id=None, channel="server_direct_http", runtime_version="0.33.1",
-                        configuration=(("context", context),), execution_binding=("ollama", "http://127.0.0.1:11434", "")),
+                        configuration=(("context", context), ("max_output_tokens", None)),
+                        execution_binding=("ollama", "http://127.0.0.1:11434", "")),
                     "context_evidence_runtime_version": "0.33.1",
                     "context_evidence_verified_at": canonical_instant(fixture.T - fixture.DAY),
                     "context_evidence_valid_until": canonical_instant(fixture.T + fixture.DAY),
@@ -322,6 +330,30 @@ class OllamaMIHTTPTests(ServerHarness):
             status, verified, _ = self.exchange("POST", "/v1/mi/verify-projection", verify,
                                                 headers=headers, with_session=False)
             self.assertEqual((200, {"schema_version": 1, "valid": True}), (status, verified))
+
+        application = self.plane.current_application()
+        executable: dict[str, object] = {"schema_version": 1, "model": "synthetic-model", "requirement": {
+            "task_level": "L0", "capability_minima": {}, "hard_constraints": {},
+        }}
+        baseline_execution = application.select_executable(client_id=self.client_id, document={**executable, "binding": {}})
+        self.assertIsNotNone(baseline_execution["execution"])
+        changed_execution = application.select_executable(client_id=self.client_id, document={
+            **executable, "binding": {"maximum_output_tokens": 32},
+        })
+        self.assertIsNone(changed_execution["execution"])
+        self.assertIn(b"resource_blocked", canonical(changed_execution["route"]))
+        backend = application.adapters.resolve("server_direct_http")
+        assert backend is not None
+        offline = ScriptedAdapter()
+        chat: dict[str, object] = {"model": "synthetic-model", "messages": [{"role": "user", "content": "test"}]}
+        with mock.patch.object(type(backend), "execute", side_effect=offline.execute):
+            _ = application.execute(client_id=self.client_id, request=parse_chat_completion_request(chat))
+            self.assertEqual(1, offline.dispatch_count)
+            self.assertIsNone(offline.dispatches[0].max_output_tokens)
+            for options in ({"max_completion_tokens": 32}, {"temperature": 0.5}):
+                with self.subTest(options=options), self.assertRaises(GatewayError):
+                    _ = application.execute(client_id=self.client_id, request=parse_chat_completion_request({**chat, **options}))
+            self.assertEqual(1, offline.dispatch_count)
 
         for change in ({"revision": "changed-revision"}, {"context": "16384"}):
             self.plane.service_remove_resource("matching")

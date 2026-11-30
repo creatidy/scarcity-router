@@ -1868,6 +1868,11 @@ class GatewayApplication:
                     if adapters.supports_resource(entry.identity)) if current else None),
                 mi_admission=mi_admission,
                 ollama_bindings=tuple(state.ollama_bindings.items()),
+                ollama_output_limit=caps.requested_output_tokens,
+                ollama_request_options_supported=not (
+                    request.generation_params or request.tool_choice is not None or request.response_format is not None
+                    or caps.requires_tool_calls or caps.requires_tool_results or caps.requires_structured_output
+                ),
             )
         except (CapacityValidationError, SelectionContractError, ValueError):
             raise GatewayError.api(
@@ -2105,12 +2110,15 @@ class GatewayApplication:
                 raise GatewayError.api("current source policy evidence is unavailable", code="state_unavailable", http_status=503) from None
             if availability_failure_codes(current_entry, reports):
                 raise GatewayError.permission("the current source remains blocked by eligibility policy", code="source_policy_blocked")
+        expected_worker_binding: tuple[str, str] | None = None
         if target.context_evidence_ref is not None:
             capabilities = current_entry.capabilities
             now_text = canonical_instant(assessed_at)
             admitted_binding = state.ollama_bindings.get(target.resource.resource_id)
-            if ((admitted_binding is not None and target.context_evidence_ref.startswith("omictx1:")
-                 and current_adapters.ollama_binding(current_entry.identity) != admitted_binding)
+            ollama_attested = admitted_binding is not None and target.context_evidence_ref.startswith("omictx1:")
+            if ((ollama_attested and (current_adapters.ollama_binding(current_entry.identity) != admitted_binding
+                 or (request.capabilities.requested_output_tokens is not None
+                     and (capabilities.output_limit_control is not True or state.normalized_output_limit))))
                     or capabilities.context_evidence_ref != target.context_evidence_ref
                     or capabilities.context_evidence_runtime_version != target.context_evidence_runtime_version
                     or capabilities.context_evidence_verified_at != target.context_evidence_verified_at
@@ -2119,6 +2127,9 @@ class GatewayApplication:
                     or target.context_evidence_verified_at is None or target.context_evidence_valid_until is None
                     or not (target.context_evidence_verified_at <= now_text < target.context_evidence_valid_until)):
                 raise GatewayError.api("the selected source context evidence changed or expired; retry with current evidence", code="context_evidence_stale", http_status=503)
+            if (ollama_attested and admitted_binding is not None and len(admitted_binding) == 2
+                    and target.resource.channel == "worker_bridged"):
+                expected_worker_binding = (admitted_binding[0], admitted_binding[1])
         state.call_fact_entry = current_entry
         state.assurance_at = assessed_at
         if strict:
@@ -2215,6 +2226,8 @@ class GatewayApplication:
             ),
             generation_params=request.generation_params or {},
         )
+        if expected_worker_binding is not None:
+            context = replace(context, expected_worker_binding=expected_worker_binding)
         result = adapter.execute(call, context)
         # D-062: a continuation-capable channel that suspended for a
         # client tool registered the continuation through the context's

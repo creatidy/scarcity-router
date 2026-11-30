@@ -2501,6 +2501,8 @@ class RouteRequest:
     mi_channels: tuple[tuple[ModelIdentity, str | None], ...] = ()
     mi_resources: tuple[tuple[ModelIdentity, frozenset[str]], ...] = ()
     ollama_bindings: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    ollama_request_options_supported: bool = True
+    ollama_output_limit: int | None = None
 
     def __post_init__(self) -> None:
         _ = _v_instance_of(self.catalog, ModelCatalog, "route_request.catalog")
@@ -3016,10 +3018,11 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
     resources = (*request.mi_resources, *(
         (binding.identity, frozenset(
             entry.identity.resource_id for entry in request.registry_snapshot.entries
-            if not request.request.requires_reasoning_controls
+            if request.ollama_request_options_supported and not request.request.requires_reasoning_controls
             and binding.identity in _bind_identities(entry, request.catalog)
             and binding.matches_ollama_resource(entry, request.evaluated_at,
-                                                execution_bindings.get(entry.identity.resource_id))
+                                                execution_bindings.get(entry.identity.resource_id),
+                                                request.ollama_output_limit)
         )) for binding in bindings if cut is not None and binding.needs_ollama_context
     ))
     request = replace(request, mi_resources=resources)
@@ -3075,7 +3078,9 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
         "bindings": [asdict(binding) for binding in mi.captured[1]],
         "blocked": [item.to_dict() for item in sorted(request.mi_blocked | blocked, key=_identity_key)],
         "channel_constraints": [{"identity": identity.to_dict(), "channel": channel} for identity, channel in request.mi_channels],
-        **({"ollama_resource_constraints": [
+        **({"ollama_output_limit": request.ollama_output_limit,
+            "ollama_request_options_supported": request.ollama_request_options_supported,
+            "ollama_resource_constraints": [
             {"identity": identity.to_dict(), "resource_ids": sorted(resource_ids)}
             for identity, resource_ids in resources
         ]} if resources else {}),

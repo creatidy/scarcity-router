@@ -1058,7 +1058,7 @@ class WorkerEndpoint:
         with self._lock:
             self._sessions[id(session)] = session
 
-    def session_for_resource(self, resource_id: str) -> WorkerSession:
+    def session_for_resource(self, resource_id: str, *, expected_worker_id: str | None = None) -> WorkerSession:
         """The one session that may execute ``resource_id`` — the CONFIGURED
         owner's live authenticated session, with the owner's own valid
         report as availability evidence.
@@ -1070,6 +1070,8 @@ class WorkerEndpoint:
         never a route to another worker.
         """
         configured = self.configured_owner(resource_id)
+        if expected_worker_id is not None and configured != expected_worker_id:
+            raise WorkerDispatchError("resource_unbound", "the selected resource's worker binding changed")
         if configured is None:
             raise WorkerDispatchError(
                 "resource_unbound",
@@ -1156,9 +1158,10 @@ class WorkerEndpoint:
         with self._lock:
             self._last_connected_at[worker_id] = stamp.replace("+00:00", "Z")
 
-    def submit_execute_for_resource(self, message: ExecuteMessage, resource_id: str) -> PendingAttempt:
+    def submit_execute_for_resource(self, message: ExecuteMessage, resource_id: str, *,
+                                    expected_worker_id: str | None = None) -> PendingAttempt:
         """Route one execute message to the session bound to ``resource_id``."""
-        session = self.session_for_resource(resource_id)
+        session = self.session_for_resource(resource_id, expected_worker_id=expected_worker_id)
         return session.submit_execute(message)
 
     def continuation_capable_resource_ids(

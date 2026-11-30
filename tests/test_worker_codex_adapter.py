@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from collections.abc import Callable
 from dataclasses import replace
@@ -23,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast, override
+from unittest.mock import Mock
 
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
@@ -50,6 +52,8 @@ from scarcity_router.worker_codex_adapter import (  # noqa: E402
     CONTROLLED_CONFIG_NAME,
     MAX_MODEL_PAGES,
     CodexLocalAdapter,
+    CodexProcess,
+    CodexSession,
     CodexSpawnSpec,
     check_sandbox_availability,
     default_codex_spawner,
@@ -1737,6 +1741,32 @@ class CodexAdapterTests(CodexAdapterHarness):
         for stream in (popen.stdin, popen.stdout, popen.stderr):
             if stream is not None:
                 stream.close()
+
+    def test_session_closes_stderr_while_an_inherited_writer_is_still_open(self) -> None:
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as stderr, TemporaryDirectory() as tmp:
+            with (Path(tmp) / "stdout").open("w+b") as stdout:
+                process = Mock(stdin=None, stdout=stdout, stderr=stderr, wait=Mock(return_value=0))
+                session = CodexSession(cast(CodexProcess, process), stderr_cap_bytes=1)
+                session.start()
+                finished: list[bool] = []
+                closer = threading.Thread(target=lambda: finished.append(session.close()), daemon=True)
+                try:
+                    _ = os.write(write_fd, b"synthetic")
+                    cutoff = time.monotonic() + 2
+                    while session.stderr_bytes_seen != 1 and time.monotonic() < cutoff:
+                        time.sleep(0.005)
+                    self.assertEqual(1, session.stderr_bytes_seen)
+                    closer.start()
+                    closer.join(timeout=2)
+                    self.assertEqual([True], finished)
+                    self.assertTrue(stderr.closed)
+                finally:
+                    os.close(write_fd)
+                    if closer.ident is not None:
+                        closer.join(timeout=2)
+                    else:
+                        _ = session.close()
 
     def test_unadopted_controlled_home_fails_closed(self) -> None:
         harness = self._harness(_scenario(init="mismatch-home"))

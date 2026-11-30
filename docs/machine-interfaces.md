@@ -944,6 +944,13 @@ Router channel, Ollama interface/version, and a nonempty effective configuration
 Scope, subject and claim must agree. A raw `/api/generate` allowance does not
 apply to `/v1/chat/completions`.
 
+An Ollama chat claim must state its output reservation (`max_output_tokens`) in the exact
+configuration as a decimal string, or as null to attest the independently
+verified default with the parameter omitted. An explicit reservation must
+match the requested output limit and the channel must attest output-limit
+control. Requests with additional generation parameters, tools or structured
+output do not use the claim; Router does not infer their applicability.
+
 Independently verify the local resource facts and its input ceiling before
 opting in. In the existing administrator-owned capability registration, set
 `context_limit_tokens` to that independent ceiling, and set

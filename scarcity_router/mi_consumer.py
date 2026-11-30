@@ -75,15 +75,20 @@ class ModelBinding:
                 and dict(self.subject.configuration).get("reasoning_effort") is None)
 
     def matches_ollama_resource(self, entry: ResourceRegistryEntry, at: datetime,
-                                execution_binding: tuple[str, ...] | None) -> bool:
+                                execution_binding: tuple[str, ...] | None,
+                                requested_output_tokens: int | None) -> bool:
         subject = self.subject
         identity, caps = entry.identity, entry.capabilities
+        configuration = dict(subject.configuration or ())
+        wire_limit = None if requested_output_tokens is None else str(requested_output_tokens)
         if (not execution_binding or not self.needs_ollama_context or self.meaning != "input-allowance"
                 or identity.provider != "ollama" or identity.entitlement != "local_ungated"
                 or identity.model != subject.provider_model_id or identity.channel != subject.channel
                 or identity.channel not in {"server_direct_http", "worker_bridged"}
                 or subject.interface_id != _OLLAMA_CHAT or subject.interface_provider_id != "ollama"
                 or not subject.revision or not subject.configuration or not subject.interface_version
+                or "max_output_tokens" not in configuration or configuration["max_output_tokens"] != wire_limit
+                or (wire_limit is not None and caps.output_limit_control is not True)
                 or caps.context_evidence_runtime_version != subject.interface_version
                 or caps.context_limit_tokens is None or caps.context_evidence_verified_at is None
                 or caps.context_evidence_valid_until is None
