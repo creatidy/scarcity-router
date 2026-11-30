@@ -1869,6 +1869,7 @@ class GatewayApplication:
                 mi_admission=mi_admission,
                 ollama_bindings=tuple(state.ollama_bindings.items()),
                 ollama_output_limit=caps.requested_output_tokens,
+                ollama_stream=request.stream,
                 ollama_request_options_supported=not (
                     request.generation_params or request.tool_choice is not None or request.response_format is not None
                     or caps.requires_tool_calls or caps.requires_tool_results or caps.requires_structured_output
@@ -1903,6 +1904,7 @@ class GatewayApplication:
             assert admission.target is not None
             state.decision_id = admission.bound_decision_id
             state.target = admission.target
+            state.ollama_mi_applied = admission.ollama_mi_applied
             state.selected_target = _audit_target(admission.target)
             state.target_capabilities = _target_capabilities(
                 registry_snapshot, admission.target
@@ -1914,6 +1916,7 @@ class GatewayApplication:
         if decision.status != "selected" or decision.target is None:
             raise _no_eligible_target_error(decision)
         state.target = decision.target
+        state.ollama_mi_applied = decision.ollama_mi_applied
         state.selected_target = _audit_target(decision.target)
         state.target_capabilities = _target_capabilities(
             registry_snapshot, decision.target
@@ -2112,12 +2115,13 @@ class GatewayApplication:
             if availability_failure_codes(current_entry, reports):
                 raise GatewayError.permission("the current source remains blocked by eligibility policy", code="source_policy_blocked")
         expected_worker_binding: tuple[str, str] | None = None
-        if target.context_evidence_ref is not None:
+        if state.ollama_mi_applied or target.context_evidence_ref is not None:
             capabilities = current_entry.capabilities
             now_text = canonical_instant(assessed_at)
             admitted_binding = state.ollama_bindings.get(target.resource.resource_id)
-            ollama_attested = admitted_binding is not None and target.context_evidence_ref.startswith("omictx1:")
-            if ((ollama_attested and (current_adapters.ollama_binding(current_entry.identity) != admitted_binding
+            ollama_attested = state.ollama_mi_applied
+            if ((ollama_attested and (target.context_evidence_ref is None or admitted_binding is None
+                 or current_adapters.ollama_binding(current_entry.identity) != admitted_binding
                  or (request.capabilities.requested_output_tokens is not None
                      and (capabilities.output_limit_control is not True or state.normalized_output_limit))))
                     or capabilities.context_evidence_ref != target.context_evidence_ref
@@ -2228,7 +2232,22 @@ class GatewayApplication:
             generation_params=request.generation_params or {},
         )
         if expected_worker_binding is not None:
-            context = replace(context, expected_worker_binding=expected_worker_binding)
+            def current_worker_attestation() -> bool:
+                try:
+                    registry, _, _, adapters = self._current_authority(state.client_id)
+                    timestamp = canonical_instant(self._now())
+                    registration = next((entry for entry in registry.registry_snapshot(now=timestamp).entries
+                                         if entry.identity == target.resource), None)
+                    return (registration is not None and registration.capabilities == current_entry.capabilities
+                            and adapters.ollama_binding(target.resource) == expected_worker_binding
+                            and target.context_evidence_verified_at is not None
+                            and target.context_evidence_valid_until is not None
+                            and target.context_evidence_verified_at <= timestamp < target.context_evidence_valid_until)
+                except (GatewayError, CapacityValidationError, ValueError):
+                    return False
+
+            context = replace(context, expected_worker_binding=expected_worker_binding,
+                              validate_worker_reservation=current_worker_attestation)
         result = adapter.execute(call, context)
         # D-062: a continuation-capable channel that suspended for a
         # client tool registered the continuation through the context's
@@ -2382,6 +2401,7 @@ class _LifecycleState:
         "normalized_output_limit",
         "flow_notes",
         "ollama_bindings",
+        "ollama_mi_applied",
     )
 
     def __init__(self, *, request_id: str, client_id: str, started_at: str) -> None:
@@ -2414,6 +2434,7 @@ class _LifecycleState:
         #: ``continuation_resumed``, ``continuation_unavailable``.
         self.flow_notes: tuple[str, ...] = ()
         self.ollama_bindings: dict[str, tuple[str, ...]] = {}
+        self.ollama_mi_applied: bool = False
 
 
 def _request_id(factory: RequestFactory | None) -> str:

@@ -2220,6 +2220,7 @@ class RouteDecision:
     decision_id: str | None = None
     schema_version: int = ROUTE_DECISION_SCHEMA_VERSION
     mi_use: MIUse | None = None
+    ollama_mi_applied: bool = False
 
     def __post_init__(self) -> None:
         _ = _v_int(
@@ -2370,6 +2371,7 @@ class AdmissionDecision:
     exclusion: TargetExclusion | None = None
     bound_decision_id: str | None = None
     mi_use: MIUse | None = None
+    ollama_mi_applied: bool = False
 
     def __post_init__(self) -> None:
         _ = _v_safe_id(self.resource_id, "admission_decision.resource_id")
@@ -2503,6 +2505,7 @@ class RouteRequest:
     ollama_bindings: tuple[tuple[str, tuple[str, ...]], ...] = ()
     ollama_request_options_supported: bool = True
     ollama_output_limit: int | None = None
+    ollama_stream: bool = False
 
     def __post_init__(self) -> None:
         _ = _v_instance_of(self.catalog, ModelCatalog, "route_request.catalog")
@@ -3027,6 +3030,7 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
             resource_id = entry.identity.resource_id
             reference = binding.ollama_comparison_reference(
                 entry, request.evaluated_at, execution_bindings.get(resource_id), request.ollama_output_limit,
+                request.ollama_stream,
             ) if request.ollama_request_options_supported and not request.request.requires_reasoning_controls else None
             comparisons.append({"identity": binding.identity.to_dict(), "resource_id": resource_id,
                                 "observed_reference": reference})
@@ -3088,6 +3092,7 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
         "blocked": [item.to_dict() for item in sorted(request.mi_blocked | blocked, key=_identity_key)],
         "channel_constraints": [{"identity": identity.to_dict(), "channel": channel} for identity, channel in request.mi_channels],
         **({"ollama_output_limit": request.ollama_output_limit,
+            "ollama_stream": request.ollama_stream,
             "ollama_request_options_supported": request.ollama_request_options_supported,
             "ollama_binding_comparisons": comparisons,
             "ollama_resource_constraints": [
@@ -3101,6 +3106,13 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
     )
     return replace(request, catalog=catalog, mi_admission=None, mi_blocked=request.mi_blocked | blocked,
         mi_channels=(*request.mi_channels, *admitted_channels)), context
+
+
+def _ollama_mi_applied(request: RouteRequest, target: RouteTarget | None) -> bool:
+    return target is not None and target.model not in request.mi_blocked and any(
+        identity == target.model and target.resource.resource_id in resources
+        for identity, resources in request.mi_resources
+    )
 
 
 def route_request(request: RouteRequest) -> RouteDecision:
@@ -3120,7 +3132,8 @@ def route_request(request: RouteRequest) -> RouteDecision:
 
         effective_request, context = _mi_inputs(request)
         decision = route_request(effective_request)
-        return replace(decision, mi_use=bind_use(decision.to_dict(), request.mi_admission.captured, at=request.evaluated_at, context=context))
+        return replace(decision, ollama_mi_applied=_ollama_mi_applied(effective_request, decision.target),
+                       mi_use=bind_use(decision.to_dict(), request.mi_admission.captured, at=request.evaluated_at, context=context))
     requirement, profile_id = _resolve_requirement(request)
     effective = _effective_authorization(
         request.admin_constraints,
@@ -3424,7 +3437,8 @@ def admit_pinned_target(
 
         effective_request, context = _mi_inputs(request, pinned_target)
         decision = admit_pinned_target(effective_request, pinned_target=pinned_target)
-        return replace(decision, mi_use=bind_use(decision.to_dict(), request.mi_admission.captured, at=request.evaluated_at, context=context))
+        return replace(decision, ollama_mi_applied=_ollama_mi_applied(effective_request, decision.target),
+                       mi_use=bind_use(decision.to_dict(), request.mi_admission.captured, at=request.evaluated_at, context=context))
     _ = _v_instance_of(
         pinned_target, PinnedTarget, "admit_pinned_target.pinned_target"
     )

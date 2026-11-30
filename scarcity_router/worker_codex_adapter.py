@@ -409,56 +409,65 @@ def _probe_codex_version(
         proc = spawner(spec)
     except OSError:
         return None, None, "version_probe_failed"
-    reason: str | None = None
-    try:
-        try:
-            _ = proc.wait(timeout=timeout)
-        except (subprocess.TimeoutExpired, OSError):
-            reason = "version_probe_failed"
-    finally:
-        # All writers are dead after the bounded termination, so the
-        # post-termination read below always returns promptly.
-        _ = terminate_codex_process(proc)
     stdout = proc.stdout
     try:
-        if reason is not None:
-            return None, None, reason
         if stdout is None:
             return None, None, "version_probe_failed"
         try:
-            output = stdout.read(MAX_PROBE_OUTPUT_BYTES + 1) or b""
+            deadline = time.monotonic() + timeout
+            output = bytearray()
+            with selectors.PollSelector() as poller:
+                output_fd = stdout.fileno()
+                for stream in (stdout, proc.stderr):
+                    if stream is not None:
+                        fd = stream.fileno()
+                        os.set_blocking(fd, False)
+                        _ = poller.register(fd, selectors.EVENT_READ)
+                while poller.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None, None, "version_probe_failed"
+                    for key, _events in poller.select(remaining):
+                        try:
+                            chunk = os.read(key.fd, 4096)
+                        except BlockingIOError:
+                            continue
+                        if not chunk:
+                            _ = poller.unregister(key.fd)
+                        elif key.fd == output_fd:
+                            if len(output) + len(chunk) > MAX_PROBE_OUTPUT_BYTES:
+                                return None, None, "version_unparseable"
+                            output.extend(chunk)
         except (OSError, ValueError, AttributeError):
             return None, None, "version_probe_failed"
-        text = output[:MAX_PROBE_OUTPUT_BYTES].decode(
-            encoding="utf-8", errors="replace"
-        ).strip()
-        if len(output) > MAX_PROBE_OUTPUT_BYTES or not text.startswith(
-            _VERSION_PREFIX
-        ):
-            return None, None, "version_unparseable"
-        match = _VERSION_RE.match(text[len(_VERSION_PREFIX) :])
-        if match is None:
-            return None, None, "version_unparseable"
-        version = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
-        if version < MIN_SUPPORTED_CODEX_VERSION:
-            return None, None, "version_unsupported"
-        try:
-            identity = validate_runtime_version(text[len(_VERSION_PREFIX):])
-        except ValueError:
-            # Compatibility still uses the documented numeric tuple. An
-            # unverified full identity cannot match a context attestation.
-            identity = None
-        return version, identity, None
     finally:
-        # The process is reaped, so both pipes are at EOF: close them here
-        # so the probe owns every descriptor it created (no GC-timed
-        # ResourceWarnings, no leaked pipe fds under repeated probing).
+        # The probe never reaps first: termination can still address the owned
+        # group even if its leader exited while a descendant held a pipe.
+        reaped = terminate_codex_process(proc)
         for stream in (stdout, proc.stderr):
             if stream is not None:
                 try:
                     stream.close()
                 except (OSError, ValueError):
                     pass
+    if not reaped:
+        return None, None, "version_probe_failed"
+    text = output.decode(encoding="utf-8", errors="replace").strip()
+    if not text.startswith(_VERSION_PREFIX):
+        return None, None, "version_unparseable"
+    match = _VERSION_RE.match(text[len(_VERSION_PREFIX) :])
+    if match is None:
+        return None, None, "version_unparseable"
+    version = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    if version < MIN_SUPPORTED_CODEX_VERSION:
+        return None, None, "version_unsupported"
+    try:
+        identity = validate_runtime_version(text[len(_VERSION_PREFIX):])
+    except ValueError:
+        # Compatibility still uses the documented numeric tuple. An
+        # unverified full identity cannot match a context attestation.
+        identity = None
+    return version, identity, None
 
 
 def probe_codex_version(

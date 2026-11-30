@@ -171,17 +171,20 @@ class WorkerBridgedAdapter:
         expected = context.expected_worker_binding
         if expected is not None and expected[1] != adapter_id:
             raise AdapterPermanentError("the selected resource's local adapter binding changed")
-        pending = self._begin(message, resource_id, expected[0] if expected is not None else None)
+        pending = self._begin(message, resource_id, expected[0] if expected is not None else None,
+                              context.validate_worker_reservation)
         return self._await_outcome(
             call=call, context=context, pending=pending, resource_id=resource_id
         )
 
-    def _begin(self, message: ExecuteMessage, resource_id: str, expected_worker_id: str | None) -> PendingAttempt:
+    def _begin(self, message: ExecuteMessage, resource_id: str, expected_worker_id: str | None,
+               validate_reservation: Callable[[], bool] | None) -> PendingAttempt:
         """Deliver the execute message or fail with the honest error kind."""
         try:
             if expected_worker_id is None:
                 return self._endpoint.submit_execute_for_resource(message, resource_id)
-            return self._endpoint.submit_execute_for_resource(message, resource_id, expected_worker_id=expected_worker_id)
+            return self._endpoint.submit_execute_for_resource(message, resource_id, expected_worker_id=expected_worker_id,
+                                                              validate_reservation=validate_reservation)
         except WorkerDispatchError as exc:
             if exc.code == "worker_connection_lost":
                 # The frame may have been (partially) delivered; the

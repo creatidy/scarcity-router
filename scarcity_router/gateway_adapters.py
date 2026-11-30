@@ -276,6 +276,7 @@ class ExecutionContext:
     register_continuation: Callable[["SuspensionHandle", str], bool] | None = None
     # Server-only admission fact; never serialized into a worker request.
     expected_worker_binding: tuple[str, str] | None = None
+    validate_worker_reservation: Callable[[], bool] | None = None
 
     def __post_init__(self) -> None:
         _ = v_safe_id(self.request_id, "execution_context.request_id")

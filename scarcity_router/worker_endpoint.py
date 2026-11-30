@@ -1165,7 +1165,8 @@ class WorkerEndpoint:
             self._last_connected_at[worker_id] = stamp.replace("+00:00", "Z")
 
     def submit_execute_for_resource(self, message: ExecuteMessage, resource_id: str, *,
-                                    expected_worker_id: str | None = None) -> PendingAttempt:
+                                    expected_worker_id: str | None = None,
+                                    validate_reservation: Callable[[], bool] | None = None) -> PendingAttempt:
         """Route one execute message to the session bound to ``resource_id``."""
         session = self.session_for_resource(resource_id, expected_worker_id=expected_worker_id)
         if expected_worker_id is None:
@@ -1176,6 +1177,8 @@ class WorkerEndpoint:
             if (self.configured_owner(resource_id) != expected_worker_id
                     or session.worker_id != expected_worker_id):
                 raise WorkerDispatchError("resource_unbound", "the selected resource's worker binding changed")
+            if validate_reservation is not None and not validate_reservation():
+                raise WorkerDispatchError("resource_unbound", "the selected resource's context evidence changed")
             attempt = session._reserve_execute(message)  # pyright: ignore[reportPrivateUsage] - same-program endpoint seam
         return session._deliver_execute(message, attempt)  # pyright: ignore[reportPrivateUsage] - same-program endpoint seam
 

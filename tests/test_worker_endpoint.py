@@ -179,6 +179,13 @@ class PairingEndpointTests(EndpointTestCase):
                 self.assertEqual("resource_unbound", raised.exception.code)
             deliver.assert_not_called()
             self.assign(RESOURCE_ID, replacement_id)
+            # Same registered owner, but the admission facts no longer match.
+            with self.assertRaises(WorkerDispatchError) as stale:
+                _ = self.endpoint.submit_execute_for_resource(
+                    message, RESOURCE_ID, expected_worker_id=replacement_id, validate_reservation=lambda: False,
+                )
+            self.assertEqual("resource_unbound", stale.exception.code)
+            deliver.assert_not_called()
             _ = self.endpoint.submit_execute_for_resource(message, RESOURCE_ID, expected_worker_id=replacement_id)
             deliver.assert_called_once()
             self.assertEqual((replacement_session, message), deliver.call_args.args[:2])

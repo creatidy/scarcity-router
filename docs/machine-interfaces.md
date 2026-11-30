@@ -948,9 +948,10 @@ An Ollama chat claim must state its output reservation (`max_output_tokens`) in 
 configuration as a decimal string, or as null to attest the independently
 verified default with the parameter omitted. An explicit reservation must
 match the requested output limit and the channel must attest output-limit
-control. Requests with additional generation parameters, tools (including
-historical tool calls) or structured output do not use the claim; Router does
-not infer their applicability.
+control. The configuration must also state `stream` as `"true"` or `"false"`
+and match the request's mode. Requests with additional generation parameters,
+tools (including historical tool calls) or structured output do not use the
+claim; Router does not infer their applicability.
 
 Independently verify the local resource facts and its input ceiling before
 opting in. In the existing administrator-owned capability registration, set

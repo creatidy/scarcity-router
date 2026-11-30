@@ -1822,6 +1822,26 @@ class CodexAdapterTests(CodexAdapterHarness):
             self.assertEqual("version_unparseable", reason)
             spawner.reap_all()
 
+    def test_version_probe_finishes_when_stdout_writer_stays_open(self) -> None:
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as stdout:
+            proc = Mock(stdin=None, stdout=stdout, stderr=None)
+            result: list[tuple[tuple[int, int, int] | None, str | None]] = []
+            probe = threading.Thread(target=lambda: result.append(probe_codex_version(
+                FAKE, spawner=lambda _: cast(CodexProcess, proc), timeout=0.05,
+            )), daemon=True)
+            try:
+                _ = os.write(write_fd, b"codex-cli 0.155.1\n")
+                with patch("scarcity_router.worker_codex_adapter.terminate_codex_process", return_value=True) as cleanup:
+                    probe.start()
+                    probe.join(timeout=2)
+                    self.assertEqual([(None, "version_probe_failed")], result)
+                    cleanup.assert_called_once_with(proc)
+            finally:
+                os.close(write_fd)
+                if probe.ident is not None:
+                    probe.join(timeout=2)
+
     # ── resource snapshots ─────────────────────────────────────────────
 
     def test_snapshot_ok_when_every_gate_passes(self) -> None:

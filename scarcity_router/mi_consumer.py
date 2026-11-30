@@ -76,7 +76,7 @@ class ModelBinding:
 
     def ollama_comparison_reference(self, entry: ResourceRegistryEntry, at: datetime,
                                     execution_binding: tuple[str, ...] | None,
-                                    requested_output_tokens: int | None) -> str | None:
+                                    requested_output_tokens: int | None, stream: bool) -> str | None:
         subject = self.subject
         identity, caps = entry.identity, entry.capabilities
         configuration = dict(subject.configuration or ())
@@ -88,6 +88,7 @@ class ModelBinding:
                 or subject.interface_id != _OLLAMA_CHAT or subject.interface_provider_id != "ollama"
                 or not subject.revision or not subject.configuration or not subject.interface_version
                 or "max_output_tokens" not in configuration or configuration["max_output_tokens"] != wire_limit
+                or configuration.get("stream") != ("true" if stream else "false")
                 or (wire_limit is not None and caps.output_limit_control is not True)
                 or caps.context_evidence_runtime_version != subject.interface_version
                 or caps.context_limit_tokens is None or caps.context_evidence_verified_at is None
