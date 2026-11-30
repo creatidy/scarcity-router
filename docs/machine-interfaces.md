@@ -836,7 +836,8 @@ exactly these keys:
 - `reference`: exact `format_version`, `payload_schema`, and `sha256` supplied
   through an independently trusted channel.
 - `scope`: exact `scope_id`, `channel`, `configuration` object and nonempty
-  `source_ids` array. Configuration includes explicit `reasoning_effort`.
+  `source_ids` array. Configuration normally includes explicit `reasoning_effort`;
+  see the local Ollama exception below.
 - `bindings`: nonempty array; each item has `identity` (Router `provider`,
   `model`, `variant`), `subject` (MI `model_id`, `provider_id`,
   `provider_model_id`, `physical_model_id`, `revision`, `channel`,
@@ -934,6 +935,54 @@ raw `to_dict()` remains backwards compatible, so library callers must retain/emi
 the envelope rather than discard that optional receipt. Selection continues to use
 `machine_api.selection_envelope`. No existing gateway wire input grants clients the
 ability to configure this Router-owned policy.
+
+**Local Ollama without declared effort (#274).** For a local/ungated Ollama
+chat resource on `server_direct_http`, an input-allowance binding may omit
+`reasoning_effort` or represent it as null. Neither represents the literal string `none` or matches
+a declared effort. The binding still needs an exact subject, model revision,
+Router channel, Ollama interface/version, and a nonempty effective configuration.
+Scope, subject and claim must agree. A raw `/api/generate` allowance does not
+apply to `/v1/chat/completions`.
+Worker-bridged Ollama cannot use this binding: the worker protocol does not
+identify the configured destination. Ordinary unbound worker routing is unchanged.
+
+An Ollama chat claim must state its output reservation (`max_output_tokens`) in the exact
+configuration as a decimal string, or as null to attest the independently
+verified default with the parameter omitted. An explicit reservation must
+match the requested output limit and the channel must attest output-limit
+control. The configuration must also state `stream` as `"true"` or `"false"`
+and match the request's mode. Requests with additional generation parameters,
+tools (including historical tool calls) or structured output do not use the
+claim; Router does not infer their applicability.
+
+Independently verify the local resource facts and its input ceiling before
+opting in. In the existing administrator-owned capability registration, set
+`context_limit_tokens` to that independent ceiling, and set
+`context_evidence_ref` to the result of `ollama_context_reference(...)` from
+`scarcity_router.mi_consumer` using the **local** resource ID, model, artifact
+revision, physical model ID (if applicable), channel, Ollama runtime version
+and exact configuration pairs. For `execution_binding`, pass `("ollama", origin,
+wire_model, "/v1/chat/completions")` (use the canonical `ProviderOrigin.origin`
+and an empty wire model for the normal configured model tag). Custom presets with
+the same ID but a different `TranslationPolicy` cannot use this attestation. Set `context_evidence_runtime_version`,
+`context_evidence_verified_at` and `context_evidence_valid_until` to the
+independently attested version and window. Do not copy the publication's values
+to generate the local reference without verifying them. Each matching resource
+needs its own attestation; a sibling serving the same tag does not inherit it.
+A missing, changed or expired attestation refuses the opted-in binding. Changing
+the configured endpoint invalidates the reference.
+The private retained evaluation context preserves the comparison digest beside
+the registered resource snapshot; raw endpoint binding values are
+not added to the public projection.
+Router does not probe out-of-band changes: withdraw the attestation when
+changing the model or runtime behind an unchanged binding. Leaving MI disabled or
+the identity unbound still uses ordinary Router policy.
+
+A pinned request whose valid Ollama input-limit attestation covers a different
+output reservation or stream mode fails closed with HTTP 400
+`mi_request_scope_mismatch` and directs the client to restore the attested
+settings or request a fresh selection. A genuine authorization denial retains
+the normal 403 response.
 
 **Actual source investigation, 2026-10-26T22:59:29Z:** the existing MI adapter at the
 accepted pin successfully fetched all three original models.dev files at

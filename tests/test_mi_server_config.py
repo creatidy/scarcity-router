@@ -11,41 +11,112 @@ import unittest
 from dataclasses import asdict, replace
 from decimal import Decimal
 from pathlib import Path
-from typing import cast, override
+from typing import Callable, cast, override
 from unittest import mock
 
 from scarcity_router.control_api import ControlPlane, GenerationTester
+from scarcity_router.gateway_contracts import GatewayError
+from scarcity_router.gateway_openai import parse_chat_completion_request
 from scarcity_router.mi_server_config import load_mi_server_config
-from scarcity_router.mi_consumer import canonical
+from scarcity_router.mi_consumer import canonical, ollama_context_reference
+from scarcity_router.resource_state import ExecutionCapabilities, RegistrySnapshot, ResourceHealth, ResourceIdentity, ResourceRegistryEntry, ResourceStateSnapshot
+from scarcity_router.routing_core import ClientRoutingProfile, PinnedTarget, RequestBinding, RouteRequest, admit_pinned_target, route_request
+from scarcity_router.selection_types import CapabilityMinima, HardConstraints, TaskProfileCatalog, TaskProfileDefinition, TaskRequirement
+from scarcity_router.server_config import ServerConfiguration
+from scarcity_router.selector import canonical_instant, neutral_selector_policy
 from scarcity_router.server_store import ServerStore, ServerStoreError
 from scarcity_router.status import StatusCollectors
 from tests import test_mi_consumer as fixture
+from tests.gateway_fixtures import ScriptedAdapter
 from tests.server_fixtures import ServerHarness
+from model_intelligence.contract import PublicEvidence
+from model_intelligence.evidence import ModelClaim, NativeLimit
+from model_intelligence.publication import CutReference
+
+OLLAMA_CONFIGURATION = (("context", "8192"), ("max_output_tokens", None), ("stream", "false"))
 
 
-def configuration(publication: Path) -> dict[str, object]:
-    subject = asdict(fixture.SUBJECT)
-    subject["configuration"] = dict(fixture.SUBJECT.configuration or ())
+def configuration(publication: Path, public: PublicEvidence | None = None,
+                  reference: CutReference | None = None) -> dict[str, object]:
+    public = fixture.public() if public is None else public
+    reference = fixture.encoded(public)[1] if reference is None else reference
+    claim = public.evidence.claims[0]
+    assert isinstance(claim, ModelClaim) and isinstance(claim.payload, NativeLimit)
+    model = claim.subject
+    subject = asdict(model)
+    subject["configuration"] = dict(model.configuration or ())
+    identity = {"provider": model.provider_id, "model": model.provider_model_id,
+                "variant": "unconfigured" if model.provider_id == "ollama" else fixture.ENTRY.identity.variant}
+    scope = public.applicability
     return {
         "schema_version": 1,
         "publication": str(publication),
-        "reference": asdict(fixture.encoded(fixture.public())[1]),
+        "reference": asdict(reference),
         "scope": {
-            "scope_id": fixture.SCOPE.scope_id,
-            "channel": fixture.SCOPE.channel,
-            "configuration": dict(fixture.SCOPE.configuration or ()),
-            "source_ids": sorted(fixture.SCOPE.source_ids),
+            "scope_id": scope.scope_id,
+            "channel": scope.channel,
+            "configuration": dict(scope.configuration or ()),
+            "source_ids": sorted(scope.source_ids),
         },
         "bindings": [{
-            "identity": fixture.ENTRY.identity.to_dict(), "subject": subject,
-            "dimension": fixture.BINDING.dimension, "meaning": fixture.BINDING.meaning,
-            "basis": fixture.BINDING.basis,
+            "identity": identity, "subject": subject,
+            "dimension": claim.payload.dimension, "meaning": claim.payload.meaning,
+            "basis": claim.payload.basis,
         }],
         "max_bytes": fixture.BOUND,
     }
 
 
+def ollama_public(interface: str = "/v1/chat/completions", *, channel: str = "server_direct_http") -> PublicEvidence:
+    public = fixture.public()
+    subject = replace(fixture.SUBJECT, model_id="ollama/synthetic-model", provider_id="ollama",
+                      channel=channel, revision="synthetic-revision", interface_id=interface,
+                      interface_provider_id="ollama", interface_version="0.33.1",
+                      configuration=OLLAMA_CONFIGURATION)
+    claim = public.evidence.claims[0]
+    assert isinstance(claim, ModelClaim)
+    return replace(public, applicability=replace(public.applicability, channel=subject.channel,
+                                                 configuration=subject.configuration),
+                   evidence=replace(public.evidence, claims=(replace(claim, subject=subject),)))
+
+
 class MIServerConfigTests(unittest.TestCase):
+    def test_no_effort_ollama_requires_a_direct_chat_binding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trust.json"
+            publication = Path(tmp) / "publication.json"
+            resource_id = "local"
+            direct = ("ollama", "http://127.0.0.1:11434", "", "/v1/chat/completions")
+            for channel, interface, execution_binding, matches in (
+                ("server_direct_http", "/v1/chat/completions", direct, True),
+                ("server_direct_http", "/api/generate", direct, False),
+                # The same IDs survive changes to the worker's loopback destination.
+                ("worker_bridged", "/v1/chat/completions", ("worker-1", "ollama"), False),
+            ):
+                with self.subTest(channel=channel, interface=interface):
+                    attested = ResourceRegistryEntry(
+                        ResourceIdentity(resource_id, channel, "ollama", "synthetic-model", "local_ungated"),
+                        300, None, ExecutionCapabilities(
+                            context_limit_tokens=8192, context_evidence_runtime_version="0.33.1",
+                            context_evidence_verified_at=canonical_instant(fixture.T - fixture.DAY),
+                            context_evidence_valid_until=canonical_instant(fixture.T + fixture.DAY),
+                            context_evidence_ref=ollama_context_reference(
+                                resource_id=resource_id, model="synthetic-model", revision="synthetic-revision",
+                                physical_model_id=None, channel=channel, runtime_version="0.33.1",
+                                configuration=OLLAMA_CONFIGURATION, execution_binding=execution_binding),
+                        ), None, None, "never_observed", False,
+                    )
+                    public = ollama_public(interface, channel=channel)
+                    data, reference = fixture.encoded(public)
+                    _ = publication.write_bytes(data)
+                    _ = path.write_text(json.dumps(configuration(publication, public, reference)))
+                    config = load_mi_server_config(path)
+                    config.consumer.load(config.publication, config.reference)
+                    _, (binding,) = config.consumer.capture()
+                    observed = binding.ollama_comparison_reference(
+                        attested, fixture.T, execution_binding, None, False)
+                    self.assertEqual(matches, observed == attested.capabilities.context_evidence_ref)
+
     def test_explicit_trust_configuration_and_publication_are_separate(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
@@ -172,6 +243,263 @@ class MIServerConfigTests(unittest.TestCase):
                     self.assertFalse(server.verify_projection(client, cast(str, projection["request_id"]), public, reference))
                 if client == "client-limited":
                     self.assertNotIn(preferred, canonical(public).decode())
+
+
+class OllamaMIHTTPTests(ServerHarness):
+    @override
+    def make_plane(self, data_dir: Path, *, collectors: StatusCollectors | None = None,
+                   generation_tester: GenerationTester | None = None) -> ControlPlane:
+        store = ServerStore.open(data_dir)
+        public = ollama_public()
+        data, reference = fixture.encoded(public)
+        publication = data_dir / "publication.json"
+        _ = publication.write_bytes(data)
+        trust = data_dir / "trust.json"
+        _ = trust.write_text(json.dumps(configuration(publication, public, reference)))
+        return ControlPlane(store=store, clock=lambda: fixture.T, collectors=collectors,
+                            generation_tester=generation_tester, pbkdf2_iterations=1000,
+                            mi_server=load_mi_server_config(trust).activate(store), mi_config_path=trust)
+
+    def test_chat_limit_uses_only_the_attested_resource_and_retains_its_cut(self) -> None:
+        self.onboard()
+        _ = self.plane.service_add_provider({"provider_id": "local-ollama", "adapter_id": "ollama",
+                                             "base_url": "http://127.0.0.1:11434"})
+
+        def register(resource_id: str, *, revision: str = "synthetic-revision",
+                     context: str = "8192", attested_id: str | None = None,
+                     model: str = "synthetic-model", output_control: bool | None = True) -> None:
+            _ = self.plane.service_add_resource({"endpoint_id": "local-ollama", "registration": {
+                "identity": {"resource_id": resource_id, "provider": "ollama", "model": model,
+                             "channel": "server_direct_http", "entitlement": "local_ungated"},
+                "freshness_ttl_seconds": 300,
+                "capabilities": {
+                    "tool_calls": True,
+                    "streaming": True,
+                    "context_limit_tokens": 8192,
+                    "output_limit_tokens": 256,
+                    "output_limit_control": output_control,
+                    "context_evidence_ref": ollama_context_reference(
+                        resource_id=attested_id or resource_id, model=model, revision=revision,
+                        physical_model_id=None, channel="server_direct_http", runtime_version="0.33.1",
+                        configuration=(("context", context), *OLLAMA_CONFIGURATION[1:]),
+                        execution_binding=("ollama", "http://127.0.0.1:11434", "", "/v1/chat/completions")),
+                    "context_evidence_runtime_version": "0.33.1",
+                    "context_evidence_verified_at": canonical_instant(fixture.T - fixture.DAY),
+                    "context_evidence_valid_until": canonical_instant(fixture.T + fixture.DAY),
+                },
+            }})
+            resource = self.plane.configuration.resource_by_id(resource_id)
+            assert resource is not None
+            self.plane.apply_resource_observation(ResourceStateSnapshot(
+                schema_version=1, identity=resource.registration.identity,
+                observed_at=canonical_instant(fixture.T), health=ResourceHealth(status="ok"),
+            ))
+
+        headers = {"Authorization": f"Bearer {self.client_key}"}
+
+        def select(minimum: int, *, requires_tools: bool = False) -> dict[str, object]:
+            status, result, _ = self.exchange("POST", "/v1/select", {"requirement": {
+                "task_level": "L0", "capability_minima": {},
+                "hard_constraints": {"minimum_input_context_tokens": minimum, "requires_tool_use": requires_tools},
+            }}, headers=headers, with_session=False)
+            self.assertEqual(200, status, result)
+            return cast(dict[str, object], result)
+
+        register("matching")
+        register("alias", attested_id="matching")
+        at_limit = select(4096)
+        route = cast(dict[str, object], at_limit["route"])
+        selected = cast(dict[str, object], route["target"])
+        self.assertEqual("matching", cast(dict[str, object], selected["resource"])["resource_id"])
+        self.assertIsNone(selected.get("reasoning_effort"))
+        above = select(4097)
+        refused = cast(dict[str, object], above["decision"])
+        self.assertIsNone(refused["selected"])
+        self.assertIn(canonical({"constraint": "minimum_input_context_tokens", "reason": "insufficient",
+                                 "required_value": "4097", "actual_value": "4096"}), canonical(refused))
+        def check_retained(response: dict[str, object], *, matching: bool) -> None:
+            reference = cast(dict[str, str], response["mi_utilization"])
+            receipt_id = reference["identifier"].removeprefix("urn:mi:utilization:sha256:")
+            receipt = self.plane.store.get_mi_receipt(receipt_id)
+            assert receipt is not None
+            retained = cast(dict[str, object], json.loads(receipt))
+            self.assertEqual(asdict(fixture.encoded(ollama_public())[1]), retained["cut_reference"])
+            context_bytes = base64.b64decode(cast(str, retained["context"]))
+            self.assertNotIn(b"127.0.0.1", context_bytes)
+            context = cast(dict[str, object], json.loads(context_bytes))
+            refs = cast(list[dict[str, str | None]], context["ollama_binding_comparisons"])
+            observed = next(row["observed_reference"] for row in refs if row["resource_id"] == "matching")
+            self.assertIsNotNone(observed)
+            registry = RegistrySnapshot.from_dict(context["registry"])
+            resource = next(entry for entry in registry.entries if entry.identity.resource_id == "matching")
+            self.assertEqual(matching, resource.capabilities.context_evidence_ref == observed)
+            verify = {"projection": response["mi_projection"], **{
+                key: response[key] for key in ("decision", "route", "mi_utilization")
+            }}
+            status, verified, _ = self.exchange("POST", "/v1/mi/verify-projection", verify,
+                                                headers=headers, with_session=False)
+            self.assertEqual((200, {"schema_version": 1, "valid": True}), (status, verified))
+
+        for response in (at_limit, above):
+            check_retained(response, matching=True)
+
+        application = self.plane.current_application()
+        executable: dict[str, object] = {"schema_version": 1, "model": "synthetic-model", "requirement": {
+            "task_level": "L0", "capability_minima": {}, "hard_constraints": {},
+        }}
+        baseline_execution = application.select_executable(client_id=self.client_id, document={**executable, "binding": {}})
+        self.assertIsNotNone(baseline_execution["execution"])
+        executable_target = cast(dict[str, object], baseline_execution["execution"])
+        pinned_model = cast(str, executable_target["model"])
+        for options in ({"max_completion_tokens": 32}, {"stream": True}):
+            with self.subTest(pinned_options=options), self.assertRaises(GatewayError) as mismatch:
+                _ = application.execute(client_id=self.client_id, request=parse_chat_completion_request({
+                    "model": pinned_model, "messages": [{"role": "user", "content": "test"}], **options,
+                }))
+            self.assertEqual((400, "mi_request_scope_mismatch"),
+                             (mismatch.exception.http_status, mismatch.exception.code))
+
+        from scarcity_router.routing_core import ClientAuthorization
+        original_authorizations = application.client_authorizations
+        application.client_authorizations = {self.client_id: ClientAuthorization(blocked_resource_ids=("matching",))}
+        try:
+            with self.assertRaises(GatewayError) as denied:
+                _ = application.execute(client_id=self.client_id, request=parse_chat_completion_request({
+                    "model": pinned_model, "messages": [{"role": "user", "content": "test"}],
+                    "max_completion_tokens": 32,
+                }))
+            self.assertEqual((403, "unauthorized_target"), (denied.exception.http_status, denied.exception.code))
+        finally:
+            application.client_authorizations = original_authorizations
+
+        changed_execution = application.select_executable(client_id=self.client_id, document={
+            **executable, "binding": {"maximum_output_tokens": 32},
+        })
+        self.assertIsNone(changed_execution["execution"])
+        self.assertIn(b"resource_blocked", canonical(changed_execution["route"]))
+        tool_requirement: dict[str, object] = {
+            "task_level": "L0", "capability_minima": {}, "hard_constraints": {"requires_tool_use": True},
+        }
+        tool_selection = select(1, requires_tools=True)
+        self.assertIn(b"resource_blocked", canonical(tool_selection["route"]))
+        self.assertIsNone(cast(dict[str, object], tool_selection["decision"])["selected"])
+        tool_execution = application.select_executable(client_id=self.client_id, document={
+            **executable, "requirement": tool_requirement, "binding": {},
+        })
+        self.assertIn(b"resource_blocked", canonical(tool_execution["route"]))
+        self.assertIsNone(tool_execution["execution"])
+
+        profile = TaskProfileDefinition("tools-required", TaskRequirement(
+            "L0", CapabilityMinima(), hard_constraints=HardConstraints(requires_tool_use=True),
+        ))
+        snapshot = application.registry.registry_snapshot(now=canonical_instant(fixture.T))
+        typed = RouteRequest(
+            catalog=application.catalog, profiles=TaskProfileCatalog((profile,)), registry_snapshot=snapshot,
+            policy=neutral_selector_policy(), evaluated_at=fixture.T, compatibility_cells=application.compatibility_cells,
+            mi_admission=load_mi_server_config(self.data_dir / "trust.json").activate(self.plane.store).admission(fixture.T),
+            ollama_bindings=(("matching", ("ollama", "http://127.0.0.1:11434", "", "/v1/chat/completions")),),
+        )
+        ordinary_chat = route_request(typed)
+        assert ordinary_chat.target is not None
+        self.assertTrue(ordinary_chat.ollama_mi_applied)
+        pin = PinnedTarget.from_route_target(ordinary_chat.target)
+        self.assertTrue(admit_pinned_target(typed, pinned_target=pin).ollama_mi_applied)
+
+        for binding in (RequestBinding(maximum_output_tokens=32), RequestBinding(requires_streaming=True)):
+            with self.subTest(binding=binding):
+                incompatible = replace(typed, request=binding)
+                rejected = route_request(incompatible)
+                self.assertIsNone(rejected.target)
+                self.assertIn("resource_blocked", next(exclusion for exclusion in rejected.target_exclusions
+                                                       if exclusion.resource_id == "matching").reason_codes)
+                admission = admit_pinned_target(incompatible, pinned_target=pin)
+                self.assertFalse(admission.approved)
+                self.assertIn("resource_blocked", admission.reason_codes)
+                unbound = replace(incompatible, mi_admission=None)
+                self.assertIsNotNone(route_request(unbound).target)
+                self.assertTrue(admit_pinned_target(unbound, pinned_target=pin).approved)
+
+        profiled = replace(typed, routing_profile=ClientRoutingProfile(profile_id=profile.profile_id))
+        self.assertIsNone(profiled.task_requirement)
+        self.assertFalse(profiled.request.requires_tool_calls)
+        profiled_route = route_request(profiled)
+        self.assertIsNone(profiled_route.target)
+        self.assertIn("resource_blocked", next(exclusion for exclusion in profiled_route.target_exclusions
+                                               if exclusion.resource_id == "matching").reason_codes)
+        profiled_admission = admit_pinned_target(profiled, pinned_target=pin)
+        self.assertFalse(profiled_admission.approved)
+        self.assertIn("resource_blocked", profiled_admission.reason_codes)
+
+        without_mi = replace(profiled, mi_admission=None)
+        self.assertIsNotNone(route_request(without_mi).target)
+        self.assertTrue(admit_pinned_target(without_mi, pinned_target=pin).approved)
+        backend = application.adapters.resolve("server_direct_http")
+        assert backend is not None
+        offline = ScriptedAdapter()
+        chat: dict[str, object] = {"model": "synthetic-model", "messages": [{"role": "user", "content": "test"}]}
+        with mock.patch.object(type(backend), "execute", side_effect=offline.execute):
+            plain_history: dict[str, object] = {**chat, "messages": [
+                {"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"},
+                {"role": "user", "content": "test"},
+            ]}
+            _ = application.execute(client_id=self.client_id, request=parse_chat_completion_request(plain_history))
+            self.assertEqual(1, offline.dispatch_count)
+            self.assertIsNone(offline.dispatches[0].max_output_tokens)
+            tool_history: dict[str, object] = {"messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "tool_calls": [{"id": "tool-1", "type": "function",
+                  "function": {"name": "synthetic", "arguments": "{}"}}]},
+                {"role": "user", "content": "test"},
+            ]}
+            for options in ({"max_completion_tokens": 32}, {"temperature": 0.5}, {"stream": True}, tool_history):
+                parsed = parse_chat_completion_request({**chat, **options})
+                with self.subTest(options=options), self.assertRaises(GatewayError):
+                    _ = application.execute(client_id=self.client_id, request=parsed)
+            self.assertEqual(1, offline.dispatch_count)
+
+        register("unbound", model="unbound-model", output_control=None)
+        application = self.plane.current_application()
+        with mock.patch.object(type(backend), "execute", side_effect=offline.execute):
+            _ = application.execute(client_id=self.client_id, request=parse_chat_completion_request({
+                **chat, "model": "unbound-model", "max_completion_tokens": 32,
+            }))
+        self.assertEqual(2, offline.dispatch_count)
+        self.assertEqual(32, offline.dispatches[1].max_output_tokens)
+        unbound_tool_execution = application.select_executable(client_id=self.client_id, document={
+            **executable, "model": "unbound-model", "requirement": tool_requirement, "binding": {},
+        })
+        self.assertIsNotNone(unbound_tool_execution["execution"])
+        unbound_tool_selection = cast(dict[str, object], select(1, requires_tools=True)["route"])
+        unbound_target = cast(dict[str, object], unbound_tool_selection["target"])
+        self.assertEqual("unbound", cast(dict[str, object], unbound_target["resource"])["resource_id"])
+        self.plane.service_remove_resource("unbound")
+
+        for revision, context in (("changed-revision", "8192"), ("synthetic-revision", "16384")):
+            self.plane.service_remove_resource("matching")
+            register("matching", revision=revision, context=context)
+            with self.subTest(revision=revision, context=context):
+                invalid = select(1)
+                self.assertIsNone(cast(dict[str, object], invalid["decision"])["selected"])
+                self.assertNotIn("public input 4096 tokens", canonical(invalid["decision"]).decode())
+
+        self.plane.service_remove_resource("matching")
+        register("matching")
+        self.assertIsNotNone(cast(dict[str, object], select(1)["decision"])["selected"])
+        baseline = self.plane.configuration
+        save = cast(Callable[[ServerConfiguration], None], getattr(self.plane, "_save_config"))
+        save(replace(baseline, providers=tuple(
+            replace(provider, base_url="http://127.0.0.1:11435") for provider in baseline.providers
+        )))
+        matching = self.plane.configuration.resource_by_id("matching")
+        assert matching is not None
+        self.plane.apply_resource_observation(ResourceStateSnapshot(
+            schema_version=1, identity=matching.registration.identity,
+            observed_at=canonical_instant(fixture.T), health=ResourceHealth(status="ok"),
+        ))
+        mismatched = select(1)
+        self.assertIsNone(cast(dict[str, object], mismatched["decision"])["selected"])
+        check_retained(at_limit, matching=True)
+        check_retained(mismatched, matching=False)
 
 
 class MIServerHTTPTests(ServerHarness):

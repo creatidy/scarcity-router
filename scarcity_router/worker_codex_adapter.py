@@ -84,7 +84,9 @@ import os
 import platform as _platform
 import queue
 import re
+import selectors
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -363,7 +365,7 @@ def default_codex_spawner(spec: CodexSpawnSpec) -> CodexProcess:
     """Launch exactly one process, never a shell, in its own process group.
 
     The new session/process group lets shutdown clean up the whole group
-    (no orphans). stderr is captured for the bounded drainer (never forwarded
+    (no orphans). stderr is piped to the drainer (never forwarded
     verbatim); tests replace this function entirely.
     """
     proc = subprocess.Popen(  # noqa: S603 - fixed argv composed by the adapter
@@ -407,56 +409,78 @@ def _probe_codex_version(
         proc = spawner(spec)
     except OSError:
         return None, None, "version_probe_failed"
-    reason: str | None = None
-    try:
-        try:
-            _ = proc.wait(timeout=timeout)
-        except (subprocess.TimeoutExpired, OSError):
-            reason = "version_probe_failed"
-    finally:
-        # All writers are dead after the bounded termination, so the
-        # post-termination read below always returns promptly.
-        _ = terminate_codex_process(proc)
     stdout = proc.stdout
     try:
-        if reason is not None:
-            return None, None, reason
         if stdout is None:
             return None, None, "version_probe_failed"
         try:
-            output = stdout.read(MAX_PROBE_OUTPUT_BYTES + 1) or b""
+            deadline = time.monotonic() + timeout
+            output = bytearray()
+            with selectors.PollSelector() as poller:
+                output_fd = stdout.fileno()
+                for stream in (stdout, proc.stderr):
+                    if stream is not None:
+                        fd = stream.fileno()
+                        os.set_blocking(fd, False)
+                        _ = poller.register(fd, selectors.EVENT_READ)
+                while poller.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None, None, "version_probe_failed"
+                    for key, _events in poller.select(remaining):
+                        try:
+                            chunk = os.read(key.fd, 4096)
+                        except BlockingIOError:
+                            continue
+                        if not chunk:
+                            _ = poller.unregister(key.fd)
+                        elif key.fd == output_fd:
+                            if len(output) + len(chunk) > MAX_PROBE_OUTPUT_BYTES:
+                                return None, None, "version_unparseable"
+                            output.extend(chunk)
+            # EOF is not process completion. Observe exit without reaping so
+            # cleanup still owns the group even if the leader has exited.
+            flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None, None, "version_probe_failed"
+                exited = os.waitid(os.P_PID, proc.pid, flags)
+                if exited is not None:
+                    if exited.si_code != os.CLD_EXITED or exited.si_status != 0:
+                        return None, None, "version_probe_failed"
+                    break
+                time.sleep(min(0.01, remaining))
         except (OSError, ValueError, AttributeError):
             return None, None, "version_probe_failed"
-        text = output[:MAX_PROBE_OUTPUT_BYTES].decode(
-            encoding="utf-8", errors="replace"
-        ).strip()
-        if len(output) > MAX_PROBE_OUTPUT_BYTES or not text.startswith(
-            _VERSION_PREFIX
-        ):
-            return None, None, "version_unparseable"
-        match = _VERSION_RE.match(text[len(_VERSION_PREFIX) :])
-        if match is None:
-            return None, None, "version_unparseable"
-        version = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
-        if version < MIN_SUPPORTED_CODEX_VERSION:
-            return None, None, "version_unsupported"
-        try:
-            identity = validate_runtime_version(text[len(_VERSION_PREFIX):])
-        except ValueError:
-            # Compatibility still uses the documented numeric tuple. An
-            # unverified full identity cannot match a context attestation.
-            identity = None
-        return version, identity, None
     finally:
-        # The process is reaped, so both pipes are at EOF: close them here
-        # so the probe owns every descriptor it created (no GC-timed
-        # ResourceWarnings, no leaked pipe fds under repeated probing).
+        # The probe never reaps first: termination can still address the owned
+        # group even if its leader exited while a descendant held a pipe.
+        reaped = terminate_codex_process(proc)
         for stream in (stdout, proc.stderr):
             if stream is not None:
                 try:
                     stream.close()
                 except (OSError, ValueError):
                     pass
+    if not reaped:
+        return None, None, "version_probe_failed"
+    text = output.decode(encoding="utf-8", errors="replace").strip()
+    if not text.startswith(_VERSION_PREFIX):
+        return None, None, "version_unparseable"
+    match = _VERSION_RE.match(text[len(_VERSION_PREFIX) :])
+    if match is None:
+        return None, None, "version_unparseable"
+    version = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    if version < MIN_SUPPORTED_CODEX_VERSION:
+        return None, None, "version_unsupported"
+    try:
+        identity = validate_runtime_version(text[len(_VERSION_PREFIX):])
+    except ValueError:
+        # Compatibility still uses the documented numeric tuple. An
+        # unverified full identity cannot match a context attestation.
+        identity = None
+    return version, identity, None
 
 
 def probe_codex_version(
@@ -611,7 +635,7 @@ class CodexSession:
 
     Strict framing: request/response matching by identity (never timing or
     line order), structural classification of every message, bounded
-    line/byte/event budgets, bounded stderr capture (never forwarded
+    line/byte/event budgets, capped stderr accounting (never forwarded
     verbatim), and defensive server-request handling (approvals are answered
     with ``cancel``, never ``accept``).
     """
@@ -640,6 +664,7 @@ class CodexSession:
         self._unknown_notifications: int = 0
         self._closed: bool = False
         self._drainer: threading.Thread | None = None
+        self._stop_stderr: threading.Event = threading.Event()
         #: D-062: when set (tool-bridge sessions only), an
         #: ``item/tool/call`` server request is HELD for the turn loop —
         #: it is answered only with the harness's result, never refused
@@ -662,15 +687,35 @@ class CodexSession:
             thread.start()
 
     def _drain_stderr(self, stream: IO[bytes]) -> None:
-        """Capture stderr with a hard byte cap; never expose its content."""
+        """Discard stderr in fixed-size chunks and saturate its byte count."""
         try:
-            while self._stderr_bytes_seen <= self._stderr_cap:
-                chunk = stream.read(4096)
-                if not chunk:
-                    return
-                self._stderr_bytes_seen += len(chunk)
+            try:
+                fd = stream.fileno()
+            except (AttributeError, OSError, ValueError):
+                # In-memory streams supplied by injected spawners.
+                while not self._stop_stderr.is_set() and (chunk := stream.read(4096)):
+                    self._stderr_bytes_seen = min(self._stderr_cap, self._stderr_bytes_seen + len(chunk))
+                return
+            os.set_blocking(fd, False)
+            with selectors.PollSelector() as poller:
+                _ = poller.register(fd, selectors.EVENT_READ)
+                while not self._stop_stderr.is_set():
+                    if not poller.select(timeout=0.05):
+                        continue
+                    try:
+                        chunk = os.read(fd, 4096)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        return
+                    self._stderr_bytes_seen = min(self._stderr_cap, self._stderr_bytes_seen + len(chunk))
         except (OSError, ValueError):
-            return
+            pass
+        finally:
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
 
     # -- writing -----------------------------------------------------------
 
@@ -856,10 +901,8 @@ class CodexSession:
     def close(self) -> bool:
         """Graceful stdin-close shutdown, then bounded terminate/kill/reap.
 
-        Shutdown owns every activity it started: the reader thread is
-        stopped and joined, the stderr drainer is joined, and both pipe
-        handles are closed explicitly once the child is reaped (both are
-        at EOF then) — no descriptor or thread outlives the session.
+        Stop and join both reader threads without requiring EOF. Each
+        running reader owns its stream and closes it itself.
         """
         if self._closed:
             return True
@@ -867,15 +910,15 @@ class CodexSession:
         reaped = terminate_codex_process(self._proc)
         self._reader.close()
         self._reader.join(timeout=1.0)
+        self._stop_stderr.set()
         if self._drainer is not None:
             self._drainer.join(timeout=1.0)
             self._drainer = None
-        for stream in (self._proc.stdout, self._proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except (OSError, ValueError):
-                    pass
+        elif self._proc.stderr is not None:
+            try:
+                self._proc.stderr.close()
+            except (OSError, ValueError):
+                pass
         return reaped
 
     @property
@@ -903,6 +946,32 @@ def _kill_process_group(proc: CodexProcess) -> None:
         return
 
 
+def _terminate_owned_group_before_reap(proc: CodexProcess) -> bool:
+    """On POSIX, keep the leader waitable until the last group signal."""
+    if not hasattr(os, "waitid") or not hasattr(os, "killpg") or not hasattr(os, "getpgid"):
+        return False
+    try:
+        if os.getpgid(proc.pid) != proc.pid:
+            return False
+        flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+        # Check this is still our waitable child before signalling its group.
+        exited = os.waitid(os.P_PID, proc.pid, flags)
+        if exited is None:
+            os.killpg(proc.pid, signal.SIGTERM)
+            deadline = time.monotonic() + TERMINATE_TIMEOUT_SECONDS
+            while time.monotonic() < deadline:
+                if os.waitid(os.P_PID, proc.pid, flags) is not None:
+                    break
+                time.sleep(0.01)
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        # An exited leader can remain waitable after its entire group is gone.
+        return False
+    except (OSError, TypeError):
+        return False
+    return True
+
+
 def terminate_codex_process(proc: CodexProcess) -> bool:
     """Close stdin, terminate, bounded wait, kill the group; prove the reap.
 
@@ -915,6 +984,12 @@ def terminate_codex_process(proc: CodexProcess) -> bool:
             stdin.close()
         except (OSError, ValueError):
             pass
+    if _terminate_owned_group_before_reap(proc):
+        try:
+            _ = proc.wait(timeout=TERMINATE_TIMEOUT_SECONDS)
+            return True
+        except (subprocess.TimeoutExpired, OSError):
+            return False
     try:
         proc.terminate()
     except OSError:

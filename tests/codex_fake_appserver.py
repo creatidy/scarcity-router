@@ -413,10 +413,10 @@ class _Fake:
             self._finish_turn("interrupted")
             return
         if turn.get("stderrSpam"):
-            # 20 KiB: over the adapter's capture cap, under the pipe buffer,
-            # so the fake never blocks on a stopped drainer.
+            # Exceed the counting cap and a typical pipe buffer: the adapter
+            # must keep draining even after its counter saturates.
             try:
-                _ = sys.stderr.write("SYNTHETIC-STDERR-" + "s" * (20 * 1024) + "\n")
+                _ = sys.stderr.write("SYNTHETIC-STDERR-" + "s" * (256 * 1024) + "\n")
                 _ = sys.stderr.flush()
             except (OSError, ValueError):
                 pass

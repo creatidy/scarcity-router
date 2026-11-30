@@ -17,6 +17,7 @@ import socket
 import sys
 import threading
 import unittest
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import cast, override
 
@@ -909,6 +910,22 @@ class WorkerBridgedSeamTest(unittest.TestCase):
         registry.register(OpenAICompatibleHttpAdapter())
         self.assertEqual(registry.registered_channels(), ("server_direct_http",))
         self.assertIsNone(registry.resolve("worker_bridged"))
+
+    def test_ollama_admission_binding_rejects_same_id_with_a_different_path(self) -> None:
+        origin = ProviderOrigin.parse("http://127.0.0.1:11434")
+        canonical = ResourceBinding("ollama", OLLAMA_PRESET, origin)
+        alternate_preset = replace(
+            OLLAMA_PRESET,
+            policy=replace(OLLAMA_PRESET.policy, endpoint_path="/v1/alternate-chat"),
+        )
+        alternate = ResourceBinding("ollama", alternate_preset, origin)
+        canonical_adapter = OpenAICompatibleHttpAdapter({"ollama": canonical})
+        alternate_adapter = OpenAICompatibleHttpAdapter({"ollama": alternate})
+        self.assertEqual(
+            ("ollama", origin.origin, "", "/v1/chat/completions"),
+            canonical_adapter.ollama_binding("ollama"),
+        )
+        self.assertIsNone(alternate_adapter.ollama_binding("ollama"))
 
     def test_translation_core_round_trip_needs_no_transport(self) -> None:
         from scarcity_router.providers.openai_http_core import (

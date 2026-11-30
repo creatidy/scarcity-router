@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from collections.abc import Callable
 from dataclasses import replace
@@ -23,6 +25,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast, override
+from unittest.mock import Mock, patch
 
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
@@ -50,6 +53,8 @@ from scarcity_router.worker_codex_adapter import (  # noqa: E402
     CONTROLLED_CONFIG_NAME,
     MAX_MODEL_PAGES,
     CodexLocalAdapter,
+    CodexProcess,
+    CodexSession,
     CodexSpawnSpec,
     check_sandbox_availability,
     default_codex_spawner,
@@ -1654,7 +1659,7 @@ class CodexAdapterTests(CodexAdapterHarness):
 
     # ── (21) bounded stderr handling ───────────────────────────────────
 
-    def test_stderr_is_captured_with_a_hard_cap_never_forwarded(self) -> None:
+    def test_stderr_is_drained_beyond_the_counting_cap_and_never_forwarded(self) -> None:
         harness = self._harness(_scenario(turn={"stderrSpam": True, "status": "completed"}))
         result = harness.adapter.invoke(
             _call(),
@@ -1662,8 +1667,8 @@ class CodexAdapterTests(CodexAdapterHarness):
             deadline=_future_deadline(),
             emit=lambda chunk: None,
         )
-        # A chatty runtime never blocks the call and its stderr content
-        # never reaches any result field.
+        # A full stderr pipe must not prevent the later terminal event or
+        # leak any of its contents into the result.
         self.assertEqual("completed", result.status)
         self.assertIsNone(result.calls[0].note)
         assert result.message is not None
@@ -1738,6 +1743,51 @@ class CodexAdapterTests(CodexAdapterHarness):
             if stream is not None:
                 stream.close()
 
+    def test_session_closes_stderr_while_an_inherited_writer_is_still_open(self) -> None:
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as stderr, TemporaryDirectory() as tmp:
+            with (Path(tmp) / "stdout").open("w+b") as stdout:
+                process = Mock(stdin=None, stdout=stdout, stderr=stderr, wait=Mock(return_value=0))
+                session = CodexSession(cast(CodexProcess, process), stderr_cap_bytes=1)
+                session.start()
+                finished: list[bool] = []
+                closer = threading.Thread(target=lambda: finished.append(session.close()), daemon=True)
+                try:
+                    _ = os.write(write_fd, b"synthetic")
+                    cutoff = time.monotonic() + 2
+                    while session.stderr_bytes_seen != 1 and time.monotonic() < cutoff:
+                        time.sleep(0.005)
+                    self.assertEqual(1, session.stderr_bytes_seen)
+                    closer.start()
+                    closer.join(timeout=2)
+                    self.assertEqual([True], finished)
+                    self.assertTrue(stderr.closed)
+                finally:
+                    os.close(write_fd)
+                    if closer.ident is not None:
+                        closer.join(timeout=2)
+                    else:
+                        _ = session.close()
+
+    @unittest.skipUnless(hasattr(os, "waitid"), "requires a waitable POSIX process group")
+    def test_owned_group_cleanup_precedes_reap_of_an_exited_leader(self) -> None:
+        operations = Mock()
+        peek, group_signal, reap, terminate = Mock(return_value=object()), Mock(), Mock(), Mock()
+        operations.attach_mock(peek, "peek")
+        operations.attach_mock(group_signal, "group_signal")
+        operations.attach_mock(reap, "reap")
+        process = Mock(stdin=None, pid=123, wait=reap, terminate=terminate)
+        with (patch.object(os, "getpgid", return_value=123),
+              patch.object(os, "waitid", peek),
+              patch.object(os, "killpg", group_signal)):
+            self.assertTrue(terminate_codex_process(cast(CodexProcess, process)))
+        self.assertEqual([
+            ("peek", (os.P_PID, 123, os.WEXITED | os.WNOHANG | os.WNOWAIT), {}),
+            ("group_signal", (123, signal.SIGKILL), {}),
+            ("reap", (), {"timeout": 2.0}),
+        ], operations.mock_calls)
+        terminate.assert_not_called()
+
     def test_unadopted_controlled_home_fails_closed(self) -> None:
         harness = self._harness(_scenario(init="mismatch-home"))
         result = harness.adapter.invoke(
@@ -1771,6 +1821,41 @@ class CodexAdapterTests(CodexAdapterHarness):
             self.assertIsNone(version)
             self.assertEqual("version_unparseable", reason)
             spawner.reap_all()
+
+    def test_version_probe_finishes_when_stdout_writer_stays_open(self) -> None:
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as stdout:
+            proc = Mock(stdin=None, stdout=stdout, stderr=None)
+            result: list[tuple[tuple[int, int, int] | None, str | None]] = []
+            probe = threading.Thread(target=lambda: result.append(probe_codex_version(
+                FAKE, spawner=lambda _: cast(CodexProcess, proc), timeout=0.05,
+            )), daemon=True)
+            try:
+                _ = os.write(write_fd, b"codex-cli 0.155.1\n")
+                with patch("scarcity_router.worker_codex_adapter.terminate_codex_process", return_value=True) as cleanup:
+                    probe.start()
+                    probe.join(timeout=2)
+                    self.assertEqual([(None, "version_probe_failed")], result)
+                    cleanup.assert_called_once_with(proc)
+            finally:
+                os.close(write_fd)
+                if probe.ident is not None:
+                    probe.join(timeout=2)
+
+    @unittest.skipUnless(hasattr(os, "waitid"), "requires a waitable POSIX child")
+    def test_version_probe_requires_child_exit_after_pipe_eof(self) -> None:
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as stdout, os.fdopen(write_fd, "wb") as writer:
+            _ = writer.write(b"codex-cli 0.155.1\n")
+            writer.close()
+            proc = Mock(stdin=None, stdout=stdout, stderr=None, pid=123)
+            with (patch.object(os, "waitid", return_value=None) as observe,
+                  patch("scarcity_router.worker_codex_adapter.terminate_codex_process", return_value=True) as cleanup):
+                result = probe_codex_version(FAKE, spawner=lambda _: cast(CodexProcess, proc), timeout=0.1)
+            self.assertEqual((None, "version_probe_failed"), result)
+            observe.assert_called_with(os.P_PID, 123, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            cleanup.assert_called_once_with(proc)
+            self.assertTrue(stdout.closed)
 
     # ── resource snapshots ─────────────────────────────────────────────
 

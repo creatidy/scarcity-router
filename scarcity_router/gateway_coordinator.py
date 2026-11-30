@@ -1841,6 +1841,10 @@ class GatewayApplication:
             raise GatewayError.api("MI evidence state unavailable; reload the trusted publication", code="state_unavailable", http_status=503) from None
         try:
             state.strict_no_payg = client_grant.strict_no_payg
+            state.ollama_bindings = {
+                entry.identity.resource_id: facts for entry in registry_snapshot.entries
+                if (facts := adapters.ollama_binding(entry.identity)) is not None
+            } if mi_admission is not None else {}
             request_obj = RouteRequest(
                 catalog=self.catalog,
                 profiles=self.profiles,
@@ -1863,6 +1867,12 @@ class GatewayApplication:
                 available_adapter_resource_ids=(frozenset(entry.identity.resource_id for entry in registry_snapshot.entries
                     if adapters.supports_resource(entry.identity)) if current else None),
                 mi_admission=mi_admission,
+                ollama_bindings=tuple(state.ollama_bindings.items()),
+                ollama_request_options_supported=not (
+                    request.generation_params or request.tool_choice is not None or request.response_format is not None
+                    or caps.requires_tool_calls or caps.requires_tool_results or caps.requires_structured_output
+                    or any(message.tool_calls or message.tool_call_id is not None for message in request.messages)
+                ),
             )
         except (CapacityValidationError, SelectionContractError, ValueError):
             raise GatewayError.api(
@@ -1873,6 +1883,13 @@ class GatewayApplication:
         if executable is not None:
             request_obj = executable.bind(request_obj)
             self._enforce_executable_limits(request_obj, caps)
+        # A retained streaming requirement may tighten capability gating, but
+        # must never certify a different request shape than the wire call.
+        if mi_admission is not None and request_obj.ollama_request_options_supported and (
+            request_obj.request.requires_streaming != request.stream
+            or request_obj.request.maximum_output_tokens != caps.requested_output_tokens
+        ):
+            request_obj = replace(request_obj, ollama_request_options_supported=False)
         return request_obj
 
     def _admit(
@@ -1888,10 +1905,28 @@ class GatewayApplication:
             )
             _ = self._retain_mi(admission.mi_use, state.request_id, state.client_id)
             if not admission.approved:
+                if (admission.reason_codes == ("admission_rejected", "resource_blocked")
+                        and admission.mi_request_scope_mismatch):
+                    entry = next((item for item in registry_snapshot.entries
+                                  if item.identity.resource_id == resolved.pinned_target.resource_id), None)
+                    effective = _effective_authorization(
+                        request_obj.admin_constraints, request_obj.client_authorization, request_obj.routing_profile,
+                    )
+                    auth_codes = (() if entry is None else _authorization_failure_codes(
+                        entry, effective, execution_assurances=request_obj.execution_assurances,
+                        assessed_at=request_obj.evaluated_at,
+                    ))
+                    if entry is not None and not auth_codes:
+                        raise GatewayError.invalid_request(
+                            "the pinned Ollama input-limit evidence does not cover these output or streaming settings; "
+                            + "use the attested settings or request a fresh selection",
+                            code="mi_request_scope_mismatch",
+                        )
                 raise _admission_rejection(admission, retained_requirements=request.execution_requirements is not None)
             assert admission.target is not None
             state.decision_id = admission.bound_decision_id
             state.target = admission.target
+            state.ollama_mi_applied = admission.ollama_mi_applied
             state.selected_target = _audit_target(admission.target)
             state.target_capabilities = _target_capabilities(
                 registry_snapshot, admission.target
@@ -1903,6 +1938,7 @@ class GatewayApplication:
         if decision.status != "selected" or decision.target is None:
             raise _no_eligible_target_error(decision)
         state.target = decision.target
+        state.ollama_mi_applied = decision.ollama_mi_applied
         state.selected_target = _audit_target(decision.target)
         state.target_capabilities = _target_capabilities(
             registry_snapshot, decision.target
@@ -2100,10 +2136,16 @@ class GatewayApplication:
                 raise GatewayError.api("current source policy evidence is unavailable", code="state_unavailable", http_status=503) from None
             if availability_failure_codes(current_entry, reports):
                 raise GatewayError.permission("the current source remains blocked by eligibility policy", code="source_policy_blocked")
-        if target.context_evidence_ref is not None:
+        if state.ollama_mi_applied or target.context_evidence_ref is not None:
             capabilities = current_entry.capabilities
             now_text = canonical_instant(assessed_at)
-            if (capabilities.context_evidence_ref != target.context_evidence_ref
+            admitted_binding = state.ollama_bindings.get(target.resource.resource_id)
+            ollama_attested = state.ollama_mi_applied
+            if ((ollama_attested and (target.context_evidence_ref is None or admitted_binding is None
+                 or current_adapters.ollama_binding(current_entry.identity) != admitted_binding
+                 or (request.capabilities.requested_output_tokens is not None
+                     and (capabilities.output_limit_control is not True or state.normalized_output_limit))))
+                    or capabilities.context_evidence_ref != target.context_evidence_ref
                     or capabilities.context_evidence_runtime_version != target.context_evidence_runtime_version
                     or capabilities.context_evidence_verified_at != target.context_evidence_verified_at
                     or capabilities.context_evidence_valid_until != target.context_evidence_valid_until
@@ -2359,6 +2401,8 @@ class _LifecycleState:
         "limit_notes",
         "normalized_output_limit",
         "flow_notes",
+        "ollama_bindings",
+        "ollama_mi_applied",
     )
 
     def __init__(self, *, request_id: str, client_id: str, started_at: str) -> None:
@@ -2390,6 +2434,8 @@ class _LifecycleState:
         #: codes): ``suspended_for_client_tool``,
         #: ``continuation_resumed``, ``continuation_unavailable``.
         self.flow_notes: tuple[str, ...] = ()
+        self.ollama_bindings: dict[str, tuple[str, ...]] = {}
+        self.ollama_mi_applied: bool = False
 
 
 def _request_id(factory: RequestFactory | None) -> str:

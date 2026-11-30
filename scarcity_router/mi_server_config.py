@@ -276,11 +276,15 @@ def load_mi_server_config(path: Path) -> MIServerConfig:
                 revision=optional("revision"), channel=_text(subject_data["channel"]),
                 interface_id=optional("interface_id"), interface_provider_id=optional("interface_provider_id"),
                 interface_version=optional("interface_version"), configuration=_configuration(subject_data["configuration"]))
+            binding = ModelBinding(identity, subject, _text(item["dimension"]), _text(item["meaning"]), _text(item["basis"]))
             if (subject.provider_id != identity.provider or subject.provider_model_id != identity.model
                 or subject.channel != scope.channel or subject.configuration != scope.configuration
-                or not dict(subject.configuration or ()).get("reasoning_effort")):
+                or (not dict(subject.configuration or ()).get("reasoning_effort")
+                    and not (binding.needs_ollama_context and subject.revision and subject.interface_id
+                             and subject.interface_provider_id == "ollama" and subject.interface_version
+                             and binding.meaning == "input-allowance"))):
                 raise ValueError("binding-mismatch")
-            bindings.append(ModelBinding(identity, subject, _text(item["dimension"]), _text(item["meaning"]), _text(item["basis"])))
+            bindings.append(binding)
         max_bytes = root["max_bytes"]
         if type(max_bytes) is not int:
             raise ValueError("size")
