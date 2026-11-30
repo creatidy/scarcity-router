@@ -214,9 +214,17 @@ def verify_route_publication(store: ServerStore, decision_id: str, reference: ob
         if identifier.startswith(prefix):
             use = _verify_retained_use(store, identifier.removeprefix(prefix), reference)
             if use is not None and json.loads(use.decision)["decision_id"] == decision_id:
-                if use.cut is None:
+                document = cast(object, json.loads(use.context))
+                if not isinstance(document, dict):
+                    return {"status": "unverifiable"}
+                context = cast(dict[str, object], document)
+                participation = context.get("route_mi_limit_participated")
+                if context.get("operation") != "route" or type(participation) is not bool:
+                    return {"status": "unverifiable"}
+                if not participation:
                     return {"status": "not_used"}
-                return {"status": "verified", "publication": asdict(use.cut.reference)}
+                if use.cut is not None:
+                    return {"status": "verified", "publication": asdict(use.cut.reference)}
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError, ServerStoreError):
         pass
     return {"status": "unverifiable"}

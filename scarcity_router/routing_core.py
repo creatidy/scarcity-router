@@ -2221,6 +2221,7 @@ class RouteDecision:
     schema_version: int = ROUTE_DECISION_SCHEMA_VERSION
     mi_use: MIUse | None = None
     ollama_mi_applied: bool = False
+    mi_limit_participated: bool = field(default=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         _ = _v_int(
@@ -3017,10 +3018,8 @@ def _mi_resource_blocks(request: RouteRequest, identity: ResourceIdentity) -> fr
     )
 
 
-def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[RouteRequest, bytes]:
+def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[RouteRequest, ModelCatalog, dict[str, object]]:
     """Freeze the original authoritative inputs before the existing pure gates."""
-    from .mi_consumer import canonical
-
     mi = request.mi_admission
     assert mi is not None
     cut, bindings = mi.captured
@@ -3120,7 +3119,7 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
     catalog, blocked = mi.prepare(local_catalog, request.evaluated_at, ollama_context=frozenset(
         identity for identity, resource_ids in resources if resource_ids and identity in declared_absent
     ))
-    context = canonical({
+    context: dict[str, object] = {
         "mode": "runtime-inventory-admission/2" if request.catalog.catalog_version is None else "d082-admission/1",
         "operation": "admit" if pin is not None else "route",
         "admission_reference": asdict(mi.expected),
@@ -3156,14 +3155,14 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
         ],
             "ollama_request_scope_mismatch_resource_ids": sorted(scope_mismatch_resources),
         } if resources else {}),
-    })
+    }
     admitted_channels = (
         tuple((binding.identity, binding.subject.channel) for binding in mi.captured[1])
         if mi.captured[0] is not None else ()
     )
     return replace(request, catalog=catalog, mi_admission=None, mi_blocked=request.mi_blocked | blocked,
         mi_request_scope_mismatch_resource_ids=frozenset(scope_mismatch_resources),
-        mi_channels=(*request.mi_channels, *admitted_channels)), context
+        mi_channels=(*request.mi_channels, *admitted_channels)), local_catalog, context
 
 
 def _ollama_mi_applied(request: RouteRequest, target: RouteTarget | None) -> bool:
@@ -3186,13 +3185,38 @@ def route_request(request: RouteRequest) -> RouteDecision:
     produce identical decisions and identical ``decision_id`` values.
     """
     if request.mi_admission is not None:
-        from .mi_consumer import bind_use
+        from .mi_consumer import bind_use, canonical
 
-        effective_request, context = _mi_inputs(request)
-        decision = route_request(effective_request)
+        effective_request, baseline, context = _mi_inputs(request)
+        decision = _route_request(effective_request, mi_baseline=baseline)
+        context["route_mi_limit_participated"] = decision.mi_limit_participated
         return replace(decision, ollama_mi_applied=_ollama_mi_applied(effective_request, decision.target),
-                       mi_use=bind_use(decision.to_dict(), request.mi_admission.captured, at=request.evaluated_at, context=context))
+                       mi_use=bind_use(decision.to_dict(), request.mi_admission.captured, at=request.evaluated_at, context=canonical(context)))
+    return _route_request(request)
+
+
+def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = None) -> RouteDecision:
     requirement, profile_id = _resolve_requirement(request)
+    before_mi = {entry.identity: entry.hard_properties for entry in mi_baseline.entries} if mi_baseline is not None else {}
+    mi_limit_participated = False
+
+    def checked_mi_limit(entry: ModelCatalogEntry, evaluation: CandidateEvaluation,
+                         resource: ResourceRegistryEntry | None = None) -> bool:
+        before = before_mi.get(entry.identity)
+        if before is None or evaluation.exclusion_stage in ("execution", "policy_blackout"):
+            return False
+        local = resource.capabilities if resource is not None else None
+        for demand, effective, original, ceiling in (
+            (requirement.hard_constraints.minimum_input_context_tokens, entry.hard_properties.input_context_tokens,
+             before.input_context_tokens, local.context_limit_tokens if local is not None else None),
+            (requirement.hard_constraints.minimum_output_tokens, entry.hard_properties.output_tokens,
+             before.output_tokens, local.output_limit_tokens if local is not None else None),
+        ):
+            if (demand is not None and effective is not None and original is not None
+                    and effective < original and (ceiling is None or effective < ceiling)):
+                return True
+        return False
+
     effective = _effective_authorization(
         request.admin_constraints,
         request.client_authorization,
@@ -3329,6 +3353,9 @@ def route_request(request: RouteRequest) -> RouteDecision:
                 fallback = entry if fallback is None else fallback
                 evaluated = _run_selection(request, local, requirement, profile_id,
                                            resource_snapshots=_resource_snapshots(gate, entry))
+                evaluation = evaluated.selected or (evaluated.excluded[0] if evaluated.excluded else None)
+                if not mi_limit_participated and evaluation is not None:
+                    mi_limit_participated = checked_mi_limit(entry, evaluation, gate.entry)
                 if evaluated.selected is not None:
                     evaluations_by_resource[gate.entry.identity.resource_id] = evaluated.selected
                     rank = candidate_ranking_key(evaluated.selected, request.policy.preference_order,
@@ -3369,6 +3396,12 @@ def route_request(request: RouteRequest) -> RouteDecision:
     else:
         narrowed = _narrowed_catalog(request, routable_keys, gates)
         selection = _run_selection(request, narrowed, requirement, profile_id)
+        if before_mi:
+            entries = {entry.identity: entry for entry in narrowed.entries}
+            evaluations = (*selection.alternatives, *selection.excluded)
+            if selection.selected is not None:
+                evaluations = (*evaluations, selection.selected)
+            mi_limit_participated = any(checked_mi_limit(entries[item.identity], item) for item in evaluations)
     target_exclusions = tuple(sorted(
         (*(_target_exclusion(gate) for gate in gates if not gate.qualified), *resource_exclusions),
         key=lambda item: (item.resource_id, item.model or "", item.variant or "", item.stage),
@@ -3380,7 +3413,7 @@ def route_request(request: RouteRequest) -> RouteDecision:
     if selection.selected is None:
         if has_pin:
             codes_extra.add("pinned_request_failed")
-        return _no_solution_decision(
+        return replace(_no_solution_decision(
             request=request,
             selection=selection,
             target_exclusions=target_exclusions,
@@ -3388,7 +3421,7 @@ def route_request(request: RouteRequest) -> RouteDecision:
             expired_promotions=expired_promotions,
             reason_codes=tuple(sorted({"no_eligible_target"} | codes_extra)),
             pinned=has_pin,
-        )
+        ), mi_limit_participated=mi_limit_participated)
 
     selected_identity = selection.selected.identity
     selected_gates = (
@@ -3453,6 +3486,7 @@ def route_request(request: RouteRequest) -> RouteDecision:
         expired_promotions=expired_promotions,
         pinned=has_pin,
         reason_codes=("route_selected",),
+        mi_limit_participated=mi_limit_participated,
     )
 
 
@@ -3491,15 +3525,15 @@ def admit_pinned_target(
     construction.
     """
     if request.mi_admission is not None:
-        from .mi_consumer import bind_use
+        from .mi_consumer import bind_use, canonical
 
-        effective_request, context = _mi_inputs(request, pinned_target)
+        effective_request, _baseline, context = _mi_inputs(request, pinned_target)
         decision = admit_pinned_target(effective_request, pinned_target=pinned_target)
         return replace(decision, ollama_mi_applied=_ollama_mi_applied(effective_request, decision.target),
                        mi_request_scope_mismatch=(
                            pinned_target.resource_id in effective_request.mi_request_scope_mismatch_resource_ids
                        ),
-                       mi_use=bind_use(decision.to_dict(), request.mi_admission.captured, at=request.evaluated_at, context=context))
+                        mi_use=bind_use(decision.to_dict(), request.mi_admission.captured, at=request.evaluated_at, context=canonical(context)))
     _ = _v_instance_of(
         pinned_target, PinnedTarget, "admit_pinned_target.pinned_target"
     )

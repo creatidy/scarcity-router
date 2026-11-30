@@ -173,15 +173,17 @@ from an authenticated `POST /v1/route` response and is not an access token.
 The response contains `schema_version: 1`, `decision_id`, `outcome` (`selected`
 or `rejected`), `model` (provider/model/variant, or null), a structured `reason`
 and `mi_evidence`. On refusal, Router reports one retained closest/excluded
-candidate, if visible, and any retained numeric hard-constraint values for its
-first failure as decimal strings. The response has no execution pin, source
-IDs, raw receipts, prompts or completions. No listing, rerouting, provider
-queries or inference occurs on lookup.
+candidate from the route's evaluated candidates, if available, or a route-level
+reason with no model. Only input and output token constraints expose required
+and actual values, as decimal strings when retained. The response has no
+execution pin, source IDs, raw receipts, prompts or completions. No listing,
+rerouting, provider queries or inference occurs on lookup.
 
-`mi_evidence.status` is `verified` only when the retained decision's own
-utilization and publication verify. Only then is `publication` returned
-(`format_version`, `payload_schema`, `sha256`). `not_used` indicates no MI
-publication was bound; `unverifiable` indicates missing or invalid evidence.
+`mi_evidence.status` is `verified` only when the retained utilization proves
+the publication supplied a tighter limit used to check a candidate's requested
+token minimum. Only then is `publication` returned (`format_version`,
+`payload_schema`, `sha256`). `not_used` indicates no such limit participated;
+`unverifiable` indicates missing or invalid evidence.
 Changing the active publication does not relabel past decisions.
 
 Store migration 7 starts an empty index; there is no backfill. Router captures

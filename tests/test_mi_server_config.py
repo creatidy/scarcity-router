@@ -281,9 +281,9 @@ class OllamaMIHTTPTests(ServerHarness):
             self.assertEqual(200, status, response)
             return reference
 
-        def route(minimum: int) -> tuple[str, dict[str, object]]:
+        def route(minimum: int, model: str = "synthetic-model") -> tuple[str, dict[str, object]]:
             status, response, _ = self.exchange("POST", "/v1/route", {
-                "schema_version": 1, "model": "synthetic-model", "binding": {},
+                "schema_version": 1, "model": model, "binding": {},
                 "requirement": {"task_level": "L0", "capability_minima": {},
                                 "hard_constraints": {"minimum_input_context_tokens": minimum}},
             }, headers={"Authorization": f"Bearer {self.client_key}"}, with_session=False)
@@ -313,6 +313,11 @@ class OllamaMIHTTPTests(ServerHarness):
         with mock.patch.object(type(backend), "execute", side_effect=AssertionError("unexpected dispatch")) as execute:
             accepted, yes = route(992)
             rejected, no = route(993)
+            unrelated, other_route = route(993, "observer-unbound-model")
+            self.assertIsNotNone(other_route["execution"])
+            status, unbound = lookup(unrelated, observer["api_key"])
+            self.assertEqual(200, status, unbound)
+            self.assertEqual({"status": "not_used"}, cast(dict[str, object], unbound)["mi_evidence"])
             self.assertIsNotNone(yes["execution"])
             self.assertIsNone(no["execution"])
             replacement = reload(4096)
@@ -397,7 +402,9 @@ class OllamaMIHTTPTests(ServerHarness):
             return cast(dict[str, object], result)
 
         register("matching")
+        register("observer-unbound", model="observer-unbound-model")
         active_cut = self._check_observer_route_lookup()
+        self.plane.service_remove_resource("observer-unbound")
         register("alias", attested_id="matching")
         at_limit = select(4096)
         route = cast(dict[str, object], at_limit["route"])

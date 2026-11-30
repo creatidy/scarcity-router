@@ -17,7 +17,7 @@ from scarcity_router.control_api import ControlPlane, ProducerEvent, ProducerEve
 from scarcity_router.gateway_contracts import hash_client_key
 from scarcity_router.capacity import CapacityWindow
 from scarcity_router.model_inventory import DiscoveredModel, ModelInventoryReport, SourceInventory
-from scarcity_router.observer_contract import project_snapshot
+from scarcity_router.observer_contract import project_route_decision, project_snapshot
 from scarcity_router.resource_state import QuotaFact, ResourceHealth, ResourceIdentity, ResourceRegistration, ResourceStateSnapshot
 from scarcity_router.routing_core import ClientAuthorization
 from scarcity_router.server_config import ResourceConfig, ServerConfiguration, SourceConfig
@@ -329,6 +329,33 @@ class ObserverAccessTests(ServerHarness):
         record = next(item for item in self.plane.clients_view() if item["client_id"] == "reserved-observer")
         self.assertEqual("observer", record["role"])
         self.assertIsNone(record["authorization"])
+
+
+class ObserverDecisionProjectionTests(TestCase):
+    def test_only_token_constraints_expose_values(self) -> None:
+        candidate = {
+            "identity": {"provider": "ollama", "model": "model", "variant": "unconfigured"},
+            "reason_codes": ["hard_constraint_failed"], "exclusion_stage": "hard_constraint",
+            "hard_constraint_failures": [{"constraint": "privacy_constraint", "reason": "privacy_unsatisfied",
+                                          "required_value": "123", "actual_value": "456"}],
+        }
+        projected = project_route_decision({"decision_id": "rd-" + "1" * 32, "target": None,
+            "selection": {"closest_candidates": [candidate], "excluded": []}})
+        self.assertEqual({"code": "hard_constraint_failed", "stage": "hard_constraint",
+                          "constraint": "privacy_constraint", "reason": "privacy_unsatisfied"}, projected["reason"])
+
+    def test_registry_exclusions_do_not_explain_unrelated_refusals(self) -> None:
+        for codes, expected in (
+            (["no_eligible_target", "pinned_request_failed", "pin_target_not_found"], "pin_target_not_found"),
+            (["no_eligible_target"], "no_eligible_target"),
+        ):
+            with self.subTest(reason=expected):
+                projected = project_route_decision({"decision_id": "rd-" + "2" * 32, "target": None,
+                    "reason_codes": codes, "selection": {"closest_candidates": [], "excluded": []},
+                    "target_exclusions": [{"provider": "ollama", "model": "unrelated", "variant": "unconfigured",
+                                           "stage": "binding", "reason_codes": ["capability_unassessed"]}]})
+                self.assertIsNone(projected["model"])
+                self.assertEqual({"code": expected}, projected["reason"])
 
 
 class ObserverMigrationTests(TestCase):

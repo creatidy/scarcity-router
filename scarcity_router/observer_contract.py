@@ -55,17 +55,18 @@ def project_route_decision(route: object) -> dict[str, object]:
             if failures:
                 failure = _object(failures[0])
                 reason.update({"constraint": failure["constraint"], "reason": failure["reason"]})
-                for field in ("required_value", "actual_value"):
-                    value = failure.get(field)
-                    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,18}", value):
-                        reason[field] = value
+                if failure["constraint"] in ("minimum_input_context_tokens", "minimum_output_tokens"):
+                    for field in ("required_value", "actual_value"):
+                        value = failure.get(field)
+                        if isinstance(value, str) and re.fullmatch(r"[0-9]{1,18}", value):
+                            reason[field] = value
         else:
-            exclusions = _list(document["target_exclusions"])
-            if exclusions:
-                exclusion = _object(exclusions[0])
-                reason = {"code": _list(exclusion["reason_codes"])[0], "stage": exclusion["stage"]}
-                if all(field in exclusion for field in ("provider", "model", "variant")):
-                    model = _fields(exclusion, ("provider", "model", "variant"))
+            codes = _list(document["reason_codes"])
+            # Resource exclusions are registry-wide, not scoped to this route.
+            for code in ("pin_target_not_found", "pin_model_not_found", "pinned_request_failed", "no_eligible_target"):
+                if code in codes:
+                    reason = {"code": code}
+                    break
     return {"schema_version": 1, "decision_id": decision_id,
             "outcome": "selected" if target is not None else "rejected", "model": model, "reason": reason}
 
