@@ -16,36 +16,91 @@ from unittest import mock
 
 from scarcity_router.control_api import ControlPlane, GenerationTester
 from scarcity_router.mi_server_config import load_mi_server_config
-from scarcity_router.mi_consumer import canonical
+from scarcity_router.mi_consumer import canonical, ollama_context_reference
+from scarcity_router.resource_state import ExecutionCapabilities, ResourceHealth, ResourceIdentity, ResourceRegistryEntry, ResourceStateSnapshot
+from scarcity_router.selector import canonical_instant
 from scarcity_router.server_store import ServerStore, ServerStoreError
 from scarcity_router.status import StatusCollectors
 from tests import test_mi_consumer as fixture
 from tests.server_fixtures import ServerHarness
+from model_intelligence.contract import PublicEvidence
+from model_intelligence.evidence import ModelClaim, NativeLimit
+from model_intelligence.publication import CutReference
 
 
-def configuration(publication: Path) -> dict[str, object]:
-    subject = asdict(fixture.SUBJECT)
-    subject["configuration"] = dict(fixture.SUBJECT.configuration or ())
+def configuration(publication: Path, public: PublicEvidence | None = None,
+                  reference: CutReference | None = None) -> dict[str, object]:
+    public = fixture.public() if public is None else public
+    reference = fixture.encoded(public)[1] if reference is None else reference
+    claim = public.evidence.claims[0]
+    assert isinstance(claim, ModelClaim) and isinstance(claim.payload, NativeLimit)
+    model = claim.subject
+    subject = asdict(model)
+    subject["configuration"] = dict(model.configuration or ())
+    identity = {"provider": model.provider_id, "model": model.provider_model_id,
+                "variant": "unconfigured" if model.provider_id == "ollama" else fixture.ENTRY.identity.variant}
+    scope = public.applicability
     return {
         "schema_version": 1,
         "publication": str(publication),
-        "reference": asdict(fixture.encoded(fixture.public())[1]),
+        "reference": asdict(reference),
         "scope": {
-            "scope_id": fixture.SCOPE.scope_id,
-            "channel": fixture.SCOPE.channel,
-            "configuration": dict(fixture.SCOPE.configuration or ()),
-            "source_ids": sorted(fixture.SCOPE.source_ids),
+            "scope_id": scope.scope_id,
+            "channel": scope.channel,
+            "configuration": dict(scope.configuration or ()),
+            "source_ids": sorted(scope.source_ids),
         },
         "bindings": [{
-            "identity": fixture.ENTRY.identity.to_dict(), "subject": subject,
-            "dimension": fixture.BINDING.dimension, "meaning": fixture.BINDING.meaning,
-            "basis": fixture.BINDING.basis,
+            "identity": identity, "subject": subject,
+            "dimension": claim.payload.dimension, "meaning": claim.payload.meaning,
+            "basis": claim.payload.basis,
         }],
         "max_bytes": fixture.BOUND,
     }
 
 
+def ollama_public(interface: str = "/v1/chat/completions") -> PublicEvidence:
+    public = fixture.public()
+    subject = replace(fixture.SUBJECT, model_id="ollama/synthetic-model", provider_id="ollama",
+                      channel="server_direct_http", revision="synthetic-revision", interface_id=interface,
+                      interface_provider_id="ollama", interface_version="0.33.1",
+                      configuration=(("context", "8192"),))
+    claim = public.evidence.claims[0]
+    assert isinstance(claim, ModelClaim)
+    return replace(public, applicability=replace(public.applicability, channel=subject.channel,
+                                                 configuration=subject.configuration),
+                   evidence=replace(public.evidence, claims=(replace(claim, subject=subject),)))
+
+
 class MIServerConfigTests(unittest.TestCase):
+    def test_raw_claim_cannot_use_chat_attestation_even_if_channel_matches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trust.json"
+            publication = Path(tmp) / "publication.json"
+            resource_id = "local"
+            attested = ResourceRegistryEntry(
+                ResourceIdentity(resource_id, "server_direct_http", "ollama", "synthetic-model", "local_ungated"),
+                300, None, ExecutionCapabilities(
+                    context_limit_tokens=8192, context_evidence_runtime_version="0.33.1",
+                    context_evidence_verified_at=canonical_instant(fixture.T - fixture.DAY),
+                    context_evidence_valid_until=canonical_instant(fixture.T + fixture.DAY),
+                    context_evidence_ref=ollama_context_reference(
+                        resource_id=resource_id, model="synthetic-model", revision="synthetic-revision",
+                        physical_model_id=None, channel="server_direct_http", runtime_version="0.33.1",
+                        configuration=(("context", "8192"),)),
+                ), None, None, "never_observed", False,
+            )
+            for interface, matches in (("/v1/chat/completions", True), ("/api/generate", False)):
+                with self.subTest(interface=interface):
+                    public = ollama_public(interface)
+                    data, reference = fixture.encoded(public)
+                    _ = publication.write_bytes(data)
+                    _ = path.write_text(json.dumps(configuration(publication, public, reference)))
+                    config = load_mi_server_config(path)
+                    config.consumer.load(config.publication, config.reference)
+                    _, (binding,) = config.consumer.capture()
+                    self.assertEqual(matches, binding.matches_ollama_resource(attested, fixture.T))
+
     def test_explicit_trust_configuration_and_publication_are_separate(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
@@ -172,6 +227,95 @@ class MIServerConfigTests(unittest.TestCase):
                     self.assertFalse(server.verify_projection(client, cast(str, projection["request_id"]), public, reference))
                 if client == "client-limited":
                     self.assertNotIn(preferred, canonical(public).decode())
+
+
+class OllamaMIHTTPTests(ServerHarness):
+    @override
+    def make_plane(self, data_dir: Path, *, collectors: StatusCollectors | None = None,
+                   generation_tester: GenerationTester | None = None) -> ControlPlane:
+        store = ServerStore.open(data_dir)
+        public = ollama_public()
+        data, reference = fixture.encoded(public)
+        publication = data_dir / "publication.json"
+        _ = publication.write_bytes(data)
+        trust = data_dir / "trust.json"
+        _ = trust.write_text(json.dumps(configuration(publication, public, reference)))
+        return ControlPlane(store=store, clock=lambda: fixture.T, collectors=collectors,
+                            generation_tester=generation_tester, pbkdf2_iterations=1000,
+                            mi_server=load_mi_server_config(trust).activate(store), mi_config_path=trust)
+
+    def test_chat_limit_uses_only_the_attested_resource_and_retains_its_cut(self) -> None:
+        self.onboard()
+        _ = self.plane.service_add_provider({"provider_id": "local-ollama", "adapter_id": "ollama",
+                                             "base_url": "http://127.0.0.1:11434"})
+
+        def register(resource_id: str, *, revision: str = "synthetic-revision",
+                     context: str = "8192", attested_id: str | None = None) -> None:
+            _ = self.plane.service_add_resource({"endpoint_id": "local-ollama", "registration": {
+                "identity": {"resource_id": resource_id, "provider": "ollama", "model": "synthetic-model",
+                             "channel": "server_direct_http", "entitlement": "local_ungated"},
+                "freshness_ttl_seconds": 300,
+                "capabilities": {
+                    "context_limit_tokens": 8192,
+                    "context_evidence_ref": ollama_context_reference(
+                        resource_id=attested_id or resource_id, model="synthetic-model", revision=revision,
+                        physical_model_id=None, channel="server_direct_http", runtime_version="0.33.1",
+                        configuration=(("context", context),)),
+                    "context_evidence_runtime_version": "0.33.1",
+                    "context_evidence_verified_at": canonical_instant(fixture.T - fixture.DAY),
+                    "context_evidence_valid_until": canonical_instant(fixture.T + fixture.DAY),
+                },
+            }})
+            resource = self.plane.configuration.resource_by_id(resource_id)
+            assert resource is not None
+            self.plane.apply_resource_observation(ResourceStateSnapshot(
+                schema_version=1, identity=resource.registration.identity,
+                observed_at=canonical_instant(fixture.T), health=ResourceHealth(status="ok"),
+            ))
+
+        headers = {"Authorization": f"Bearer {self.client_key}"}
+
+        def select(minimum: int) -> dict[str, object]:
+            status, result, _ = self.exchange("POST", "/v1/select", {"requirement": {
+                "task_level": "L0", "capability_minima": {},
+                "hard_constraints": {"minimum_input_context_tokens": minimum},
+            }}, headers=headers, with_session=False)
+            self.assertEqual(200, status, result)
+            return cast(dict[str, object], result)
+
+        register("matching")
+        register("alias", attested_id="matching")
+        at_limit = select(4096)
+        route = cast(dict[str, object], at_limit["route"])
+        selected = cast(dict[str, object], route["target"])
+        self.assertEqual("matching", cast(dict[str, object], selected["resource"])["resource_id"])
+        self.assertIsNone(selected.get("reasoning_effort"))
+        above = select(4097)
+        refused = cast(dict[str, object], above["decision"])
+        self.assertIsNone(refused["selected"])
+        self.assertIn(canonical({"constraint": "minimum_input_context_tokens", "reason": "insufficient",
+                                 "required_value": "4097", "actual_value": "4096"}), canonical(refused))
+        for response in (at_limit, above):
+            reference = cast(dict[str, str], response["mi_utilization"])
+            receipt_id = reference["identifier"].removeprefix("urn:mi:utilization:sha256:")
+            receipt = self.plane.store.get_mi_receipt(receipt_id)
+            assert receipt is not None
+            retained = cast(dict[str, object], json.loads(receipt))
+            self.assertEqual(asdict(fixture.encoded(ollama_public())[1]), retained["cut_reference"])
+            verify = {"projection": response["mi_projection"], **{
+                key: response[key] for key in ("decision", "route", "mi_utilization")
+            }}
+            status, verified, _ = self.exchange("POST", "/v1/mi/verify-projection", verify,
+                                                headers=headers, with_session=False)
+            self.assertEqual((200, {"schema_version": 1, "valid": True}), (status, verified))
+
+        for change in ({"revision": "changed-revision"}, {"context": "16384"}):
+            self.plane.service_remove_resource("matching")
+            register("matching", **change)
+            with self.subTest(change=change):
+                invalid = select(1)
+                self.assertIsNone(cast(dict[str, object], invalid["decision"])["selected"])
+                self.assertNotIn("public input 4096 tokens", canonical(invalid["decision"]).decode())
 
 
 class MIServerHTTPTests(ServerHarness):

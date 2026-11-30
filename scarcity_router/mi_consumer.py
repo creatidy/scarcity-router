@@ -7,6 +7,8 @@ No network, producer, credential access, current-pointer polling or disk writes.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -26,7 +28,11 @@ from model_intelligence.projection import effective_at
 from model_intelligence.publication import CutReference, decode_cut
 from model_intelligence.utilization import decode_decision_utilization, encode_utilization
 
+from .resource_state import ResourceRegistryEntry
 from .selection_types import EvidenceRef, ModelCatalog, ModelCatalogEntry, ModelIdentity
+
+_OLLAMA_CHAT = "/v1/chat/completions"
+
 
 def canonical(value: object) -> bytes:
     def encode_set(item: object) -> list[str]:
@@ -35,6 +41,19 @@ def canonical(value: object) -> bytes:
         raise TypeError("mi_context_not_serializable")
 
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False, default=encode_set).encode()
+
+
+def ollama_context_reference(*, resource_id: str, model: str, revision: str,
+                             physical_model_id: str | None, channel: str,
+                             runtime_version: str, configuration: tuple[tuple[str, str | None], ...]) -> str:
+    """Reference for independently verified local chat facts, not the MI cut digest."""
+    facts = canonical({
+        "resource_id": resource_id, "provider": "ollama", "model": model,
+        "revision": revision, "physical_model_id": physical_model_id, "channel": channel,
+        "interface_id": _OLLAMA_CHAT, "runtime_version": runtime_version,
+        "configuration": dict(configuration),
+    })
+    return "omictx1:" + base64.b32encode(hashlib.sha256(facts).digest()).decode("ascii").rstrip("=").lower()
 
 
 @dataclass(frozen=True)
@@ -47,16 +66,42 @@ class ModelBinding:
     meaning: str
     basis: str
 
-    def matches(self, entry: ModelCatalogEntry, scope: Applicability) -> bool:
+    @property
+    def needs_ollama_context(self) -> bool:
+        return (self.identity.provider == self.subject.provider_id == "ollama"
+                and self.subject.configuration is not None
+                and dict(self.subject.configuration).get("reasoning_effort") is None)
+
+    def matches_ollama_resource(self, entry: ResourceRegistryEntry, at: datetime) -> bool:
+        subject = self.subject
+        identity, caps = entry.identity, entry.capabilities
+        if (not self.needs_ollama_context or self.meaning != "input-allowance"
+                or identity.provider != "ollama" or identity.entitlement != "local_ungated"
+                or identity.model != subject.provider_model_id or identity.channel != subject.channel
+                or identity.channel not in {"server_direct_http", "worker_bridged"}
+                or subject.interface_id != _OLLAMA_CHAT or subject.interface_provider_id != "ollama"
+                or not subject.revision or not subject.configuration or not subject.interface_version
+                or caps.context_evidence_runtime_version != subject.interface_version
+                or caps.context_limit_tokens is None or caps.context_evidence_verified_at is None
+                or caps.context_evidence_valid_until is None
+                or not datetime.fromisoformat(caps.context_evidence_verified_at) <= at
+                < datetime.fromisoformat(caps.context_evidence_valid_until)):
+            return False
+        return caps.context_evidence_ref == ollama_context_reference(
+            resource_id=identity.resource_id, model=identity.model, revision=subject.revision,
+            physical_model_id=subject.physical_model_id, channel=identity.channel,
+            runtime_version=subject.interface_version, configuration=subject.configuration,
+        )
+
+    def matches(self, entry: ModelCatalogEntry, scope: Applicability, *, ollama_context: bool = False) -> bool:
         configuration = self.subject.configuration
         return (
             entry.identity == self.identity
             and entry.identity.provider == self.subject.provider_id
             and entry.identity.model == self.subject.provider_model_id
             and configuration is not None
-            and "reasoning_effort" in dict(configuration)
-            and dict(configuration)["reasoning_effort"] == entry.reasoning_effort
-            and entry.reasoning_effort is not None
+            and dict(configuration).get("reasoning_effort") == entry.reasoning_effort
+            and (entry.reasoning_effort is not None or (ollama_context and self.needs_ollama_context))
             and self.subject.channel is not None
             and self.subject.channel == scope.channel
             and configuration == scope.configuration
@@ -141,6 +186,7 @@ def explained_catalog(
     at: datetime,
     *,
     _admitted_limits: dict[ModelIdentity, tuple[str, int]] | None = None,
+    _ollama_context: frozenset[ModelIdentity] | None = None,
 ) -> ModelCatalog:
     """Use public evidence BEFORE selection, without changing selection authority.
 
@@ -190,7 +236,8 @@ def explained_catalog(
             entries.append(entry)
             continue
         label = "unsupported"
-        if binding.matches(entry, public.applicability):
+        if binding.matches(entry, public.applicability,
+                           ollama_context=_ollama_context is not None and entry.identity in _ollama_context):
             current_native = tuple(
                 item for item in view.models
                 if item.subject == binding.subject and isinstance(item.payload, NativeLimit)
@@ -279,11 +326,13 @@ class MIAdmission:
     expected: CutReference
     evaluated_at: datetime
 
-    def prepare(self, catalog: ModelCatalog, at: datetime) -> tuple[ModelCatalog, frozenset[ModelIdentity]]:
+    def prepare(self, catalog: ModelCatalog, at: datetime, *,
+                ollama_context: frozenset[ModelIdentity] | None = None) -> tuple[ModelCatalog, frozenset[ModelIdentity]]:
         if instant(at) != self.evaluated_at:
             raise ValueError("mi_evaluation_instant_mismatch")
         values: dict[ModelIdentity, tuple[str, int]] = {}
-        projected = explained_catalog(catalog, self.captured, at, _admitted_limits=values)
+        projected = explained_catalog(catalog, self.captured, at, _admitted_limits=values,
+                                      _ollama_context=ollama_context)
         cut, bindings = self.captured
         if cut is None:
             # Absence cannot attest an MI claim, but it also does not revoke

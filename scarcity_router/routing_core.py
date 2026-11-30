@@ -2499,6 +2499,7 @@ class RouteRequest:
     mi_admission: MIAdmission | None = None
     mi_blocked: frozenset[ModelIdentity] = frozenset()
     mi_channels: tuple[tuple[ModelIdentity, str | None], ...] = ()
+    mi_resources: tuple[tuple[ModelIdentity, frozenset[str]], ...] = ()
 
     def __post_init__(self) -> None:
         _ = _v_instance_of(self.catalog, ModelCatalog, "route_request.catalog")
@@ -2995,12 +2996,30 @@ def public_route_document(decision: RouteDecision, request: RouteRequest) -> dic
     return document
 
 
+def _mi_resource_blocks(request: RouteRequest, identity: ResourceIdentity) -> frozenset[ModelIdentity]:
+    return request.mi_blocked | frozenset(
+        candidate for candidate, channel in request.mi_channels if channel != identity.channel
+    ) | frozenset(
+        candidate for candidate, resource_ids in request.mi_resources if identity.resource_id not in resource_ids
+    )
+
+
 def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[RouteRequest, bytes]:
     """Freeze the original authoritative inputs before the existing pure gates."""
     from .mi_consumer import canonical
 
     mi = request.mi_admission
     assert mi is not None
+    cut, bindings = mi.captured
+    resources = (*request.mi_resources, *(
+        (binding.identity, frozenset(
+            entry.identity.resource_id for entry in request.registry_snapshot.entries
+            if not request.request.requires_reasoning_controls
+            and binding.identity in _bind_identities(entry, request.catalog)
+            and binding.matches_ollama_resource(entry, request.evaluated_at)
+        )) for binding in bindings if cut is not None and binding.needs_ollama_context
+    ))
+    request = replace(request, mi_resources=resources)
     local_catalog = request.catalog
     if local_catalog.catalog_version is None:
         requirement, _profile_id = _resolve_requirement(request)
@@ -3015,7 +3034,7 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
                 request.evaluated_at, request.continuation_capable_resource_ids,
                 execution_assurances=request.execution_assurances,
                 available_adapter_resource_ids=request.available_adapter_resource_ids,
-                mi_blocked=request.mi_blocked,
+                mi_blocked=_mi_resource_blocks(request, entry.identity),
                 mi_effort_required=frozenset(identity for identity, _channel in request.mi_channels),
             )
             for entry in request.registry_snapshot.entries
@@ -3023,7 +3042,10 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
         local_catalog = _narrowed_catalog(
             request, {_identity_key(entry.identity) for entry in request.catalog.entries}, gates
         )
-    catalog, blocked = mi.prepare(local_catalog, request.evaluated_at)
+    declared_absent = {entry.identity for entry in request.catalog.entries if entry.reasoning_effort is None}
+    catalog, blocked = mi.prepare(local_catalog, request.evaluated_at, ollama_context=frozenset(
+        identity for identity, resource_ids in resources if resource_ids and identity in declared_absent
+    ))
     context = canonical({
         "mode": "runtime-inventory-admission/2" if request.catalog.catalog_version is None else "d082-admission/1",
         "operation": "admit" if pin is not None else "route",
@@ -3050,6 +3072,10 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
         "bindings": [asdict(binding) for binding in mi.captured[1]],
         "blocked": [item.to_dict() for item in sorted(request.mi_blocked | blocked, key=_identity_key)],
         "channel_constraints": [{"identity": identity.to_dict(), "channel": channel} for identity, channel in request.mi_channels],
+        **({"ollama_resource_constraints": [
+            {"identity": identity.to_dict(), "resource_ids": sorted(resource_ids)}
+            for identity, resource_ids in resources
+        ]} if resources else {}),
     })
     admitted_channels = (
         tuple((binding.identity, binding.subject.channel) for binding in mi.captured[1])
@@ -3116,7 +3142,7 @@ def route_request(request: RouteRequest) -> RouteDecision:
                 execution_assurances=request.execution_assurances,
                 require_catalog_effort=request.require_catalog_effort,
                 available_adapter_resource_ids=request.available_adapter_resource_ids,
-                mi_blocked=request.mi_blocked | frozenset(identity for identity, channel in request.mi_channels if channel != entry.identity.channel),
+                mi_blocked=_mi_resource_blocks(request, entry.identity),
                 mi_effort_required=frozenset(identity for identity, _channel in request.mi_channels),
             )
             for entry in request.registry_snapshot.entries
@@ -3442,7 +3468,7 @@ def admit_pinned_target(
         request.continuation_capable_resource_ids,
         execution_assurances=request.execution_assurances,
         available_adapter_resource_ids=request.available_adapter_resource_ids,
-        mi_blocked=request.mi_blocked | frozenset(identity for identity, channel in request.mi_channels if channel != entry.identity.channel),
+        mi_blocked=_mi_resource_blocks(request, entry.identity),
         mi_effort_required=frozenset(identity for identity, _channel in request.mi_channels),
     )
     if not gate.qualified or not gate.bound_identities:
