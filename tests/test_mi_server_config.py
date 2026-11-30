@@ -20,8 +20,10 @@ from scarcity_router.gateway_openai import parse_chat_completion_request
 from scarcity_router.mi_server_config import load_mi_server_config
 from scarcity_router.mi_consumer import canonical, ollama_context_reference
 from scarcity_router.resource_state import ExecutionCapabilities, RegistrySnapshot, ResourceHealth, ResourceIdentity, ResourceRegistryEntry, ResourceStateSnapshot
+from scarcity_router.routing_core import ClientRoutingProfile, PinnedTarget, RouteRequest, admit_pinned_target, route_request
+from scarcity_router.selection_types import CapabilityMinima, HardConstraints, TaskProfileCatalog, TaskProfileDefinition, TaskRequirement
 from scarcity_router.server_config import ServerConfiguration
-from scarcity_router.selector import canonical_instant
+from scarcity_router.selector import canonical_instant, neutral_selector_policy
 from scarcity_router.server_store import ServerStore, ServerStoreError
 from scarcity_router.status import StatusCollectors
 from tests import test_mi_consumer as fixture
@@ -362,6 +364,37 @@ class OllamaMIHTTPTests(ServerHarness):
         })
         self.assertIn(b"resource_blocked", canonical(tool_execution["route"]))
         self.assertIsNone(tool_execution["execution"])
+
+        profile = TaskProfileDefinition("tools-required", TaskRequirement(
+            "L0", CapabilityMinima(), hard_constraints=HardConstraints(requires_tool_use=True),
+        ))
+        snapshot = application.registry.registry_snapshot(now=canonical_instant(fixture.T))
+        typed = RouteRequest(
+            catalog=application.catalog, profiles=TaskProfileCatalog((profile,)), registry_snapshot=snapshot,
+            policy=neutral_selector_policy(), evaluated_at=fixture.T, compatibility_cells=application.compatibility_cells,
+            mi_admission=load_mi_server_config(self.data_dir / "trust.json").activate(self.plane.store).admission(fixture.T),
+            ollama_bindings=(("matching", ("ollama", "http://127.0.0.1:11434", "")),),
+        )
+        ordinary_chat = route_request(typed)
+        assert ordinary_chat.target is not None
+        self.assertTrue(ordinary_chat.ollama_mi_applied)
+        pin = PinnedTarget.from_route_target(ordinary_chat.target)
+        self.assertTrue(admit_pinned_target(typed, pinned_target=pin).ollama_mi_applied)
+
+        profiled = replace(typed, routing_profile=ClientRoutingProfile(profile_id=profile.profile_id))
+        self.assertIsNone(profiled.task_requirement)
+        self.assertFalse(profiled.request.requires_tool_calls)
+        profiled_route = route_request(profiled)
+        self.assertIsNone(profiled_route.target)
+        self.assertIn("resource_blocked", next(exclusion for exclusion in profiled_route.target_exclusions
+                                               if exclusion.resource_id == "matching").reason_codes)
+        profiled_admission = admit_pinned_target(profiled, pinned_target=pin)
+        self.assertFalse(profiled_admission.approved)
+        self.assertIn("resource_blocked", profiled_admission.reason_codes)
+
+        without_mi = replace(profiled, mi_admission=None)
+        self.assertIsNotNone(route_request(without_mi).target)
+        self.assertTrue(admit_pinned_target(without_mi, pinned_target=pin).approved)
         backend = application.adapters.resolve("server_direct_http")
         assert backend is not None
         offline = ScriptedAdapter()

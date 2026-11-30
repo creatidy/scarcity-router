@@ -3020,8 +3020,9 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
     execution_bindings = dict(request.ollama_bindings)
     resource_constraints = list(request.mi_resources)
     comparisons: list[dict[str, object]] = []
+    requirement, _profile_id = _resolve_requirement(request)
     plain_chat = request.ollama_request_options_supported and not (
-        request.request.requires_reasoning_controls or request.request.requires_tool_calls
+        requirement.hard_constraints.requires_reasoning_mode or requirement.hard_constraints.requires_tool_use
         or request.request.requires_structured_output
     )
     for binding in bindings:
@@ -3045,7 +3046,6 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
     request = replace(request, mi_resources=resources)
     local_catalog = request.catalog
     if local_catalog.catalog_version is None:
-        requirement, _profile_id = _resolve_requirement(request)
         effective = _effective_authorization(
             request.admin_constraints, request.client_authorization, request.routing_profile
         )
