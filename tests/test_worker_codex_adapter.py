@@ -1654,7 +1654,7 @@ class CodexAdapterTests(CodexAdapterHarness):
 
     # ── (21) bounded stderr handling ───────────────────────────────────
 
-    def test_stderr_is_captured_with_a_hard_cap_never_forwarded(self) -> None:
+    def test_stderr_is_drained_beyond_the_counting_cap_and_never_forwarded(self) -> None:
         harness = self._harness(_scenario(turn={"stderrSpam": True, "status": "completed"}))
         result = harness.adapter.invoke(
             _call(),
@@ -1662,8 +1662,8 @@ class CodexAdapterTests(CodexAdapterHarness):
             deadline=_future_deadline(),
             emit=lambda chunk: None,
         )
-        # A chatty runtime never blocks the call and its stderr content
-        # never reaches any result field.
+        # A full stderr pipe must not prevent the later terminal event or
+        # leak any of its contents into the result.
         self.assertEqual("completed", result.status)
         self.assertIsNone(result.calls[0].note)
         assert result.message is not None

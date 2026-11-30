@@ -363,7 +363,7 @@ def default_codex_spawner(spec: CodexSpawnSpec) -> CodexProcess:
     """Launch exactly one process, never a shell, in its own process group.
 
     The new session/process group lets shutdown clean up the whole group
-    (no orphans). stderr is captured for the bounded drainer (never forwarded
+    (no orphans). stderr is piped to the drainer (never forwarded
     verbatim); tests replace this function entirely.
     """
     proc = subprocess.Popen(  # noqa: S603 - fixed argv composed by the adapter
@@ -611,7 +611,7 @@ class CodexSession:
 
     Strict framing: request/response matching by identity (never timing or
     line order), structural classification of every message, bounded
-    line/byte/event budgets, bounded stderr capture (never forwarded
+    line/byte/event budgets, capped stderr accounting (never forwarded
     verbatim), and defensive server-request handling (approvals are answered
     with ``cancel``, never ``accept``).
     """
@@ -662,13 +662,15 @@ class CodexSession:
             thread.start()
 
     def _drain_stderr(self, stream: IO[bytes]) -> None:
-        """Capture stderr with a hard byte cap; never expose its content."""
+        """Discard stderr in fixed-size chunks and saturate its byte count."""
         try:
-            while self._stderr_bytes_seen <= self._stderr_cap:
+            # Stopping at the cap can fill the pipe and block the child
+            # before it writes its terminal event to stdout.
+            while True:
                 chunk = stream.read(4096)
                 if not chunk:
                     return
-                self._stderr_bytes_seen += len(chunk)
+                self._stderr_bytes_seen = min(self._stderr_cap, self._stderr_bytes_seen + len(chunk))
         except (OSError, ValueError):
             return
 
