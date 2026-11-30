@@ -3226,13 +3226,20 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
     pin = request.request.pinned_target
     pin_model = request.request.explicit_model
     pin_variant = request.request.explicit_variant
+    hard = requirement.hard_constraints
 
     mi_exclusions: set[tuple[str, ModelIdentity]] = set()
+
+    def matches_required_identity(identity: ModelIdentity) -> bool:
+        return ((hard.required_provider is None or identity.provider == hard.required_provider)
+                and (hard.required_model is None or identity.model == hard.required_model)
+                and (hard.required_variant is None or identity.variant == hard.required_variant))
 
     def relevant(resource: ResourceIdentity, identity: ModelIdentity) -> bool:
         return ((pin is None or (pin.resource_id == resource.resource_id and identity == pin.model))
                 and (pin_model is None or (identity.provider, identity.model) == (pin_model.provider, pin_model.model))
                 and (pin_variant is None or identity.variant == pin_variant)
+                and matches_required_identity(identity)
                 and (request.candidate_identities is None or identity in request.candidate_identities))
 
     def observe_mi_exclusion(resource: ResourceIdentity, identities: tuple[ModelIdentity, ...]) -> None:
@@ -3247,7 +3254,8 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
     def checked_mi_limit(entry: ModelCatalogEntry, evaluation: CandidateEvaluation,
                          resource: ResourceRegistryEntry | None = None) -> bool:
         before = before_mi.get(entry.identity)
-        if before is None or evaluation.exclusion_stage in ("execution", "policy_blackout"):
+        if (before is None or not matches_required_identity(entry.identity)
+                or evaluation.exclusion_stage in ("execution", "policy_blackout")):
             return False
         local = resource.capabilities if resource is not None else None
         for demand, effective, original, ceiling in (

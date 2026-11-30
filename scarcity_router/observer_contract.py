@@ -75,8 +75,16 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
                 # Only use exclusions the route matched to the requested model
                 # and the public projection independently confirmed visible.
                 exclusions = [_object(item) for item in _list(document["target_exclusions"])]
-                refusals = {(resource_id, code): (constraint, required, actual)
-                            for resource_id, code, constraint, required, actual in reversed(token_refusals)}
+                refusals: dict[tuple[str, str], tuple[str, int, int]] = {}
+                for resource_id, code, constraint, required, actual in token_refusals:
+                    key = (resource_id, code)
+                    previous = refusals.get(key)
+                    # The execution cap also raises the merged output floor.
+                    # Explain the stronger check, preferring the cap on a tie.
+                    if previous is None or required > previous[1] or (
+                        required == previous[1] and constraint == "maximum_output_tokens"
+                    ):
+                        refusals[key] = (constraint, required, actual)
                 matches = {(identity, stage, code, refusals.get((resource_id, code)) if stage == "compatibility" else None)
                            for resource_id, identity in gate_exclusions for exclusion in exclusions
                            if exclusion.get("resource_id") == resource_id and exclusion.get("provider") == identity.provider

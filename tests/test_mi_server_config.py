@@ -81,6 +81,30 @@ def ollama_public(interface: str = "/v1/chat/completions", *, channel: str = "se
 
 
 class MIServerConfigTests(unittest.TestCase):
+    def test_mi_on_a_nonmatching_variant_does_not_count_as_use(self) -> None:
+        from tests.test_mi_admission import ActiveMIAdmissionTests
+
+        request, admission = ActiveMIAdmissionTests().world(channel="server_direct_http")
+        maximum, medium = (entry.identity for entry in request.catalog.entries[:2])
+        self.assertNotEqual(maximum.variant, medium.variant)
+        request = replace(request, candidate_identities=(maximum, medium),
+            request=RequestBinding(), task_requirement=TaskRequirement("L2", CapabilityMinima(),
+                hard_constraints=HardConstraints(required_variant=medium.variant)))
+        result = route_request(replace(request, mi_admission=admission))
+        self.assertIsNotNone(result.target)
+        assert result.target is not None
+        self.assertEqual(medium, result.target.model)
+        self.assertFalse(result.mi_participated)
+        assert result.mi_use is not None and result.mi_use.cut is not None and result.decision_id is not None
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ServerStore.open(Path(tmp))
+            try:
+                cut = result.mi_use.cut
+                server = MIServer(fixture.consumer(fixture.public()), cut.reference, store, hashlib.sha256(cut.data).hexdigest())
+                self.assertEqual({"status": "not_used"}, verify_route_publication(store, result.decision_id, server.retain(result.mi_use)))
+            finally:
+                store.close()
+
     def test_local_output_ceiling_preempts_mi_and_control_checks(self) -> None:
         from tests.test_mi_admission import ActiveMIAdmissionTests
 
@@ -346,12 +370,13 @@ class OllamaMIHTTPTests(ServerHarness):
             return reference
 
         def route(minimum: int, model: str = "synthetic-model", *, tools: bool = False,
-                  output_minimum: int | None = None) -> tuple[str, dict[str, object]]:
+                  output_minimum: int | None = None, output_maximum: int | None = None) -> tuple[str, dict[str, object]]:
             constraints: dict[str, object] = {"minimum_input_context_tokens": minimum, "requires_tool_use": tools}
             if output_minimum is not None:
                 constraints["minimum_output_tokens"] = output_minimum
             status, response, _ = self.exchange("POST", "/v1/route", {
-                "schema_version": 1, "model": model, "binding": {},
+                "schema_version": 1, "model": model,
+                "binding": {"maximum_output_tokens": output_maximum} if output_maximum is not None else {},
                 "requirement": {"task_level": "L0", "capability_minima": {},
                                 "hard_constraints": constraints},
             }, headers={"Authorization": f"Bearer {self.client_key}"}, with_session=False)
@@ -396,6 +421,12 @@ class OllamaMIHTTPTests(ServerHarness):
             self.assertEqual({"code": "output_limit_insufficient", "stage": "compatibility",
                               "constraint": "minimum_output_tokens", "reason": "insufficient",
                               "required_value": "257", "actual_value": "256"}, cast(dict[str, object], diagnostic)["reason"])
+            capped, _ = route(992, "observer-unbound-model", output_maximum=258)
+            status, diagnostic = lookup(capped, observer["api_key"])
+            self.assertEqual(200, status, diagnostic)
+            self.assertEqual({"code": "output_limit_insufficient", "stage": "compatibility",
+                              "constraint": "maximum_output_tokens", "reason": "insufficient",
+                              "required_value": "258", "actual_value": "256"}, cast(dict[str, object], diagnostic)["reason"])
             unrelated, other_route = route(993, "observer-unbound-model")
             self.assertIsNotNone(other_route["execution"])
             status, unbound = lookup(unrelated, observer["api_key"])
