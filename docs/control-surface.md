@@ -176,8 +176,8 @@ and `mi_evidence`. On refusal, Router reports one retained closest/excluded
 candidate from the route's evaluated candidates or an unambiguous, visible
 gate exclusion for the requested model or pin. Otherwise it reports a
 route-level reason with no model.
-Only input and output token constraints expose required
-and actual values, as decimal strings when retained. The response has no
+Only input and output token checks expose required and actual values, as
+decimal strings when retained. The response has no
 execution pin, source IDs, raw receipts, prompts or completions. No listing,
 rerouting, provider queries or inference occurs on lookup.
 

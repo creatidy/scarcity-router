@@ -154,7 +154,7 @@ from .resource_state import (
     RegistrySnapshot,
     ResourceIdentity,
     ResourceRegistryEntry,
-    route_output_code,
+    route_output_check,
 )
 from .selector import (
     CandidateEvaluation,
@@ -1359,6 +1359,7 @@ class _ResourceGate:
     compatibility_value: str | None = None
     eligibility: ExecutionEligibility | None = None
     promotion_sources: tuple[str, ...] = ()
+    token_refusals: tuple[tuple[str, str, int, int], ...] = ()
 
 
 def _bind_identities(
@@ -1530,6 +1531,7 @@ def _compatibility_failure(
     hard_output_tokens: int | None,
     variant_resolved: bool,
     configured_reasoning_required: bool = False,
+    output_checks: list[tuple[str, str | None, int, int | None, bool]] | None = None,
 ) -> tuple[tuple[str, ...], str | None, str | None]:
     """Compatibility-stage failure codes plus the first failing feature.
 
@@ -1576,21 +1578,19 @@ def _compatibility_failure(
             codes.append("context_limit_unknown")
         elif context_limit < minimum_context:
             codes.append("context_limit_insufficient")
-    output_code = route_output_code(
-        entry.capabilities,
-        hard_output_tokens=hard_output_tokens,
-        requested_output_tokens=request.maximum_output_tokens,
-        variant_resolved=variant_resolved,
-    )
-    if output_code is not None:
-        codes.append(output_code)
-    floor_code = route_output_code(
-        entry.capabilities, hard_output_tokens=hard_output_tokens,
-        requested_output_tokens=requirement.hard_constraints.minimum_output_tokens,
-        variant_resolved=variant_resolved, enforce_limit=False,
-    )
-    if floor_code is not None:
-        codes.append(floor_code)
+    for constraint, demand, enforce in (
+        ("minimum_output_tokens", requirement.hard_constraints.minimum_output_tokens, False),
+        ("maximum_output_tokens", request.maximum_output_tokens, True),
+    ):
+        if demand is not None:
+            code, ceiling, used_hard_limit = route_output_check(
+                entry.capabilities, hard_output_tokens=hard_output_tokens, requested_output_tokens=demand,
+                variant_resolved=variant_resolved, enforce_limit=enforce,
+            )
+            if code is not None:
+                codes.append(code)
+            if output_checks is not None:
+                output_checks.append((constraint, code, demand, ceiling, used_hard_limit))
     # The docstring promises a sorted, duplicate-free code tuple: two
     # required features can fail with the SAME code (e.g. two missing
     # cells both yield compatibility_unknown), and TargetExclusion's
@@ -1821,6 +1821,7 @@ def _evaluate_resource(
             promotion_sources=promotion_sources,
         )
     output_context = _request_output_context(request, entry, catalog)
+    output_checks: list[tuple[str, str | None, int, int | None, bool]] = []
     compatibility_codes, first_feature, first_value = _compatibility_failure(
         entry,
         request,
@@ -1828,18 +1829,22 @@ def _evaluate_resource(
         requirement,
         *output_context,
         configured_reasoning_required=configured_reasoning_required,
+        output_checks=output_checks,
     )
     if mi_baseline is not None and on_mi_exclusion is not None:
         old_limit, _ = _request_output_context(request, entry, mi_baseline)
         new_limit, resolved = output_context
-        ceiling = entry.capabilities.output_limit_tokens
         if (resolved and new_limit is not None and old_limit is not None and new_limit < old_limit
-                and ((request.maximum_output_tokens is not None and entry.capabilities.output_limit_control is False)
-                     or ((request.maximum_output_tokens is not None or requirement.hard_constraints.minimum_output_tokens is not None)
-                         and (ceiling is None or new_limit < ceiling)))):
+                and any(check[4] for check in output_checks)):
             variant = request.pinned_target.model.variant if request.pinned_target is not None else request.explicit_variant or entry.identity.variant
             on_mi_exclusion(entry.identity, tuple(item for item in bound if item.variant == variant))
     if compatibility_codes:
+        token_refusals = [(code, constraint, required, actual) for constraint, code, required, actual, _ in output_checks
+                          if code == "output_limit_insufficient" and actual is not None]
+        minimum_context = requirement.hard_constraints.minimum_input_context_tokens
+        context_limit = entry.capabilities.context_limit_tokens
+        if "context_limit_insufficient" in compatibility_codes and minimum_context is not None and context_limit is not None:
+            token_refusals.append(("context_limit_insufficient", "minimum_input_context_tokens", minimum_context, context_limit))
         return _ResourceGate(
             entry=entry,
             bound_identities=bound,
@@ -1849,6 +1854,7 @@ def _evaluate_resource(
             compatibility_feature=first_feature,
             compatibility_value=first_value,
             promotion_sources=promotion_sources,
+            token_refusals=tuple(token_refusals),
         )
     if require_catalog_effort or any(identity in (mi_effort_required or ()) for identity in bound):
         usable: list[ModelIdentity] = []
@@ -2238,6 +2244,7 @@ class RouteDecision:
     ollama_mi_applied: bool = False
     mi_participated: bool = field(default=False, compare=False, repr=False)
     observer_gate_exclusions: tuple[tuple[str, ModelIdentity], ...] = field(default=(), compare=False, repr=False)
+    observer_token_refusals: tuple[tuple[str, str, str, int, int], ...] = field(default=(), compare=False, repr=False)
 
     def __post_init__(self) -> None:
         _ = _v_int(
@@ -3459,7 +3466,10 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
             expired_promotions=expired_promotions,
             reason_codes=tuple(sorted({"no_eligible_target"} | codes_extra)),
             pinned=has_pin,
-        ), mi_participated=mi_participated, observer_gate_exclusions=(*effort_exclusions, *(
+        ), mi_participated=mi_participated, observer_token_refusals=tuple(
+            (gate.entry.identity.resource_id, code, constraint, required, actual)
+            for gate in gates for code, constraint, required, actual in gate.token_refusals
+        ), observer_gate_exclusions=(*effort_exclusions, *(
             (gate.entry.identity.resource_id, identity)
             for gate in gates if not gate.qualified
             for identity in gate.bound_identities

@@ -35,7 +35,8 @@ def is_route_decision_id(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"rd-[0-9a-f]{32}", value) is not None
 
 
-def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, ModelIdentity], ...] = ()) -> dict[str, object]:
+def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, ModelIdentity], ...] = (),
+                           token_refusals: tuple[tuple[str, str, str, int, int], ...] = ()) -> dict[str, object]:
     """Project from the originating client's authorization-filtered route."""
     document = _object(route)
     decision_id = document["decision_id"]
@@ -74,13 +75,20 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
                 # Only use exclusions the route matched to the requested model
                 # and the public projection independently confirmed visible.
                 exclusions = [_object(item) for item in _list(document["target_exclusions"])]
-                matches = {(identity, cast(str, exclusion["stage"]), cast(str, _list(exclusion["reason_codes"])[0]))
+                refusals = {(resource_id, code): (constraint, required, actual)
+                            for resource_id, code, constraint, required, actual in reversed(token_refusals)}
+                matches = {(identity, stage, code, refusals.get((resource_id, code)) if stage == "compatibility" else None)
                            for resource_id, identity in gate_exclusions for exclusion in exclusions
                            if exclusion.get("resource_id") == resource_id and exclusion.get("provider") == identity.provider
-                           and exclusion.get("model") == identity.model}
+                           and exclusion.get("model") == identity.model
+                           for stage, code in [(cast(str, exclusion["stage"]), cast(str, _list(exclusion["reason_codes"])[0]))]}
                 if len(matches) == 1:
-                    identity, stage, code = next(iter(matches))
+                    identity, stage, code, numbers = next(iter(matches))
                     model, reason = identity.to_dict(), {"code": code, "stage": stage}
+                    if numbers is not None:
+                        constraint, required, actual = numbers
+                        reason.update({"constraint": constraint, "reason": "insufficient",
+                                       "required_value": str(required), "actual_value": str(actual)})
     return {"schema_version": 1, "decision_id": decision_id,
             "outcome": "selected" if target is not None else "rejected", "model": model, "reason": reason}
 

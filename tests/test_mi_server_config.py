@@ -81,7 +81,24 @@ def ollama_public(interface: str = "/v1/chat/completions", *, channel: str = "se
 
 
 class MIServerConfigTests(unittest.TestCase):
+    def test_local_output_ceiling_preempts_mi_and_control_checks(self) -> None:
+        from tests.test_mi_admission import ActiveMIAdmissionTests
+
+        request, admission = ActiveMIAdmissionTests().world(amount=32, meaning="output-allowance")
+        pin = PinnedTarget("openai-sub", request.catalog.entries[0].identity)
+        registry = replace(request.registry_snapshot, entries=tuple(
+            replace(entry, capabilities=replace(entry.capabilities, output_limit_tokens=16, output_limit_control=False))
+            if entry.identity.resource_id == pin.resource_id else entry for entry in request.registry_snapshot.entries
+        ))
+        rejected = route_request(replace(request, registry_snapshot=registry, mi_admission=admission,
+                                         request=RequestBinding(pinned_target=pin, maximum_output_tokens=24)))
+        self.assertIsNone(rejected.target)
+        self.assertFalse(rejected.mi_participated)
+        self.assertIn((pin.resource_id, "output_limit_insufficient", "maximum_output_tokens", 24, 16),
+                      rejected.observer_token_refusals)
+
     def test_exact_pin_output_gate_retains_the_original_mi_publication(self) -> None:
+        from scarcity_router.routing_core import public_route_document
         from tests.test_mi_admission import ActiveMIAdmissionTests
 
         request, admission = ActiveMIAdmissionTests().world(amount=32, meaning="output-allowance")
@@ -119,6 +136,14 @@ class MIServerConfigTests(unittest.TestCase):
                              verify_route_publication(store, decision.decision_id, ref))
             self.assertEqual({"status": "verified", "publication": asdict(cut.reference)},
                              verify_route_publication(store, incompatible.decision_id, incompatible_ref))
+            route_document = public_route_document(decision, request)
+            from scarcity_router.observer_contract import project_route_decision
+
+            projected = project_route_decision(route_document, gate_exclusions=decision.observer_gate_exclusions,
+                                               token_refusals=decision.observer_token_refusals)
+            self.assertEqual({"code": "output_limit_insufficient", "stage": "compatibility",
+                              "constraint": "minimum_output_tokens", "reason": "insufficient",
+                              "required_value": "33", "actual_value": "32"}, projected["reason"])
 
     def test_no_effort_ollama_requires_a_direct_chat_binding(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -320,11 +345,15 @@ class OllamaMIHTTPTests(ServerHarness):
             self.assertEqual(200, status, response)
             return reference
 
-        def route(minimum: int, model: str = "synthetic-model", *, tools: bool = False) -> tuple[str, dict[str, object]]:
+        def route(minimum: int, model: str = "synthetic-model", *, tools: bool = False,
+                  output_minimum: int | None = None) -> tuple[str, dict[str, object]]:
+            constraints: dict[str, object] = {"minimum_input_context_tokens": minimum, "requires_tool_use": tools}
+            if output_minimum is not None:
+                constraints["minimum_output_tokens"] = output_minimum
             status, response, _ = self.exchange("POST", "/v1/route", {
                 "schema_version": 1, "model": model, "binding": {},
                 "requirement": {"task_level": "L0", "capability_minima": {},
-                                "hard_constraints": {"minimum_input_context_tokens": minimum, "requires_tool_use": tools}},
+                                "hard_constraints": constraints},
             }, headers={"Authorization": f"Bearer {self.client_key}"}, with_session=False)
             self.assertEqual(200, status, response)
             envelope = cast(dict[str, object], response)
@@ -361,6 +390,12 @@ class OllamaMIHTTPTests(ServerHarness):
             refused = cast(dict[str, object], unavailable)
             self.assertEqual({"provider": "ollama", "model": "synthetic-model", "variant": "unconfigured"}, refused["model"])
             self.assertEqual({"code": "resource_blocked", "stage": "authorization"}, refused["reason"])
+            output_refusal, _ = route(992, "observer-unbound-model", output_minimum=257)
+            status, diagnostic = lookup(output_refusal, observer["api_key"])
+            self.assertEqual(200, status, diagnostic)
+            self.assertEqual({"code": "output_limit_insufficient", "stage": "compatibility",
+                              "constraint": "minimum_output_tokens", "reason": "insufficient",
+                              "required_value": "257", "actual_value": "256"}, cast(dict[str, object], diagnostic)["reason"])
             unrelated, other_route = route(993, "observer-unbound-model")
             self.assertIsNotNone(other_route["execution"])
             status, unbound = lookup(unrelated, observer["api_key"])
