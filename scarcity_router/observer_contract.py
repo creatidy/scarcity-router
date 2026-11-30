@@ -36,6 +36,7 @@ def is_route_decision_id(value: object) -> bool:
 
 
 def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, ModelIdentity], ...] = (),
+                           candidate_identities: frozenset[ModelIdentity] | None = None,
                            token_refusals: tuple[tuple[str, str, str, int, int], ...] = ()) -> dict[str, object]:
     """Project from the originating client's authorization-filtered route."""
     document = _object(route)
@@ -50,9 +51,12 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
     else:
         reason = {"code": "no_solution"}
         selection = _object(document["selection"])
-        candidates = _list(selection["closest_candidates"]) or _list(selection["excluded"])
+        candidates = [_object(item) for item in (*_list(selection["closest_candidates"]), *_list(selection["excluded"]))]
+        if candidate_identities is not None:
+            allowed = [identity.to_dict() for identity in candidate_identities]
+            candidates = [candidate for candidate in candidates if candidate["identity"] in allowed]
         if candidates:
-            candidate = _object(candidates[0])
+            candidate = candidates[0]
             model = _fields(candidate["identity"], ("provider", "model", "variant"))
             reason = {"code": _list(candidate["reason_codes"])[0], "stage": candidate["exclusion_stage"]}
             failures = _list(candidate.get("hard_constraint_failures", []))

@@ -2245,6 +2245,7 @@ class RouteDecision:
     mi_participated: bool = field(default=False, compare=False, repr=False)
     observer_gate_exclusions: tuple[tuple[str, ModelIdentity], ...] = field(default=(), compare=False, repr=False)
     observer_token_refusals: tuple[tuple[str, str, str, int, int], ...] = field(default=(), compare=False, repr=False)
+    observer_candidate_identities: frozenset[ModelIdentity] | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         _ = _v_int(
@@ -3227,6 +3228,7 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
     pin_model = request.request.explicit_model
     pin_variant = request.request.explicit_variant
     hard = requirement.hard_constraints
+    has_required_identity = any(value is not None for value in (hard.required_provider, hard.required_model, hard.required_variant))
 
     mi_exclusions: set[tuple[str, ModelIdentity]] = set()
 
@@ -3475,14 +3477,17 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
             expired_promotions=expired_promotions,
             reason_codes=tuple(sorted({"no_eligible_target"} | codes_extra)),
             pinned=has_pin,
-        ), mi_participated=mi_participated, observer_token_refusals=tuple(
+        ), mi_participated=mi_participated, observer_candidate_identities=(
+            frozenset(entry.identity for entry in request.catalog.entries if matches_required_identity(entry.identity))
+            if has_required_identity else None
+        ), observer_token_refusals=tuple(
             (gate.entry.identity.resource_id, code, constraint, required, actual)
             for gate in gates for code, constraint, required, actual in gate.token_refusals
         ), observer_gate_exclusions=(*effort_exclusions, *(
             (gate.entry.identity.resource_id, identity)
             for gate in gates if not gate.qualified
             for identity in gate.bound_identities
-            if (pin is not None or pin_model is not None) and relevant(gate.entry.identity, identity)
+            if (pin is not None or pin_model is not None or has_required_identity) and relevant(gate.entry.identity, identity)
             and (gate.stage in ("availability", "compatibility") or (gate.entry.identity.resource_id, identity) in mi_exclusions)
         )))
 

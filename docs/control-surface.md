@@ -164,6 +164,8 @@ The named inference client must be active. This authorizes historical access
 to that client's retained routing projections only; it does not grant access
 to other clients or change existing keys. Revoke the observer key to stop its
 reads or revoke the source inference client to stop all reads of its decisions.
+The administrator-only issuance response and client list show
+`observe_route_client_id` for observers (`null` for snapshot-only keys).
 Lookups that have already started can finish. Credentials and private request
 inputs are not included in the projection.
 

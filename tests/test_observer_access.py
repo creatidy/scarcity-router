@@ -44,6 +44,28 @@ class ObserverAccessTests(ServerHarness):
         status, body, _ = self.exchange(method, path, payload, headers={"Authorization": f"Bearer {self.observer_key}"}, with_session=False)
         return status, body
 
+    def test_only_admin_can_audit_observer_grants(self) -> None:
+        path = "/control/clients"
+        status, response = self.admin_post(path, {"label": "scoped", "role": "observer",
+                                                  "observe_route_client_id": self.client_id})
+        self.assertEqual(200, status)
+        scoped = cast(dict[str, str], response)
+        self.assertEqual(self.client_id, scoped["observe_route_client_id"])
+        status, response = self.admin_get(path)
+        self.assertEqual(200, status)
+        clients = cast(list[dict[str, object]], cast(dict[str, object], response)["clients"])
+        by_id = {client["client_id"]: client for client in clients}
+        self.assertEqual(self.client_id, by_id[scoped["client_id"]]["observe_route_client_id"])
+        self.assertIsNone(by_id[self.observer_id]["observe_route_client_id"])
+        self.assertNotIn("observe_route_client_id", by_id[self.client_id])
+        for client in clients:
+            self.assertNotIn("api_key", client)
+            self.assertNotIn("key_hash", client)
+        for key in (scoped["api_key"], self.client_key):
+            status, response, _ = self.exchange("GET", path, headers={"Authorization": f"Bearer {key}"}, with_session=False)
+            self.assertIn(status, (401, 403))
+            self.assertNotIn("observe_route_client_id", repr(response))
+
     def test_scoped_lookup_without_mi_is_bounded_and_revocable(self) -> None:
         path = "/observer/v1/decision"
         for role, client in (("inference", self.client_id), ("observer", self.observer_id), ("observer", "unknown")):
@@ -343,6 +365,25 @@ class ObserverAccessTests(ServerHarness):
 
 
 class ObserverDecisionProjectionTests(TestCase):
+    def test_required_variant_gate_refusal_precedes_ineligible_sibling(self) -> None:
+        required = ModelIdentity("openai", "example", "medium")
+        sibling = ModelIdentity("openai", "example", "high")
+        candidate = {"identity": sibling.to_dict(), "reason_codes": ["hard_constraint_failed"],
+                     "exclusion_stage": "hard_constraint"}
+        decision = {"decision_id": "rd-" + "5" * 32, "target": None,
+                    "reason_codes": ["no_eligible_target"],
+                    "selection": {"closest_candidates": [candidate], "excluded": [candidate]},
+                    "target_exclusions": [{"resource_id": "known", "provider": required.provider,
+                                           "model": required.model, "stage": "authorization",
+                                           "reason_codes": ["resource_blocked"]}]}
+        result = project_route_decision(decision, candidate_identities=frozenset({required}),
+                                        gate_exclusions=(("known", required),))
+        self.assertEqual(required.to_dict(), result["model"])
+        self.assertEqual({"code": "resource_blocked", "stage": "authorization"}, result["reason"])
+        result = project_route_decision(decision, candidate_identities=frozenset({required}))
+        self.assertIsNone(result["model"])
+        self.assertEqual({"code": "no_eligible_target"}, result["reason"])
+
     def test_exact_pin_exclusion_requires_visibility_and_identity(self) -> None:
         model = ModelIdentity("ollama", "example", "unconfigured")
         scoped = (("known", model),)

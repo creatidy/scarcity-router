@@ -1318,6 +1318,7 @@ class ControlPlane:
         """Index completed HTTP route decisions without changing the route response."""
         try:
             projection = project_route_decision(result["route"], gate_exclusions=decision.observer_gate_exclusions,
+                                                candidate_identities=decision.observer_candidate_identities,
                                                 token_refusals=decision.observer_token_refusals)
             decision_id = cast(str, projection["decision_id"])
             # The producer has already verified and retained the MI receipt.
@@ -2296,6 +2297,7 @@ class ControlPlane:
             "status": "ok",
             "client_id": client_id,
             "api_key": key,
+            **({"observe_route_client_id": observed_client} if role == "observer" else {}),
             "note": (
                 "store this API key now; it is shown once and only its "
                 + "SHA-256 hash is kept"
@@ -2481,6 +2483,7 @@ class ControlPlane:
                 "created_at": record.created_at,
                 "revoked_at": record.revoked_at,
                 "role": record.role,
+                **({"observe_route_client_id": record.observe_route_client_id} if record.role == "observer" else {}),
                 "authorization": (
                     self._config.client_authorizations[record.client_id].to_dict()
                     if record.role == "inference" and record.client_id in self._config.client_authorizations

@@ -320,6 +320,7 @@ class ClientKeyRecord:
     created_at: str
     revoked_at: str | None
     role: str = "inference"
+    observe_route_client_id: str | None = None
 
 
 def default_server_data_dir(env: Mapping[str, str] | None = None) -> Path:
@@ -1624,7 +1625,7 @@ class ServerStore:
     def list_client_keys(self) -> tuple[ClientKeyRecord, ...]:
         with self._lock:
             rows = _fetch_rows(self._connection,
-                "SELECT client_id, key_hash, label, created_at, revoked_at, role "
+                "SELECT client_id, key_hash, label, created_at, revoked_at, role, observe_route_client_id "
                 + "FROM client_keys ORDER BY client_id"
             )
         return tuple(
@@ -1639,6 +1640,7 @@ class ServerStore:
                     else None
                 ),
                 role=cast(str, row["role"]),
+                observe_route_client_id=cast("str | None", row["observe_route_client_id"]),
             )
             for row in rows
         )
