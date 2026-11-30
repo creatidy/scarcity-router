@@ -3020,6 +3020,10 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
     execution_bindings = dict(request.ollama_bindings)
     resource_constraints = list(request.mi_resources)
     comparisons: list[dict[str, object]] = []
+    plain_chat = request.ollama_request_options_supported and not (
+        request.request.requires_reasoning_controls or request.request.requires_tool_calls
+        or request.request.requires_structured_output
+    )
     for binding in bindings:
         if cut is None or not binding.needs_ollama_context:
             continue
@@ -3031,7 +3035,7 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
             reference = binding.ollama_comparison_reference(
                 entry, request.evaluated_at, execution_bindings.get(resource_id), request.ollama_output_limit,
                 request.ollama_stream,
-            ) if request.ollama_request_options_supported and not request.request.requires_reasoning_controls else None
+            ) if plain_chat else None
             comparisons.append({"identity": binding.identity.to_dict(), "resource_id": resource_id,
                                 "observed_reference": reference})
             if reference is not None and reference == entry.capabilities.context_evidence_ref:

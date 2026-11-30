@@ -271,6 +271,7 @@ class OllamaMIHTTPTests(ServerHarness):
                              "channel": "server_direct_http", "entitlement": "local_ungated"},
                 "freshness_ttl_seconds": 300,
                 "capabilities": {
+                    "tool_calls": True,
                     "context_limit_tokens": 8192,
                     "output_limit_tokens": 256,
                     "output_limit_control": output_control,
@@ -293,10 +294,10 @@ class OllamaMIHTTPTests(ServerHarness):
 
         headers = {"Authorization": f"Bearer {self.client_key}"}
 
-        def select(minimum: int) -> dict[str, object]:
+        def select(minimum: int, *, requires_tools: bool = False) -> dict[str, object]:
             status, result, _ = self.exchange("POST", "/v1/select", {"requirement": {
                 "task_level": "L0", "capability_minima": {},
-                "hard_constraints": {"minimum_input_context_tokens": minimum},
+                "hard_constraints": {"minimum_input_context_tokens": minimum, "requires_tool_use": requires_tools},
             }}, headers=headers, with_session=False)
             self.assertEqual(200, status, result)
             return cast(dict[str, object], result)
@@ -350,6 +351,17 @@ class OllamaMIHTTPTests(ServerHarness):
         })
         self.assertIsNone(changed_execution["execution"])
         self.assertIn(b"resource_blocked", canonical(changed_execution["route"]))
+        tool_requirement: dict[str, object] = {
+            "task_level": "L0", "capability_minima": {}, "hard_constraints": {"requires_tool_use": True},
+        }
+        tool_selection = select(1, requires_tools=True)
+        self.assertIn(b"resource_blocked", canonical(tool_selection["route"]))
+        self.assertIsNone(cast(dict[str, object], tool_selection["decision"])["selected"])
+        tool_execution = application.select_executable(client_id=self.client_id, document={
+            **executable, "requirement": tool_requirement, "binding": {},
+        })
+        self.assertIn(b"resource_blocked", canonical(tool_execution["route"]))
+        self.assertIsNone(tool_execution["execution"])
         backend = application.adapters.resolve("server_direct_http")
         assert backend is not None
         offline = ScriptedAdapter()
@@ -382,6 +394,13 @@ class OllamaMIHTTPTests(ServerHarness):
             }))
         self.assertEqual(2, offline.dispatch_count)
         self.assertEqual(32, offline.dispatches[1].max_output_tokens)
+        unbound_tool_execution = application.select_executable(client_id=self.client_id, document={
+            **executable, "model": "unbound-model", "requirement": tool_requirement, "binding": {},
+        })
+        self.assertIsNotNone(unbound_tool_execution["execution"])
+        unbound_tool_selection = cast(dict[str, object], select(1, requires_tools=True)["route"])
+        unbound_target = cast(dict[str, object], unbound_tool_selection["target"])
+        self.assertEqual("unbound", cast(dict[str, object], unbound_target["resource"])["resource_id"])
         self.plane.service_remove_resource("unbound")
 
         for revision, context in (("changed-revision", "8192"), ("synthetic-revision", "16384")):
