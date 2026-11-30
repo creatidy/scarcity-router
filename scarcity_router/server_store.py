@@ -63,7 +63,7 @@ from typing import Callable, cast
 
 from .gateway_validation import v_safe_id, v_str
 
-STORE_SCHEMA_VERSION = 6
+STORE_SCHEMA_VERSION = 7
 
 STORE_FILE_NAME = "server-state.sqlite3"
 DATA_DIR_NAME = "scarcity-router"
@@ -245,6 +245,14 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             "ALTER TABLE client_keys ADD COLUMN role TEXT NOT NULL DEFAULT 'inference' CHECK (role IN ('inference', 'observer'))",
         ),
     ),
+    (
+        7,
+        (
+            "ALTER TABLE client_keys ADD COLUMN observe_route_client_id TEXT REFERENCES client_keys(client_id)",
+            "CREATE INDEX route_observer_grants ON client_keys(observe_route_client_id) WHERE revoked_at IS NULL AND role = 'observer'",
+            "CREATE TABLE observer_route_decisions (sequence INTEGER PRIMARY KEY, client_id TEXT NOT NULL, decision_id TEXT NOT NULL, payload BLOB, digest TEXT, UNIQUE(client_id, decision_id))",
+        ),
+    ),
 )
 
 _AUDIT_HARD_CAP = 100_000
@@ -252,6 +260,8 @@ _PRODUCER_EVENT_LIMIT = 256
 _PRODUCER_EVENT_BYTES = 16 * 1024 * 1024
 _PRODUCER_RECORD_BYTES = 4 * 1024 * 1024
 _MI_RETAINED_BYTES = 128 * 1024 * 1024
+_OBSERVER_ROUTE_LIMIT = 1024
+_OBSERVER_ROUTE_BYTES = 4096
 _RECOVERY_SLOT = ".store-recovery-candidate"
 _RECOVERY_CLAIM = ".store-recovery.claim"
 _RECOVERY_NEXT = ".store-recovery.claim-next"
@@ -1635,18 +1645,20 @@ class ServerStore:
 
     def add_client_key(
         self, *, client_id: str, key_hash: str, label: str, created_at: str,
-        role: str = "inference",
+        role: str = "inference", observe_route_client_id: str | None = None,
     ) -> None:
         _ = v_safe_id(client_id, "store.client_id")
         _ = v_str(label, "store.client_label")
         if role not in ("inference", "observer"):
             raise ServerStoreError("invalid client key role")
+        if observe_route_client_id is not None and role != "observer":
+            raise ServerStoreError("invalid route observer grant")
         with self._lock:
             try:
                 _ = self._connection.execute(
                     "INSERT INTO client_keys (client_id, key_hash, label, "
-                    + "created_at, revoked_at, role) VALUES (?, ?, ?, ?, NULL, ?)",
-                    (client_id, key_hash, label, created_at, role),
+                    + "created_at, revoked_at, role, observe_route_client_id) VALUES (?, ?, ?, ?, NULL, ?, ?)",
+                    (client_id, key_hash, label, created_at, role, observe_route_client_id),
                 )
             except sqlite3.IntegrityError as exc:
                 raise ServerStoreError(
@@ -1677,6 +1689,58 @@ class ServerStore:
                 + "WHERE revoked_at IS NULL AND role = ? ORDER BY client_id", (role,)
             )
         return {cast(str, row["client_id"]): cast(str, row["key_hash"]) for row in rows}
+
+    def retain_observer_route(self, client_id: str, decision_id: str, payload: bytes) -> None:
+        """Keep a bounded index of safe projections, only for opted-in clients."""
+        if len(payload) > _OBSERVER_ROUTE_BYTES:
+            return
+        digest = self._observer_route_digest(client_id, decision_id, payload)
+        with self._lock:
+            try:
+                _ = self._connection.execute("BEGIN IMMEDIATE")
+                # If an identical ID has different evidence, it is ambiguous.
+                # Keep a tombstone until normal eviction rather than relabel it.
+                _ = self._connection.execute(
+                    "INSERT INTO observer_route_decisions(client_id, decision_id, payload, digest) "
+                    + "SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM client_keys "
+                    + "WHERE observe_route_client_id = ? AND revoked_at IS NULL AND role = 'observer') "
+                    + "ON CONFLICT(client_id, decision_id) DO UPDATE SET payload = NULL, digest = NULL "
+                    + "WHERE observer_route_decisions.digest <> excluded.digest",
+                    (client_id, decision_id, payload, digest, client_id),
+                )
+                _ = self._connection.execute(
+                    "DELETE FROM observer_route_decisions WHERE sequence <= "
+                    + "(SELECT sequence FROM observer_route_decisions ORDER BY sequence DESC LIMIT 1 OFFSET ?)",
+                    (_OBSERVER_ROUTE_LIMIT,),
+                )
+                _ = self._connection.execute("COMMIT")
+            except BaseException:
+                if self._connection.in_transaction:
+                    _ = self._connection.execute("ROLLBACK")
+                raise
+
+    @staticmethod
+    def _observer_route_digest(client_id: str, decision_id: str, payload: bytes) -> str:
+        return hashlib.sha256(client_id.encode() + b"\0" + decision_id.encode() + b"\0" + payload).hexdigest()
+
+    def get_observer_route(self, observer_id: str, decision_id: str) -> bytes | None:
+        """Intersect current observer and source grants with one exact decision."""
+        with self._lock:
+            row = _fetch_row(self._connection,
+                "SELECT d.client_id, d.payload, d.digest FROM client_keys AS observer "
+                + "JOIN client_keys AS source ON source.client_id = observer.observe_route_client_id "
+                + "JOIN observer_route_decisions AS d ON d.client_id = source.client_id AND d.decision_id = ? "
+                + "WHERE observer.client_id = ? AND observer.role = 'observer' AND observer.revoked_at IS NULL "
+                + "AND source.role = 'inference' AND source.revoked_at IS NULL",
+                (decision_id, observer_id),
+            )
+        if row is None:
+            return None
+        payload = cast(object, row["payload"])
+        if (not isinstance(payload, bytes) or len(payload) > _OBSERVER_ROUTE_BYTES
+                or self._observer_route_digest(cast(str, row["client_id"]), decision_id, payload) != row["digest"]):
+            return None
+        return payload
 
     # ── Provider credentials (the bounded D-044 exception) ────────────────
 

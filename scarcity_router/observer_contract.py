@@ -28,6 +28,48 @@ _ENUMS = {
 }
 
 
+def is_route_decision_id(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"rd-[0-9a-f]{32}", value) is not None
+
+
+def project_route_decision(route: object) -> dict[str, object]:
+    """Project from the originating client's authorization-filtered route."""
+    document = _object(route)
+    decision_id = document["decision_id"]
+    if not is_route_decision_id(decision_id):
+        raise ValueError("invalid route decision identity")
+    target = document["target"]
+    model: object = None
+    reason: dict[str, object] = {"code": "selected"}
+    if target is not None:
+        model = _fields(_object(target)["model"], ("provider", "model", "variant"))
+    else:
+        reason = {"code": "no_solution"}
+        selection = _object(document["selection"])
+        candidates = _list(selection["closest_candidates"]) or _list(selection["excluded"])
+        if candidates:
+            candidate = _object(candidates[0])
+            model = _fields(candidate["identity"], ("provider", "model", "variant"))
+            reason = {"code": _list(candidate["reason_codes"])[0], "stage": candidate["exclusion_stage"]}
+            failures = _list(candidate.get("hard_constraint_failures", []))
+            if failures:
+                failure = _object(failures[0])
+                reason.update({"constraint": failure["constraint"], "reason": failure["reason"]})
+                for field in ("required_value", "actual_value"):
+                    value = failure.get(field)
+                    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,18}", value):
+                        reason[field] = value
+        else:
+            exclusions = _list(document["target_exclusions"])
+            if exclusions:
+                exclusion = _object(exclusions[0])
+                reason = {"code": _list(exclusion["reason_codes"])[0], "stage": exclusion["stage"]}
+                if all(field in exclusion for field in ("provider", "model", "variant")):
+                    model = _fields(exclusion, ("provider", "model", "variant"))
+    return {"schema_version": 1, "decision_id": decision_id,
+            "outcome": "selected" if target is not None else "rejected", "model": model, "reason": reason}
+
+
 def _object(value: object) -> dict[str, object]:
     if not isinstance(value, dict):
         raise ValueError("invalid producer document")

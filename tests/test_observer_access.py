@@ -43,6 +43,35 @@ class ObserverAccessTests(ServerHarness):
         status, body, _ = self.exchange(method, path, payload, headers={"Authorization": f"Bearer {self.observer_key}"}, with_session=False)
         return status, body
 
+    def test_scoped_lookup_without_mi_is_bounded_and_revocable(self) -> None:
+        path = "/observer/v1/decision"
+        for role, client in (("inference", self.client_id), ("observer", self.observer_id), ("observer", "unknown")):
+            status, _ = self.admin_post("/control/clients", {
+                "label": "invalid grant", "role": role, "observe_route_client_id": client,
+            })
+            self.assertEqual(400, status)
+        scoped = self.plane.service_issue_client_key({
+            "label": "scoped", "role": "observer", "observe_route_client_id": self.client_id,
+        })
+        headers = {"Authorization": f"Bearer {scoped['api_key']}"}
+        decision_id = "rd-" + "1" * 32
+        query = {"decision_id": decision_id}
+        projected = {"schema_version": 1, **query, "outcome": "rejected", "model": None,
+                     "reason": {"code": "no_solution"}}
+        payload = json.dumps({**projected, "mi_utilization": None}).encode()
+        store = self.plane.store
+        with patch("scarcity_router.server_store._OBSERVER_ROUTE_LIMIT", 1):
+            store.retain_observer_route(self.client_id, "rd-" + "0" * 32, b"older")
+            store.retain_observer_route(self.client_id, decision_id, payload)
+            self.assertIsNone(store.get_observer_route(cast(str, scoped["client_id"]), "rd-" + "0" * 32))
+        self.assertEqual((200, {**projected, "mi_evidence": {"status": "not_used"}}),
+                         self.exchange("POST", path, query, headers=headers, with_session=False)[:2])
+        for invalid in ({"decision_id": "rd-1"}, {**query, "extra": True}, {"decision_id": "0" * 257}):
+            self.assertEqual(400, self.exchange("POST", path, invalid, headers=headers, with_session=False)[0])
+        self.assertEqual(401, self.exchange("GET", "/v1/models", headers=headers, with_session=False)[0])
+        self.plane.service_revoke_client_key(self.client_id)
+        self.assertEqual(404, self.exchange("POST", path, query, headers=headers, with_session=False)[0])
+
     def test_roles_are_hash_only_isolated_and_individually_revocable(self) -> None:
         records = {record.client_id: record for record in self.plane.store.list_client_keys()}
         self.assertEqual("observer", records[self.observer_id].role)

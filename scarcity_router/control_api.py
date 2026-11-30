@@ -50,6 +50,7 @@ import hmac
 import json
 import math
 import secrets
+import sqlite3
 import threading
 import time
 from dataclasses import asdict, dataclass, replace
@@ -111,7 +112,7 @@ from .capacity import CapacityDiagnostic, CapacitySnapshot
 from .eligibility import ExecutionEligibility
 from .execution_sources import SourceRegistry, add_configured_resources
 from .model_inventory import AUTH_UNPROBEABLE_KINDS, ModelInventoryReport, is_source_resource_id
-from .observer_contract import project_snapshot
+from .observer_contract import is_route_decision_id, project_route_decision, project_snapshot
 from .resource_state import (
     RESOURCE_STATE_SCHEMA_VERSION,
     QuotaFact,
@@ -1110,7 +1111,7 @@ class ControlPlane:
             {"error": {"code": "internal_error", "message": "internal server error"}},
         )
 
-    def _read_body(self, handler: GatewayRequestHandler) -> bytes:
+    def _read_body(self, handler: GatewayRequestHandler, *, limit: int = _MAX_CONTROL_BODY_BYTES) -> bytes:
         if handler.headers.get_all("Transfer-Encoding"):
             handler.close_connection = True
             raise ControlHTTPError.invalid_request("transfer-encoding is not supported")
@@ -1126,8 +1127,8 @@ class ControlPlane:
             raise ControlHTTPError.invalid_request(
                 "content-length must be a decimal integer"
             )
-        length = int(raw)
-        if length > _MAX_CONTROL_BODY_BYTES:
+        length = int(raw) if len(raw) <= 10 else limit + 1
+        if length > limit:
             handler.close_connection = True
             raise ControlHTTPError.invalid_request("request body is too large")
         chunks: list[bytes] = []
@@ -1142,13 +1143,13 @@ class ControlPlane:
         handler.request_body_consumed = True
         return b"".join(chunks)
 
-    def _require_json_body(self, handler: GatewayRequestHandler) -> dict[str, object]:
+    def _require_json_body(self, handler: GatewayRequestHandler, *, limit: int = _MAX_CONTROL_BODY_BYTES) -> dict[str, object]:
         content_type = (handler.headers.get("Content-Type") or "").split(";")[0]
         if content_type.strip().lower() != "application/json":
             raise ControlHTTPError.invalid_request(
                 "content-type application/json is required"
             )
-        body = self._read_body(handler)
+        body = self._read_body(handler, limit=limit)
         try:
             text = body.decode("utf-8")
         except UnicodeDecodeError:
@@ -1310,6 +1311,18 @@ class ControlPlane:
             raise ControlHTTPError.unauthenticated("invalid API key")
         return client_id
 
+    def retain_observer_route(self, client_id: str, result: Mapping[str, object]) -> None:
+        """Index completed HTTP route decisions without changing the route response."""
+        try:
+            projection = project_route_decision(result["route"])
+            decision_id = cast(str, projection["decision_id"])
+            projection["mi_utilization"] = result.get("mi_utilization")
+            payload = json.dumps(projection, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+            self._store.retain_observer_route(client_id, decision_id, payload)
+        except (ValueError, KeyError, IndexError, sqlite3.Error):
+            # An optional diagnostic index cannot change the routing outcome.
+            return
+
     def _route_observer(self, method: str, path: str, handler: GatewayRequestHandler) -> None:
         """Authenticate each bounded observer read against current store state."""
         # A failed authentication or method check must not leave an unread
@@ -1323,10 +1336,35 @@ class ControlPlane:
         if scheme.lower() != "bearer" or not key or len(key) > _MAX_KEY_LENGTH:
             raise ControlHTTPError.unauthenticated("invalid observer key")
         directory = ClientKeyDirectory(self._store.active_client_key_hashes(role="observer"))
-        if directory.authenticate(key) is None:
+        observer_id = directory.authenticate(key)
+        if observer_id is None:
             raise ControlHTTPError.unauthenticated("invalid observer key")
         if "?" in handler.path:
             raise ControlHTTPError.invalid_request("observer requests do not accept query parameters")
+        if path == "/observer/v1/decision":
+            if method != "POST":
+                raise ControlHTTPError.method_not_allowed()
+            document = self._require_json_body(handler, limit=256)
+            decision_id = document.get("decision_id")
+            if set(document) != {"decision_id"} or not is_route_decision_id(decision_id):
+                raise ControlHTTPError.invalid_request("exact route decision_id is required")
+            identifier = cast(str, decision_id)
+            payload = self._store.get_observer_route(observer_id, identifier)
+            if payload is None:
+                raise ControlHTTPError.not_found("route decision unavailable")
+            result = cast(dict[str, object], json.loads(payload))
+            reference = result.pop("mi_utilization")
+            if reference is None:
+                result["mi_evidence"] = {"status": "not_used"}
+            else:
+                try:
+                    from .mi_server_config import verify_route_publication
+
+                    result["mi_evidence"] = verify_route_publication(self._store, identifier, reference)
+                except (ImportError, sqlite3.Error):
+                    result["mi_evidence"] = {"status": "unverifiable"}
+            self._send_json(handler, HTTPStatus.OK, result)
+            return
         if path == "/observer/v1/snapshot":
             if method != "GET":
                 raise ControlHTTPError.method_not_allowed()
@@ -2188,6 +2226,12 @@ class ControlPlane:
             raise ControlHTTPError.invalid_request("role must be inference or observer")
         if role == "observer" and document.get("authorization") is not None:
             raise ControlHTTPError.invalid_request("observer keys cannot have inference authorization")
+        observed_client = document.get("observe_route_client_id")
+        if "observe_route_client_id" in document and (
+            role != "observer" or not isinstance(observed_client, str)
+            or observed_client not in self._store.active_client_key_hashes()
+        ):
+            raise ControlHTTPError.invalid_request("route observation requires an active inference client ID and observer role")
         label = document.get("label")
         if not isinstance(label, str) or not label.strip():
             raise ControlHTTPError.invalid_request("label is required")
@@ -2227,6 +2271,7 @@ class ControlPlane:
             label=label,
             created_at=format_utc(self._clock()),
             role=cast(str, role),
+            observe_route_client_id=cast(str | None, observed_client),
         )
         self._rebuild_application()
         return {

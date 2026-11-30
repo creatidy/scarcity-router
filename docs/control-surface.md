@@ -156,6 +156,43 @@ Request audit/trace export is diagnostics, not a settlement ledger. CLI
 status UX (#182) is independent of Console delivery and retains JSON/pipe/
 CI/unknown/no-color behavior.
 
+#### Look up one retained routing decision
+
+An administrator can issue a **new** key through `POST /control/clients` with
+`{"label":"Route diagnostics","role":"observer","observe_route_client_id":"<inference-client-id>"}`.
+The named inference client must be active. This authorizes historical access
+to that client's retained routing projections only; it does not grant access
+to other clients or change existing keys. Revoke the observer key to stop its
+reads or revoke the source inference client to stop all reads of its decisions.
+Lookups that have already started can finish. Credentials and private request
+inputs are not included in the projection.
+
+Send `POST /observer/v1/decision` with the observer bearer and a JSON body
+`{"decision_id":"<exact route.decision_id>"}` (256-byte maximum). The ID comes
+from an authenticated `POST /v1/route` response and is not an access token.
+The response contains `schema_version: 1`, `decision_id`, `outcome` (`selected`
+or `rejected`), `model` (provider/model/variant, or null), a structured `reason`
+and `mi_evidence`. On refusal, Router reports one retained closest/excluded
+candidate, if visible, and any retained numeric hard-constraint values for its
+first failure as decimal strings. The response has no execution pin, source
+IDs, raw receipts, prompts or completions. No listing, rerouting, provider
+queries or inference occurs on lookup.
+
+`mi_evidence.status` is `verified` only when the retained decision's own
+utilization and publication verify. Only then is `publication` returned
+(`format_version`, `payload_schema`, `sha256`). `not_used` indicates no MI
+publication was bound; `unverifiable` indicates missing or invalid evidence.
+Changing the active publication does not relabel past decisions.
+
+Store migration 7 starts an empty index; there is no backfill. Router captures
+completed `/v1/route` decisions only while at least one active observer grant
+names the client. A later grant for that client can read still-retained records.
+The index holds up to 1,024 decisions across opted-in clients, at most 4 KiB per
+record, evicting the oldest by insertion order. Retention is best effort; a
+missing, evicted, ambiguous, or out-of-scope ID returns the same `404`. Invalid
+or revoked observer credentials return `401`. Snapshot/replay and the separate
+originating-client MI verification endpoint are unchanged.
+
 ## Opt-In Strict Non-Paid Client Grants
 
 The administrator explicitly creates a client with

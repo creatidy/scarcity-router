@@ -201,6 +201,8 @@ class GatewayControlSurface(Protocol):
 
     def current_application(self) -> GatewayApplication: ...
 
+    def retain_observer_route(self, client_id: str, result: Mapping[str, object]) -> None: ...
+
     def prepare_execution_admission(self) -> None:
         """Observe due resources before admission (M01 refresh seam).
 
@@ -414,7 +416,10 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                 application = self._application()
                 document = self._read_json_object(application.limits.max_request_body_bytes)
                 self._refuse_credential_input(document)
-                self._send_json(HTTPStatus.OK, application.select_executable(client_id=client_id, document=document))
+                result = application.select_executable(client_id=client_id, document=document)
+                if control is not None:
+                    control.retain_observer_route(client_id, result)
+                self._send_json(HTTPStatus.OK, result)
                 return
             if method in ("GET", "POST", "HEAD"):
                 self._send_gateway_error(

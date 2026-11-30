@@ -201,35 +201,54 @@ class MIServer:
                     or canonical(binding["mi_utilization"]) != canonical(reference)):
                 return False
             receipt_id = _text(binding["receipt_id"])
-            payload = self.store.get_mi_receipt(receipt_id)
-            if payload is None:
-                return False
-            retained = _object(cast(object, json.loads(payload)), frozenset({"cut_blob_sha256", "cut_reference", "evaluated_at", "context", "decision", "utilization"}))
-            utilization = _encoded_bytes(retained["utilization"])
-            if hashlib.sha256(utilization).hexdigest() != receipt_id:
-                return False
-            cut = None
-            if retained["cut_reference"] is not None:
-                ref = _object(retained["cut_reference"], frozenset({"format_version", "payload_schema", "sha256"}))
-                version = ref["format_version"]
-                if type(version) is not int:
-                    return False
-                cut_ref = CutReference(version, _text(ref["payload_schema"]), _text(ref["sha256"]))
-                cut_id = _text(retained["cut_blob_sha256"])
-                data = self.store.get_retained_mi_cut(cut_id)
-                if data is None or hashlib.sha256(data).hexdigest() != cut_id:
-                    return False
-                cut = FrozenCut(data, cut_ref, decode_public_evidence(data, cut_ref, max_bytes=len(data)))
-            elif retained["cut_blob_sha256"] is not None:
-                return False
-            decision = _encoded_bytes(retained["decision"])
-            use = MIUse(cut, datetime.fromisoformat(_text(retained["evaluated_at"])),
-                        _encoded_bytes(retained["context"]), decision,
-                        utilization, EvidenceRef.from_dict(reference))
-            _ = use.envelope(cast(dict[str, object], json.loads(decision)))
-            return True
+            return _verify_retained_use(self.store, receipt_id, reference) is not None
         except (ValueError, TypeError, KeyError, OverflowError, RecursionError, ServerStoreError):
             return False
+
+
+def verify_route_publication(store: ServerStore, decision_id: str, reference: object) -> dict[str, object]:
+    """Verify historical evidence without consulting active MI configuration."""
+    try:
+        identifier = EvidenceRef.from_dict(reference).identifier
+        prefix = "urn:mi:utilization:sha256:"
+        if identifier.startswith(prefix):
+            use = _verify_retained_use(store, identifier.removeprefix(prefix), reference)
+            if use is not None and json.loads(use.decision)["decision_id"] == decision_id:
+                if use.cut is None:
+                    return {"status": "not_used"}
+                return {"status": "verified", "publication": asdict(use.cut.reference)}
+    except (ValueError, TypeError, KeyError, OverflowError, RecursionError, ServerStoreError):
+        pass
+    return {"status": "unverifiable"}
+
+
+def _verify_retained_use(store: ServerStore, receipt_id: str, reference: object) -> MIUse | None:
+    payload = store.get_mi_receipt(receipt_id)
+    if payload is None:
+        return None
+    retained = _object(cast(object, json.loads(payload)), frozenset({"cut_blob_sha256", "cut_reference", "evaluated_at", "context", "decision", "utilization"}))
+    utilization = _encoded_bytes(retained["utilization"])
+    if hashlib.sha256(utilization).hexdigest() != receipt_id:
+        return None
+    cut = None
+    if retained["cut_reference"] is not None:
+        ref = _object(retained["cut_reference"], frozenset({"format_version", "payload_schema", "sha256"}))
+        version = ref["format_version"]
+        if type(version) is not int:
+            return None
+        cut_ref = CutReference(version, _text(ref["payload_schema"]), _text(ref["sha256"]))
+        cut_id = _text(retained["cut_blob_sha256"])
+        data = store.get_retained_mi_cut(cut_id)
+        if data is None or hashlib.sha256(data).hexdigest() != cut_id:
+            return None
+        cut = FrozenCut(data, cut_ref, decode_public_evidence(data, cut_ref, max_bytes=len(data)))
+    elif retained["cut_blob_sha256"] is not None:
+        return None
+    decision = _encoded_bytes(retained["decision"])
+    use = MIUse(cut, datetime.fromisoformat(_text(retained["evaluated_at"])),
+                _encoded_bytes(retained["context"]), decision, utilization, EvidenceRef.from_dict(reference))
+    _ = use.envelope(cast(dict[str, object], json.loads(decision)))
+    return use
 
 
 def load_mi_server_config(path: Path) -> MIServerConfig:
