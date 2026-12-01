@@ -133,7 +133,9 @@ from .routing_core import (
     RouteRequest,
     public_route_document,
     route_request,
+    observer_candidate_is_visible,
 )
+from .selection_types import ModelIdentity
 from .config import resolve_default_selector_policy
 from .selector import SelectorPolicy, neutral_selector_policy
 from .simulation import CapacityPercentageOverride, SimulationResult
@@ -1325,6 +1327,10 @@ class ControlPlane:
                                                 output_floor_from_cap=decision.observer_output_floor_from_cap,
                                                 token_refusals=decision.observer_token_refusals)
             decision_id = cast(str, projection["decision_id"])
+            projection["_visibility_resource_ids"] = sorted({
+                resource_id for resource_id, identity in decision.observer_visible_resources
+                if identity.to_dict() == projection["model"]
+            }) if isinstance(projection["model"], dict) else []
             # Retain use independently of whether a proof could be retained.
             participated = decision.mi_participated
             reference = result.get("mi_utilization") if participated else None
@@ -1366,10 +1372,24 @@ class ControlPlane:
             if set(document) != {"decision_id"} or not is_route_decision_id(decision_id):
                 raise ControlHTTPError.invalid_request("exact route decision_id is required")
             identifier = cast(str, decision_id)
-            payload = self._store.get_observer_route(observer_id, identifier)
-            if payload is None:
+            retained = self._store.get_observer_route(observer_id, identifier)
+            if retained is None:
                 raise ControlHTTPError.not_found("route decision unavailable")
+            source_client_id, payload = retained
             result = cast(dict[str, object], json.loads(payload))
+            visibility_resource_ids = result.pop("_visibility_resource_ids", None)
+            if result.get("outcome") == "rejected" and result.get("model") is not None:
+                try:
+                    model = ModelIdentity.from_dict(result["model"])
+                    resource_items = cast(list[object], visibility_resource_ids) if isinstance(visibility_resource_ids, list) else []
+                    resources = tuple(item for item in resource_items if isinstance(item, str))
+                    visible = (len(resources) == len(resource_items)
+                              and self._observer_candidate_is_currently_visible(source_client_id, model, resources))
+                except (ValueError, TypeError):
+                    visible = False
+                if not visible:
+                    result["model"] = None
+                    result["reason"] = {"code": "no_eligible_target"}
             participated = result.pop("mi_participated", None)
             reference = result.pop("mi_utilization", None)
             if participated is False:
@@ -1441,6 +1461,25 @@ class ControlPlane:
             })
             return
         raise ControlHTTPError.not_found("unknown observer URL")
+
+    def _observer_candidate_is_currently_visible(
+        self, source_client_id: str, identity: ModelIdentity, resource_ids: tuple[str, ...],
+    ) -> bool:
+        try:
+            application = self.current_application()
+            directory = application.client_key_directory
+            if directory is None or source_client_id not in directory.client_ids:
+                return False
+            now = self._clock()
+            snapshot = application.registry.registry_snapshot(now=format_utc(now))
+            client_grant = ((application.client_authorizations or {}).get(source_client_id, ClientAuthorization()))
+            assurances = execution_assurances(snapshot.entries, application.adapters, client_grant.strict_no_payg)
+            return observer_candidate_is_visible(identity, resource_ids, catalog=application.catalog,
+                registry_snapshot=snapshot, admin_constraints=application.admin_constraints,
+                client_authorization=client_grant, execution_assurances=assurances, assessed_at=now)
+        except Exception:
+            # A local visibility-check failure must suppress details, not leak them.
+            return False
 
     # ── Machine-interface control endpoints (M08 parity) ─────────────────
 

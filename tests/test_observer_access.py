@@ -97,7 +97,7 @@ class ObserverAccessTests(ServerHarness):
             self.assertEqual((200, {**missing, "mi_evidence": {"status": "unverifiable"}}), self.exchange(
                 "POST", path, {"decision_id": missing_id}, headers=headers, with_session=False)[:2])
         store.retain_observer_route(self.client_id, decision_id, b"another receipt", equivalence=b"same cut")
-        self.assertEqual(payload, store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
+        self.assertEqual((self.client_id, payload), store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
         store.retain_observer_route(self.client_id, decision_id, b"different receipt", equivalence=b"different cut")
         store.retain_observer_route(self.client_id, decision_id, payload, equivalence=b"same cut")
         self.assertEqual(404, self.exchange("POST", path, query, headers=headers, with_session=False)[0])
@@ -372,6 +372,35 @@ class ObserverAccessTests(ServerHarness):
 
 
 class ObserverDecisionProjectionTests(TestCase):
+    def test_distinct_selector_and_gate_candidates_remain_generic(self) -> None:
+        first = ModelIdentity("ollama", "one", "unconfigured")
+        second = ModelIdentity("ollama", "two", "unconfigured")
+        first_candidate = {"identity": first.to_dict(), "reason_codes": ["hard_constraint_failed"],
+                           "exclusion_stage": "hard_constraint", "hard_constraint_failures": []}
+        route: dict[str, object] = {"decision_id": "rd-" + "9" * 32, "target": None,
+            "reason_codes": ["no_eligible_target"],
+            "selection": {"closest_candidates": [first_candidate], "excluded": []},
+            "target_exclusions": []}
+        projected = project_route_decision(route, gate_token_refusals=(
+            ("visible-resource", second, "context_limit_insufficient", "minimum_input_context_tokens", 993, 992),
+        ))
+        self.assertIsNone(projected["model"])
+        self.assertEqual({"code": "no_eligible_target"}, projected["reason"])
+
+    def test_selector_ties_do_not_pick_stable_identity_arbitrarily(self) -> None:
+        identities = (ModelIdentity("ollama", "one", "unconfigured"),
+                      ModelIdentity("ollama", "two", "unconfigured"))
+        candidates = [{"identity": identity.to_dict(), "reason_codes": ["hard_constraint_failed"],
+                       "exclusion_stage": "hard_constraint", "hard_constraint_failures": []}
+                      for identity in identities]
+        route: dict[str, object] = {"decision_id": "rd-" + "a" * 32, "target": None,
+            "reason_codes": ["no_eligible_target"],
+            "selection": {"closest_candidates": candidates, "excluded": []},
+            "target_exclusions": []}
+        projected = project_route_decision(route)
+        self.assertIsNone(projected["model"])
+        self.assertEqual({"code": "no_eligible_target"}, projected["reason"])
+
     def test_ambiguous_gate_token_refusals_do_not_name_a_candidate(self) -> None:
         first = ModelIdentity("ollama", "one", "unconfigured")
         second = ModelIdentity("ollama", "two", "unconfigured")

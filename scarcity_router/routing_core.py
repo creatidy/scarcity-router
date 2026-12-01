@@ -1493,6 +1493,31 @@ def _authorization_failure_codes(
     return tuple(codes)
 
 
+def observer_candidate_is_visible(
+    identity: ModelIdentity,
+    resource_ids: tuple[str, ...],
+    *,
+    catalog: ModelCatalog,
+    registry_snapshot: RegistrySnapshot,
+    admin_constraints: AdministratorConstraints,
+    client_authorization: ClientAuthorization,
+    execution_assurances: tuple[ExecutionAssurance, ...],
+    assessed_at: datetime,
+) -> bool:
+    """Recheck local registration, model binding and current authorization before revealing a refusal."""
+    resources = frozenset(resource_ids)
+    if not resources:
+        return False
+    effective = _effective_authorization(admin_constraints, client_authorization, None)
+    return any(
+        entry.identity.resource_id in resources
+        and identity in _bind_identities(entry, catalog)
+        and not _authorization_failure_codes(entry, effective, execution_assurances=execution_assurances,
+                                             assessed_at=assessed_at)
+        for entry in registry_snapshot.entries
+    )
+
+
 def availability_failure_codes(
     entry: ResourceRegistryEntry,
     eligibility_reports: tuple[ExecutionEligibility, ...],
@@ -2254,6 +2279,7 @@ class RouteDecision:
     observer_output_floor_from_cap: bool = field(default=False, compare=False, repr=False)
     observer_identity_refusals: tuple[tuple[str, ModelIdentity, str, str], ...] = field(default=(), compare=False, repr=False)
     observer_gate_token_refusals: tuple[tuple[str, ModelIdentity, str, str, int, int], ...] = field(default=(), compare=False, repr=False)
+    observer_visible_resources: tuple[tuple[str, ModelIdentity], ...] = field(default=(), compare=False, repr=False)
 
     def __post_init__(self) -> None:
         _ = _v_int(
@@ -3489,6 +3515,24 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
     all_keys = {_identity_key(entry.identity) for entry in request.catalog.entries}
     unroutable_keys = tuple(sorted(all_keys - routable_keys))
     expired_promotions = _expired_promotion_sources(gates, request.evaluated_at)
+    observer_gate_token_refusals = tuple(
+        (gate.entry.identity.resource_id, identity, code,
+         "maximum_output_tokens" if constraint == "minimum_output_tokens"
+         and request.request.maximum_output_tokens == required else constraint, required, actual)
+        for gate in gates if not gate.qualified and gate.stage == "compatibility"
+        for identity in gate.bound_identities
+        for code, constraint, required, actual in gate.token_refusals
+        if relevant(gate.entry.identity, identity)
+    )
+    observer_visible_resources = tuple(sorted(
+        ({(gate.entry.identity.resource_id, identity)
+          for gate in gates if gate.stage != "authorization"
+          for identity in gate.bound_identities}
+         | mi_exclusions
+         | {(resource_id, identity) for resource_id, identity, _stage, _code in identity_refusals}
+         | {(resource_id, identity) for resource_id, identity, _code, _constraint, _required, _actual
+            in observer_gate_token_refusals}),
+        key=lambda item: (item[0], item[1].provider, item[1].model, item[1].variant)))
 
     if selection.selected is None:
         if has_pin:
@@ -3503,13 +3547,8 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
             pinned=has_pin,
         ), mi_participated=mi_participated, observer_mi_blocked=frozenset(mi_blocked),
             observer_identity_refusals=tuple(identity_refusals),
-            observer_gate_token_refusals=tuple(
-                (gate.entry.identity.resource_id, identity, code, constraint, required, actual)
-                for gate in gates if not gate.qualified and gate.stage == "compatibility"
-                for identity in gate.bound_identities
-                for code, constraint, required, actual in gate.token_refusals
-                if relevant(gate.entry.identity, identity)
-            ),
+            observer_gate_token_refusals=observer_gate_token_refusals,
+            observer_visible_resources=observer_visible_resources,
             observer_output_floor_from_cap=(request.request.maximum_output_tokens is not None
                 and request.request.maximum_output_tokens == hard.minimum_output_tokens),
             observer_candidate_identities=(

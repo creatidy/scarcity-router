@@ -583,7 +583,8 @@ class OllamaMIHTTPTests(ServerHarness):
                 "identity": {"resource_id": resource_id, "provider": "ollama", "model": "synthetic-model",
                              "channel": "server_direct_http", "entitlement": "local_ungated"},
                 "freshness_ttl_seconds": 300,
-                "capabilities": {"tool_calls": True, "streaming": True, "context_limit_tokens": 992},
+                "capabilities": {"tool_calls": True, "streaming": True, "context_limit_tokens": 992,
+                                 "output_limit_tokens": 256, "output_limit_control": True},
             }})
             alias_resource_added = True
             application = self.plane.current_application()
@@ -623,6 +624,41 @@ class OllamaMIHTTPTests(ServerHarness):
             self.assertEqual({"code": "context_limit_insufficient", "stage": "compatibility",
                               "constraint": "minimum_input_context_tokens", "reason": "insufficient",
                               "required_value": "993", "actual_value": "992"}, projected_alias["reason"])
+            application.profiles = TaskProfileCatalog((TaskProfileDefinition(profile_id, TaskRequirement(
+                "L0", CapabilityMinima(), hard_constraints=HardConstraints(),
+            )),))
+            status, capped_alias_route, _ = self.exchange("POST", "/v1/route", {
+                "schema_version": 1, "model": alias_id, "requirement": {
+                    "task_level": "L0", "capability_minima": {}, "hard_constraints": {},
+                }, "binding": {"maximum_output_tokens": 258},
+            }, headers={"Authorization": f"Bearer {self.client_key}"}, with_session=False)
+            self.assertEqual(200, status, capped_alias_route)
+            capped_envelope = cast(dict[str, object], capped_alias_route)
+            self.assertIsNone(capped_envelope["execution"])
+            capped_decision = cast(dict[str, object], capped_envelope["route"])["decision_id"]
+            status, capped_projection = lookup(cast(str, capped_decision), observer["api_key"])
+            self.assertEqual(200, status, capped_projection)
+            capped_refusal = cast(dict[str, object], capped_projection)
+            self.assertEqual({"provider": "ollama", "model": "synthetic-model", "variant": "unconfigured"},
+                             capped_refusal["model"])
+            self.assertEqual({"code": "output_limit_insufficient", "stage": "compatibility",
+                              "constraint": "maximum_output_tokens", "reason": "insufficient",
+                              "required_value": "258", "actual_value": "256"}, capped_refusal["reason"])
+            restricted_grants = dict(grants)
+            restricted_grants[self.client_id] = ClientAuthorization(allowed_providers=("ollama",),
+                blocked_resource_ids=(resource_id, "matching", "observer-unbound"))
+            application.client_authorizations = restricted_grants
+            status, restricted_alias = lookup(cast(str, alias_decision), observer["api_key"])
+            self.assertEqual(200, status, restricted_alias)
+            restricted_projection = cast(dict[str, object], restricted_alias)
+            self.assertIsNone(restricted_projection["model"])
+            self.assertEqual({"code": "no_eligible_target"}, restricted_projection["reason"])
+            self.assertNotIn("993", repr(restricted_projection))
+            status, restricted_capped = lookup(cast(str, capped_decision), observer["api_key"])
+            self.assertEqual(200, status, restricted_capped)
+            self.assertIsNone(cast(dict[str, object], restricted_capped)["model"])
+            self.assertEqual({"code": "no_eligible_target"}, cast(dict[str, object], restricted_capped)["reason"])
+            application.client_authorizations = grants
         finally:
             if previous_profiles is not None and previous_aliases is not None:
                 application.profiles, application.aliases = previous_profiles, previous_aliases

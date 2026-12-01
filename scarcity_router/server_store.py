@@ -1728,7 +1728,7 @@ class ServerStore:
     def _observer_route_digest(client_id: str, decision_id: str, payload: bytes) -> str:
         return hashlib.sha256(client_id.encode() + b"\0" + decision_id.encode() + b"\0" + payload).hexdigest()
 
-    def get_observer_route(self, observer_id: str, decision_id: str) -> bytes | None:
+    def get_observer_route(self, observer_id: str, decision_id: str) -> tuple[str, bytes] | None:
         """Intersect current observer and source grants with one exact decision."""
         with self._lock:
             row = _fetch_row(self._connection,
@@ -1745,7 +1745,7 @@ class ServerStore:
         if (not isinstance(payload, bytes) or len(payload) > _OBSERVER_ROUTE_BYTES
                 or self._observer_route_digest(cast(str, row["client_id"]), decision_id, payload) != row["digest"]):
             return None
-        return payload
+        return cast(str, row["client_id"]), payload
 
     # ── Provider credentials (the bounded D-044 exception) ────────────────
 

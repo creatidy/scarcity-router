@@ -55,10 +55,34 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
     else:
         reason = {"code": "no_solution"}
         selection = _object(document["selection"])
-        candidates = [_object(item) for item in (*_list(selection["closest_candidates"]), *_list(selection["excluded"]))]
+        candidate_values = _list(selection["closest_candidates"])
+        if not candidate_values:
+            candidate_values = _list(selection["excluded"])
+        candidates = [_object(item) for item in candidate_values]
         if candidate_identities is not None:
             allowed = [identity.to_dict() for identity in candidate_identities]
             candidates = [candidate for candidate in candidates if candidate["identity"] in allowed]
+        candidate_keys = {key for candidate in candidates
+                          if (key := _model_key(candidate.get("identity"))) is not None}
+        candidate_keys.update((identity.provider, identity.model, identity.variant)
+                              for _resource_id, identity, _stage, _code in identity_refusals)
+        candidate_keys.update((identity.provider, identity.model, identity.variant)
+                              for _resource_id, identity, _code, _constraint, _required, _actual in gate_token_refusals)
+        if mi_blocked is not None:
+            candidate_keys.update((identity.provider, identity.model, identity.variant) for identity in mi_blocked)
+        exclusions = [_object(item) for item in _list(document.get("target_exclusions", []))]
+        for resource_id, identity in gate_exclusions:
+            if any(exclusion.get("resource_id") == resource_id
+                   and exclusion.get("provider") == identity.provider
+                   and exclusion.get("model") == identity.model for exclusion in exclusions):
+                candidate_keys.add((identity.provider, identity.model, identity.variant))
+        if len(candidate_keys) > 1:
+            codes = _list(document.get("reason_codes", []))
+            code = next((candidate for candidate in (
+                "pin_target_not_found", "pin_model_not_found", "pinned_request_failed", "no_eligible_target"
+            ) if candidate in codes), "no_solution")
+            return {"schema_version": 1, "decision_id": decision_id, "outcome": "rejected",
+                    "model": None, "reason": {"code": code}}
         if candidates:
             candidate = candidates[0]
             model = _fields(candidate["identity"], ("provider", "model", "variant"))
@@ -80,7 +104,7 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
                 (identity, code, constraint, required, actual)
                 for _resource_id, identity, code, constraint, required, actual in gate_token_refusals
             }
-            codes = _list(document["reason_codes"])
+            codes = _list(document.get("reason_codes", []))
             # Resource exclusions are registry-wide, not scoped to this route.
             for code in ("pin_target_not_found", "pin_model_not_found", "pinned_request_failed", "no_eligible_target"):
                 if code in codes:
@@ -100,7 +124,7 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
             elif gate_exclusions:
                 # Only use exclusions the route matched to the requested model
                 # and the public projection independently confirmed visible.
-                exclusions = [_object(item) for item in _list(document["target_exclusions"])]
+                exclusions = [_object(item) for item in _list(document.get("target_exclusions", []))]
                 refusals: dict[tuple[str, str], tuple[str, int, int]] = {}
                 for resource_id, code, constraint, required, actual in token_refusals:
                     key = (resource_id, code)
@@ -134,6 +158,17 @@ def _object(value: object) -> dict[str, object]:
     if not all(isinstance(key, str) for key in result):
         raise ValueError("invalid producer document")
     return cast("dict[str, object]", result)
+
+
+def _model_key(value: object) -> tuple[str, str, str] | None:
+    try:
+        identity = _object(value)
+    except ValueError:
+        return None
+    provider, model, variant = identity.get("provider"), identity.get("model"), identity.get("variant")
+    if all(isinstance(item, str) for item in (provider, model, variant)):
+        return cast(str, provider), cast(str, model), cast(str, variant)
+    return None
 
 
 def _list(value: object) -> list[object]:
