@@ -175,9 +175,9 @@ from an authenticated `POST /v1/route` response and is not an access token.
 The response contains `schema_version: 1`, `decision_id`, `outcome` (`selected`
 or `rejected`), `model` (provider/model/variant, or null), a structured `reason`
 and `mi_evidence`. On refusal, Router reports one retained closest/excluded
-candidate from the route's evaluated candidates or an unambiguous, visible
-gate exclusion for the requested model or pin. Otherwise it reports a
-route-level reason with no model.
+candidate from the route's evaluated candidates or an unambiguous, authorized
+and visible gate refusal for the requested model, pin, or profile alias.
+Otherwise it reports a route-level reason with no model.
 Only input and output token checks expose required and actual values, as
 decimal strings when retained. The response has no
 execution pin, source IDs, raw receipts, prompts or completions. No listing,

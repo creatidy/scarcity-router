@@ -1321,6 +1321,7 @@ class ControlPlane:
                                                 candidate_identities=decision.observer_candidate_identities,
                                                 mi_blocked=decision.observer_mi_blocked,
                                                 identity_refusals=decision.observer_identity_refusals,
+                                                gate_token_refusals=decision.observer_gate_token_refusals,
                                                 output_floor_from_cap=decision.observer_output_floor_from_cap,
                                                 token_refusals=decision.observer_token_refusals)
             decision_id = cast(str, projection["decision_id"])

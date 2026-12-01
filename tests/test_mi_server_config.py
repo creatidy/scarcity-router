@@ -15,12 +15,13 @@ from typing import Callable, cast, override
 from unittest import mock
 
 from scarcity_router.control_api import ControlPlane, GenerationTester
+from scarcity_router.gateway_coordinator import RoutingAliasTable
 from scarcity_router.gateway_contracts import GatewayError
 from scarcity_router.gateway_openai import parse_chat_completion_request
 from scarcity_router.mi_server_config import MIServer, load_mi_server_config, verify_route_publication
 from scarcity_router.mi_consumer import canonical, ollama_context_reference
 from scarcity_router.resource_state import ExecutionCapabilities, RegistrySnapshot, ResourceHealth, ResourceIdentity, ResourceRegistryEntry, ResourceStateSnapshot
-from scarcity_router.routing_core import ClientRoutingProfile, PinnedTarget, RequestBinding, RouteRequest, admit_pinned_target, route_request
+from scarcity_router.routing_core import ClientAuthorization, ClientRoutingProfile, PinnedTarget, RequestBinding, RouteRequest, admit_pinned_target, route_request
 from scarcity_router.selection_types import CapabilityMinima, HardConstraints, TaskProfileCatalog, TaskProfileDefinition, TaskRequirement
 from scarcity_router.server_config import ServerConfiguration
 from scarcity_router.selector import canonical_instant, neutral_selector_policy
@@ -569,6 +570,66 @@ class OllamaMIHTTPTests(ServerHarness):
             self.assertEqual((200, unbound), lookup(unrelated, observer["api_key"]))
         self.assertEqual({"status": "unverifiable"}, verify_route_publication(self.plane.store, unrelated, other_route["mi_utilization"]))
         self.assertEqual({"status": "unverifiable"}, verify_route_publication(self.plane.store, accepted, no["mi_utilization"]))
+
+        application = self.plane.current_application()
+        alias_id, resource_id, profile_id = "observer-alias", "alias-992", "observer-alias-profile"
+        alias_resource_added = False
+        previous_profiles: TaskProfileCatalog | None = None
+        previous_aliases: RoutingAliasTable | None = None
+        previous_authorizations = None
+        previous_mi_server: MIServer | None = None
+        try:
+            _ = self.plane.service_add_resource({"endpoint_id": "local-ollama", "registration": {
+                "identity": {"resource_id": resource_id, "provider": "ollama", "model": "synthetic-model",
+                             "channel": "server_direct_http", "entitlement": "local_ungated"},
+                "freshness_ttl_seconds": 300,
+                "capabilities": {"tool_calls": True, "streaming": True, "context_limit_tokens": 992},
+            }})
+            alias_resource_added = True
+            application = self.plane.current_application()
+            previous_profiles, previous_aliases = application.profiles, application.aliases
+            previous_authorizations = application.client_authorizations
+            previous_mi_server = application.mi_server
+            application.mi_server = None
+            application.profiles = TaskProfileCatalog((TaskProfileDefinition(profile_id, TaskRequirement(
+                "L0", CapabilityMinima(), hard_constraints=HardConstraints(minimum_input_context_tokens=993),
+            )),))
+            application.aliases = RoutingAliasTable({alias_id: ClientRoutingProfile(profile_id=profile_id)})
+            grants = {} if application.client_authorizations is None else dict(application.client_authorizations)
+            grants[self.client_id] = ClientAuthorization(allowed_providers=("ollama",),
+                                                         blocked_resource_ids=("matching", "observer-unbound"))
+            application.client_authorizations = grants
+            resource = self.plane.configuration.resource_by_id(resource_id)
+            assert resource is not None
+            self.plane.apply_resource_observation(ResourceStateSnapshot(
+                schema_version=1, identity=resource.registration.identity,
+                observed_at=canonical_instant(fixture.T), health=ResourceHealth(status="ok"),
+            ))
+            status, alias_route, _ = self.exchange("POST", "/v1/route", {
+                "schema_version": 1, "model": alias_id, "requirement": {
+                    "task_level": "L0", "capability_minima": {},
+                    "hard_constraints": {"minimum_input_context_tokens": 993},
+                }, "binding": {},
+            }, headers={"Authorization": f"Bearer {self.client_key}"}, with_session=False)
+            self.assertEqual(200, status, alias_route)
+            alias_envelope = cast(dict[str, object], alias_route)
+            self.assertIsNone(alias_envelope["execution"])
+            alias_decision = cast(dict[str, object], alias_envelope["route"])["decision_id"]
+            status, alias_projection = lookup(cast(str, alias_decision), observer["api_key"])
+            self.assertEqual(200, status, alias_projection)
+            projected_alias = cast(dict[str, object], alias_projection)
+            self.assertEqual({"provider": "ollama", "model": "synthetic-model", "variant": "unconfigured"},
+                             projected_alias["model"])
+            self.assertEqual({"code": "context_limit_insufficient", "stage": "compatibility",
+                              "constraint": "minimum_input_context_tokens", "reason": "insufficient",
+                              "required_value": "993", "actual_value": "992"}, projected_alias["reason"])
+        finally:
+            if previous_profiles is not None and previous_aliases is not None:
+                application.profiles, application.aliases = previous_profiles, previous_aliases
+            application.client_authorizations = previous_authorizations
+            application.mi_server = previous_mi_server
+            if alias_resource_added:
+                self.plane.service_remove_resource(resource_id)
         self.plane.service_revoke_client_key(observer["client_id"])
         self.assertEqual(401, lookup(accepted, observer["api_key"])[0])
         return replacement

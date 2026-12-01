@@ -39,6 +39,7 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
                            candidate_identities: frozenset[ModelIdentity] | None = None,
                            mi_blocked: frozenset[ModelIdentity] | None = None,
                            identity_refusals: tuple[tuple[str, ModelIdentity, str, str], ...] = (),
+                           gate_token_refusals: tuple[tuple[str, ModelIdentity, str, str, int, int], ...] = (),
                            output_floor_from_cap: bool = False,
                            token_refusals: tuple[tuple[str, str, str, int, int], ...] = ()) -> dict[str, object]:
     """Project from the originating client's authorization-filtered route."""
@@ -75,6 +76,10 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
                         if isinstance(value, str) and re.fullmatch(r"[0-9]{1,18}", value):
                             reason[field] = value
         else:
+            gate_token_candidates = {
+                (identity, code, constraint, required, actual)
+                for _resource_id, identity, code, constraint, required, actual in gate_token_refusals
+            }
             codes = _list(document["reason_codes"])
             # Resource exclusions are registry-wide, not scoped to this route.
             for code in ("pin_target_not_found", "pin_model_not_found", "pinned_request_failed", "no_eligible_target"):
@@ -84,6 +89,11 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
             if len(identity_refusals) == 1:
                 _resource_id, identity, stage, code = identity_refusals[0]
                 model, reason = identity.to_dict(), {"code": code, "stage": stage}
+            elif len(gate_token_candidates) == 1:
+                identity, code, constraint, required, actual = next(iter(gate_token_candidates))
+                model = identity.to_dict()
+                reason = {"code": code, "stage": "compatibility", "constraint": constraint,
+                          "reason": "insufficient", "required_value": str(required), "actual_value": str(actual)}
             elif mi_blocked is not None and len(mi_blocked) == 1:
                 model = next(iter(mi_blocked)).to_dict()
                 reason = {"code": "resource_blocked", "stage": "authorization"}

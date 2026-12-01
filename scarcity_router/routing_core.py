@@ -2253,6 +2253,7 @@ class RouteDecision:
     observer_mi_blocked: frozenset[ModelIdentity] = field(default=frozenset(), compare=False, repr=False)
     observer_output_floor_from_cap: bool = field(default=False, compare=False, repr=False)
     observer_identity_refusals: tuple[tuple[str, ModelIdentity, str, str], ...] = field(default=(), compare=False, repr=False)
+    observer_gate_token_refusals: tuple[tuple[str, ModelIdentity, str, str, int, int], ...] = field(default=(), compare=False, repr=False)
 
     def __post_init__(self) -> None:
         _ = _v_int(
@@ -3502,6 +3503,13 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
             pinned=has_pin,
         ), mi_participated=mi_participated, observer_mi_blocked=frozenset(mi_blocked),
             observer_identity_refusals=tuple(identity_refusals),
+            observer_gate_token_refusals=tuple(
+                (gate.entry.identity.resource_id, identity, code, constraint, required, actual)
+                for gate in gates if not gate.qualified and gate.stage == "compatibility"
+                for identity in gate.bound_identities
+                for code, constraint, required, actual in gate.token_refusals
+                if relevant(gate.entry.identity, identity)
+            ),
             observer_output_floor_from_cap=(request.request.maximum_output_tokens is not None
                 and request.request.maximum_output_tokens == hard.minimum_output_tokens),
             observer_candidate_identities=(

@@ -372,6 +372,21 @@ class ObserverAccessTests(ServerHarness):
 
 
 class ObserverDecisionProjectionTests(TestCase):
+    def test_ambiguous_gate_token_refusals_do_not_name_a_candidate(self) -> None:
+        first = ModelIdentity("ollama", "one", "unconfigured")
+        second = ModelIdentity("ollama", "two", "unconfigured")
+        route: dict[str, object] = {"decision_id": "rd-" + "8" * 32, "target": None,
+                                    "reason_codes": ["no_eligible_target"],
+                                    "selection": {"closest_candidates": [], "excluded": []}}
+        refusals = (("r1", first, "context_limit_insufficient", "minimum_input_context_tokens", 993, 992),
+                    ("r2", second, "context_limit_insufficient", "minimum_input_context_tokens", 993, 992))
+        projected = project_route_decision(route, gate_token_refusals=refusals)
+        self.assertIsNone(projected["model"])
+        self.assertEqual({"code": "no_eligible_target"}, projected["reason"])
+        projected = project_route_decision(route)
+        self.assertIsNone(projected["model"])
+        self.assertEqual({"code": "no_eligible_target"}, projected["reason"])
+
     def test_required_variant_gate_refusal_precedes_ineligible_sibling(self) -> None:
         required = ModelIdentity("openai", "example", "medium")
         sibling = ModelIdentity("openai", "example", "high")
