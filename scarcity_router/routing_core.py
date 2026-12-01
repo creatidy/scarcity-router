@@ -1730,6 +1730,7 @@ def _evaluate_resource(
     mi_blocked: frozenset[ModelIdentity] | None = None,
     mi_effort_required: frozenset[ModelIdentity] | None = None,
     on_mi_check: Callable[[ResourceIdentity, tuple[ModelIdentity, ...], bool], None] | None = None,
+    on_identity_refusal: Callable[[ResourceIdentity, ModelIdentity, str, str | None], None] | None = None,
     mi_baseline: ModelCatalog | None = None,
 ) -> _ResourceGate:
     """Run the frozen gate pipeline for one resource.
@@ -1872,8 +1873,11 @@ def _evaluate_resource(
             )
             if not failure[0]:
                 usable.append(identity)
-            elif effort_failure is None:
-                effort_failure = failure
+            else:
+                if on_identity_refusal is not None:
+                    on_identity_refusal(entry.identity, identity, failure[0][0], failure[1])
+                if effort_failure is None:
+                    effort_failure = failure
         if not usable:
             assert effort_failure is not None
             return _ResourceGate(entry=entry, bound_identities=bound, qualified=False,
@@ -2248,6 +2252,7 @@ class RouteDecision:
     observer_candidate_identities: frozenset[ModelIdentity] | None = field(default=None, compare=False, repr=False)
     observer_mi_blocked: frozenset[ModelIdentity] = field(default=frozenset(), compare=False, repr=False)
     observer_output_floor_from_cap: bool = field(default=False, compare=False, repr=False)
+    observer_identity_refusals: tuple[tuple[str, ModelIdentity, str, str], ...] = field(default=(), compare=False, repr=False)
 
     def __post_init__(self) -> None:
         _ = _v_int(
@@ -3215,8 +3220,10 @@ def route_request(request: RouteRequest) -> RouteDecision:
 
         effective_request, baseline, context = _mi_inputs(request)
         decision = _route_request(effective_request, mi_baseline=baseline, before_mi_request=request)
-        context["route_mi_participated"] = decision.mi_participated
-        return replace(decision, ollama_mi_applied=_ollama_mi_applied(effective_request, decision.target),
+        ollama_mi_applied = _ollama_mi_applied(effective_request, decision.target)
+        mi_participated = decision.mi_participated or ollama_mi_applied
+        context["route_mi_participated"] = mi_participated
+        return replace(decision, ollama_mi_applied=ollama_mi_applied, mi_participated=mi_participated,
                        mi_use=bind_use(decision.to_dict(), request.mi_admission.captured, at=request.evaluated_at, context=canonical(context)))
     return _route_request(request)
 
@@ -3234,6 +3241,7 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
 
     mi_exclusions: set[tuple[str, ModelIdentity]] = set()
     mi_blocked: set[ModelIdentity] = set()
+    identity_refusals: set[tuple[str, ModelIdentity, str, str]] = set()
 
     def matches_required_identity(identity: ModelIdentity) -> bool:
         return ((hard.required_provider is None or identity.provider == hard.required_provider)
@@ -3259,6 +3267,14 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
         if blocked:
             mi_blocked.update(matching)
         mi_participated = bool(mi_exclusions)
+
+    def observe_identity_refusal(resource: ResourceIdentity, identity: ModelIdentity, reason: str, feature: str | None) -> None:
+        if ((pin is not None or pin_model is not None or has_required_identity)
+                and relevant(resource, identity)):
+            if feature == "reasoning_controls" and reason == "compatibility_unknown":
+                identity_refusals.add((resource.resource_id, identity, "binding", "reasoning_effort_unverified"))
+            else:
+                identity_refusals.add((resource.resource_id, identity, "compatibility", reason))
 
     def checked_mi_limit(entry: ModelCatalogEntry, evaluation: CandidateEvaluation,
                          resource: ResourceRegistryEntry | None = None) -> bool:
@@ -3319,6 +3335,7 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
                 mi_blocked=_mi_resource_blocks(request, entry.identity),
                 mi_effort_required=frozenset(identity for identity, _channel in request.mi_channels),
                 on_mi_check=observe_mi_check if before_mi_request is not None else None,
+                on_identity_refusal=observe_identity_refusal,
                 mi_baseline=mi_baseline,
             )
             for entry in request.registry_snapshot.entries
@@ -3484,6 +3501,7 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
             reason_codes=tuple(sorted({"no_eligible_target"} | codes_extra)),
             pinned=has_pin,
         ), mi_participated=mi_participated, observer_mi_blocked=frozenset(mi_blocked),
+            observer_identity_refusals=tuple(identity_refusals),
             observer_output_floor_from_cap=(request.request.maximum_output_tokens is not None
                 and request.request.maximum_output_tokens == hard.minimum_output_tokens),
             observer_candidate_identities=(

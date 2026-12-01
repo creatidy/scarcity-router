@@ -38,6 +38,7 @@ def is_route_decision_id(value: object) -> bool:
 def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, ModelIdentity], ...] = (),
                            candidate_identities: frozenset[ModelIdentity] | None = None,
                            mi_blocked: frozenset[ModelIdentity] | None = None,
+                           identity_refusals: tuple[tuple[str, ModelIdentity, str, str], ...] = (),
                            output_floor_from_cap: bool = False,
                            token_refusals: tuple[tuple[str, str, str, int, int], ...] = ()) -> dict[str, object]:
     """Project from the originating client's authorization-filtered route."""
@@ -80,7 +81,10 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
                 if code in codes:
                     reason = {"code": code}
                     break
-            if mi_blocked is not None and len(mi_blocked) == 1:
+            if len(identity_refusals) == 1:
+                _resource_id, identity, stage, code = identity_refusals[0]
+                model, reason = identity.to_dict(), {"code": code, "stage": stage}
+            elif mi_blocked is not None and len(mi_blocked) == 1:
                 model = next(iter(mi_blocked)).to_dict()
                 reason = {"code": "resource_blocked", "stage": "authorization"}
             elif gate_exclusions:

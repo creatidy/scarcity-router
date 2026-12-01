@@ -158,6 +158,30 @@ class MIServerConfigTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_exact_pin_effort_refusal_survives_qualified_sibling(self) -> None:
+        from scarcity_router.observer_contract import project_route_decision
+        from scarcity_router.routing_core import public_route_document
+        from tests.test_mi_admission import ActiveMIAdmissionTests
+
+        request, admission = ActiveMIAdmissionTests().world(amount=100_000, channel="server_direct_http")
+        request = replace(request, compatibility_cells=())
+        maximum, sibling = (entry.identity for entry in request.catalog.entries[:2])
+        pin = PinnedTarget("openai-payg", maximum)
+        request = replace(request, request=RequestBinding(pinned_target=pin))
+        self.assertIsNotNone(route_request(request).target)
+        active = replace(request, mi_admission=admission)
+        decision = route_request(active)
+        self.assertIsNone(decision.target)
+        self.assertFalse(any(item.resource_id == pin.resource_id for item in decision.target_exclusions))
+        self.assertIn((pin.resource_id, maximum, "binding", "reasoning_effort_unverified"),
+                      decision.observer_identity_refusals)
+        projection = project_route_decision(public_route_document(decision, active),
+                                            identity_refusals=decision.observer_identity_refusals)
+        self.assertEqual(maximum.to_dict(), projection["model"])
+        self.assertEqual({"code": "reasoning_effort_unverified", "stage": "binding"}, projection["reason"])
+        self.assertNotIn(sibling.variant, repr(projection))
+        self.assertNotIn(pin.resource_id, repr(projection))
+
     def test_local_output_ceiling_preempts_mi_and_control_checks(self) -> None:
         from tests.test_mi_admission import ActiveMIAdmissionTests
 
@@ -422,10 +446,12 @@ class OllamaMIHTTPTests(ServerHarness):
             self.assertEqual(200, status, response)
             return reference
 
-        def route(minimum: int, model: str = "synthetic-model", *, tools: bool = False,
+        def route(minimum: int | None, model: str = "synthetic-model", *, tools: bool = False,
                   output_minimum: int | None = None, output_maximum: int | None = None) -> tuple[str, dict[str, object]]:
-            constraints: dict[str, object] = {"minimum_input_context_tokens": minimum, "requires_tool_use": tools,
+            constraints: dict[str, object] = {"requires_tool_use": tools,
                                               "required_model": {"provider": "ollama", "model": model}}
+            if minimum is not None:
+                constraints["minimum_input_context_tokens"] = minimum
             if output_minimum is not None:
                 constraints["minimum_output_tokens"] = output_minimum
             status, response, _ = self.exchange("POST", "/v1/route", {
@@ -451,6 +477,13 @@ class OllamaMIHTTPTests(ServerHarness):
         })
         self.assertEqual(200, status, issued)
         observer = cast(dict[str, str], issued)
+        no_demand, no_demand_result = route(None)
+        self.assertIsNotNone(no_demand_result["execution"])
+        self.assertIsNotNone(no_demand_result["mi_utilization"])
+        status, no_demand_projection = lookup(no_demand, observer["api_key"])
+        self.assertEqual(200, status, no_demand_projection)
+        self.assertEqual({"status": "verified", "publication": asdict(original)},
+                         cast(dict[str, object], no_demand_projection)["mi_evidence"])
         other_client = self.plane.service_issue_client_key({"label": "other inference"})
         other = self.plane.service_issue_client_key({"label": "other scope", "role": "observer",
                                                     "observe_route_client_id": other_client["client_id"]})
@@ -517,7 +550,10 @@ class OllamaMIHTTPTests(ServerHarness):
                     status, result = lookup(accepted, observer["api_key"])
                     self.assertEqual(503, status, result)
                     self.assertEqual("observer_proof_busy", cast(dict[str, str], cast(dict[str, object], result)["error"])["code"])
-                    self.assertEqual((200, unbound), lookup(unrelated, observer["api_key"]))
+                    status, saturated_not_used = lookup(unrelated, observer["api_key"])
+                    self.assertEqual((200, unbound), (status, saturated_not_used))
+                    status, saturated_used = lookup(no_demand, observer["api_key"])
+                    self.assertEqual(503, status, saturated_used)
                     verifier.assert_not_called()
         for value in (None, b"tampered cut"):
             with mock.patch.object(self.plane.store, "get_retained_mi_cut", return_value=value):
@@ -525,6 +561,7 @@ class OllamaMIHTTPTests(ServerHarness):
                 self.assertEqual(200, status)
                 self.assertEqual({"status": "unverifiable"}, cast(dict[str, object], result)["mi_evidence"])
                 self.assertEqual((200, unbound), lookup(unrelated, observer["api_key"]))
+                self.assertEqual({"status": "unverifiable"}, cast(dict[str, object], lookup(no_demand, observer["api_key"])[1])["mi_evidence"])
         with mock.patch.object(self.plane.store, "get_mi_receipt", return_value=None):
             status, result = lookup(accepted, observer["api_key"])
             self.assertEqual(200, status)
