@@ -1326,6 +1326,7 @@ class ControlPlane:
                                                 identity_refusals=decision.observer_identity_refusals,
                                                 gate_token_refusals=decision.observer_gate_token_refusals,
                                                 visible_resources=decision.observer_visible_resources,
+                                                selector_resources=decision.observer_selector_resources,
                                                 include_provenance=True,
                                                 output_floor_from_cap=decision.observer_output_floor_from_cap,
                                                 token_refusals=decision.observer_token_refusals)

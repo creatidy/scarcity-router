@@ -42,6 +42,7 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
                            identity_refusals: tuple[tuple[str, ModelIdentity, str, str], ...] = (),
                            gate_token_refusals: tuple[tuple[str, ModelIdentity, str, str, int, int], ...] = (),
                            visible_resources: tuple[tuple[str, ModelIdentity], ...] = (),
+                           selector_resources: tuple[tuple[str, ModelIdentity], ...] | None = None,
                            include_provenance: bool = False,
                            output_floor_from_cap: bool = False,
                            token_refusals: tuple[tuple[str, str, str, int, int], ...] = ()) -> dict[str, object]:
@@ -98,7 +99,8 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
         if candidates:
             candidate = candidates[0]
             model = _fields(candidate["identity"], ("provider", "model", "variant"))
-            visibility_resource_ids.update(resource_id for resource_id, identity in visible_resources
+            sources = visible_resources if selector_resources is None else selector_resources
+            visibility_resource_ids.update(resource_id for resource_id, identity in sources
                                            if identity.to_dict() == model)
             reason = {"code": _list(candidate["reason_codes"])[0], "stage": candidate["exclusion_stage"]}
             failures = _list(candidate.get("hard_constraint_failures", []))
@@ -180,6 +182,23 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
                         constraint, required, actual = numbers
                         reason.update({"constraint": constraint, "reason": "insufficient",
                                        "required_value": str(required), "actual_value": str(actual)})
+    if target is None and include_provenance and model is not None:
+        candidate_key = _model_key(model)
+        for exclusion_value in _list(document.get("target_exclusions", [])):
+            exclusion = _object(exclusion_value)
+            exclusion_key = _model_key(exclusion)
+            exclusion_matches = (exclusion_key == candidate_key if exclusion_key is not None else
+                                 candidate_key is not None
+                                 and exclusion.get("provider") == candidate_key[0]
+                                 and exclusion.get("model") == candidate_key[1])
+            if not exclusion_matches or exclusion.get("resource_id") in visibility_resource_ids:
+                continue
+            stage = exclusion.get("stage")
+            codes = _list(exclusion.get("reason_codes", []))
+            if stage != reason.get("stage") or reason.get("code") not in codes:
+                model, reason = None, {"code": "no_eligible_target"}
+                visibility_resource_ids.clear()
+                break
     return projected_response()
 
 

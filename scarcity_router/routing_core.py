@@ -2281,6 +2281,7 @@ class RouteDecision:
     observer_identity_refusals: tuple[tuple[str, ModelIdentity, str, str], ...] = field(default=(), compare=False, repr=False)
     observer_gate_token_refusals: tuple[tuple[str, ModelIdentity, str, str, int, int], ...] = field(default=(), compare=False, repr=False)
     observer_visible_resources: tuple[tuple[str, ModelIdentity], ...] = field(default=(), compare=False, repr=False)
+    observer_selector_resources: tuple[tuple[str, ModelIdentity], ...] = field(default=(), compare=False, repr=False)
 
     def __post_init__(self) -> None:
         _ = _v_int(
@@ -3433,6 +3434,7 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
     resource_exclusions: list[TargetExclusion] = []
     effort_exclusions: list[tuple[str, ModelIdentity]] = []
     scoped_evaluations: list[CandidateEvaluation] = []
+    selector_sources: set[tuple[str, ModelIdentity]] = set()
     if request.catalog.catalog_version is None:
         entries_by_key = {_identity_key(entry.identity): entry for entry in request.catalog.entries}
         selected_entries: list[ModelCatalogEntry] = []
@@ -3442,6 +3444,7 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
             candidates: list[tuple[tuple[object, ...], _ResourceGate, ModelCatalogEntry]] = []
             fallback: ModelCatalogEntry | None = None
             fallback_evaluation: CandidateEvaluation | None = None
+            fallback_gate: _ResourceGate | None = None
             evaluations_by_resource: dict[str, CandidateEvaluation] = {}
             for gate in qualified_by_identity[key]:
                 if pinned_gate is not None and gate.entry.identity.resource_id != pinned_gate.entry.identity.resource_id:
@@ -3474,6 +3477,7 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
                     rejected = evaluated.excluded[0]
                     if fallback_evaluation is None:
                         fallback_evaluation = rejected
+                        fallback_gate = gate
                     stage = ("capacity" if rejected.exclusion_stage == "capacity" else
                              "policy" if rejected.exclusion_stage in ("policy_blackout", "reservation") else None)
                     if stage is not None:
@@ -3487,14 +3491,17 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
                             ))
             if candidates:
                 candidates.sort(key=lambda item: item[0])
-                selected_entries.append(candidates[0][2])
+                chosen = candidates[0]
+                selected_entries.append(chosen[2])
                 eligible_gates[key] = [item[1] for item in candidates]
-                scoped_evaluations.append(evaluations_by_resource[candidates[0][1].entry.identity.resource_id])
+                scoped_evaluations.append(evaluations_by_resource[chosen[1].entry.identity.resource_id])
+                selector_sources.add((chosen[1].entry.identity.resource_id, chosen[2].identity))
             elif fallback is not None:
                 selected_entries.append(fallback)
-                if fallback_evaluation is None:
+                if fallback_evaluation is None or fallback_gate is None:
                     raise RouteContractValidationError("resource evaluation omitted its candidate")
                 scoped_evaluations.append(fallback_evaluation)
+                selector_sources.add((fallback_gate.entry.identity.resource_id, fallback.identity))
         narrowed = ModelCatalog(None, None, tuple(selected_entries))
         selection = assemble_evaluations(
             catalog=narrowed, requirement=requirement, policy=request.policy,
@@ -3505,6 +3512,12 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
     else:
         narrowed = _narrowed_catalog(request, routable_keys, gates)
         selection = _run_selection(request, narrowed, requirement, profile_id)
+        selector_sources.update(
+            (gate.entry.identity.resource_id, identity)
+            for gate in gates if gate.qualified
+            for identity in gate.bound_identities
+            if _identity_key(identity) in routable_keys and relevant(gate.entry.identity, identity)
+        )
         if before_mi and not mi_participated:
             entries = {entry.identity: entry for entry in narrowed.entries}
             evaluations = (*selection.alternatives, *selection.excluded)
@@ -3554,6 +3567,8 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
                 key=lambda item: (item[0], item[1].provider, item[1].model, item[1].variant))),
             observer_gate_token_refusals=observer_gate_token_refusals,
             observer_visible_resources=observer_visible_resources,
+            observer_selector_resources=tuple(sorted(selector_sources,
+                key=lambda item: (item[0], item[1].provider, item[1].model, item[1].variant))),
             observer_output_floor_from_cap=(request.request.maximum_output_tokens is not None
                 and request.request.maximum_output_tokens == hard.minimum_output_tokens),
             observer_candidate_identities=(
