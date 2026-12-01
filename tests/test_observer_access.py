@@ -81,7 +81,7 @@ class ObserverAccessTests(ServerHarness):
         query = {"decision_id": decision_id}
         projected = {"schema_version": 1, **query, "outcome": "rejected", "model": None,
                      "reason": {"code": "no_solution"}}
-        payload = json.dumps({**projected, "mi_utilization": None}).encode()
+        payload = json.dumps({**projected, "mi_participated": False, "mi_utilization": None}).encode()
         store = self.plane.store
         with patch("scarcity_router.server_store._OBSERVER_ROUTE_LIMIT", 1):
             store.retain_observer_route(self.client_id, "rd-" + "0" * 32, b"older", equivalence=b"older")
@@ -89,6 +89,13 @@ class ObserverAccessTests(ServerHarness):
             self.assertIsNone(store.get_observer_route(cast(str, scoped["client_id"]), "rd-" + "0" * 32))
         self.assertEqual((200, {**projected, "mi_evidence": {"status": "not_used"}}),
                          self.exchange("POST", path, query, headers=headers, with_session=False)[:2])
+        for suffix, participation in (("6", {"mi_participated": True}), ("7", {})):
+            missing_id = "rd-" + suffix * 32
+            missing = {**projected, "decision_id": missing_id}
+            payload_without_proof = json.dumps({**missing, **participation, "mi_utilization": None}).encode()
+            store.retain_observer_route(self.client_id, missing_id, payload_without_proof, equivalence=payload_without_proof)
+            self.assertEqual((200, {**missing, "mi_evidence": {"status": "unverifiable"}}), self.exchange(
+                "POST", path, {"decision_id": missing_id}, headers=headers, with_session=False)[:2])
         store.retain_observer_route(self.client_id, decision_id, b"another receipt", equivalence=b"same cut")
         self.assertEqual(payload, store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
         store.retain_observer_route(self.client_id, decision_id, b"different receipt", equivalence=b"different cut")
@@ -98,7 +105,7 @@ class ObserverAccessTests(ServerHarness):
             self.assertEqual(400, self.exchange("POST", path, invalid, headers=headers, with_session=False)[0])
         self.assertEqual(401, self.exchange("GET", "/v1/models", headers=headers, with_session=False)[0])
         readable_id = "rd-" + "4" * 32
-        readable = json.dumps({**projected, "decision_id": readable_id, "mi_utilization": None}).encode()
+        readable = json.dumps({**projected, "decision_id": readable_id, "mi_participated": False, "mi_utilization": None}).encode()
         store.retain_observer_route(self.client_id, readable_id, readable, equivalence=readable)
         readable_query = {"decision_id": readable_id}
         self.assertEqual(200, self.exchange("POST", path, readable_query, headers=headers, with_session=False)[0])

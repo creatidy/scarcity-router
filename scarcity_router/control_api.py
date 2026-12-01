@@ -1323,12 +1323,13 @@ class ControlPlane:
                                                 output_floor_from_cap=decision.observer_output_floor_from_cap,
                                                 token_refusals=decision.observer_token_refusals)
             decision_id = cast(str, projection["decision_id"])
-            # The producer has already verified and retained the MI receipt.
+            # Retain use independently of whether a proof could be retained.
+            participated = decision.mi_participated
+            reference = result.get("mi_utilization") if participated else None
+            cut = decision.mi_use.cut if participated and decision.mi_use is not None else None
+            projection["mi_participated"] = participated
             # Equal projections and cuts are equivalent even across receipt IDs.
-            reference = result.get("mi_utilization")
-            cut = decision.mi_use.cut if decision.mi_use is not None else None
-            provenance = {"receipt": reference is not None, "mi_participated": decision.mi_participated,
-                          "cut": asdict(cut.reference) if cut is not None else None}
+            provenance = {"receipt": reference is not None, "cut": asdict(cut.reference) if cut is not None else None}
             equivalence = json.dumps([projection, provenance], sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
             projection["mi_utilization"] = reference
             payload = json.dumps(projection, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
@@ -1367,9 +1368,12 @@ class ControlPlane:
             if payload is None:
                 raise ControlHTTPError.not_found("route decision unavailable")
             result = cast(dict[str, object], json.loads(payload))
-            reference = result.pop("mi_utilization")
-            if reference is None:
+            participated = result.pop("mi_participated", None)
+            reference = result.pop("mi_utilization", None)
+            if participated is False:
                 result["mi_evidence"] = {"status": "not_used"}
+            elif participated is not True or reference is None:
+                result["mi_evidence"] = {"status": "unverifiable"}
             else:
                 with self._observer_proof_lock:
                     if observer_id in self._observer_proofs or len(self._observer_proofs) >= 2:

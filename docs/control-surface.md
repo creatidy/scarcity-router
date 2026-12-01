@@ -187,8 +187,9 @@ rerouting, provider queries or inference occurs on lookup.
 the publication supplied a tighter limit checked against a candidate's requested
 token minimum or excluded a relevant candidate at an MI admission gate.
 Only then is `publication` returned (`format_version`,
-`payload_schema`, `sha256`). `not_used` indicates neither occurred;
-`unverifiable` indicates missing or invalid evidence.
+`payload_schema`, `sha256`). `not_used` reflects the recorded decision and
+does not require a proof slot. `unverifiable` indicates that use was not
+recorded or that the evidence needed to prove it is missing or invalid.
 Changing the active publication does not relabel past decisions.
 Receipt verification allows one concurrent proof per observer and two in total.
 If busy, lookup returns `503` (`observer_proof_busy`) without a verification claim.

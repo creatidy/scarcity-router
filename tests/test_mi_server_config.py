@@ -154,7 +154,7 @@ class MIServerConfigTests(unittest.TestCase):
             try:
                 cut = result.mi_use.cut
                 server = MIServer(fixture.consumer(fixture.public()), cut.reference, store, hashlib.sha256(cut.data).hexdigest())
-                self.assertEqual({"status": "not_used"}, verify_route_publication(store, result.decision_id, server.retain(result.mi_use)))
+                self.assertEqual({"status": "unverifiable"}, verify_route_publication(store, result.decision_id, server.retain(result.mi_use)))
             finally:
                 store.close()
 
@@ -483,6 +483,7 @@ class OllamaMIHTTPTests(ServerHarness):
                               "required_value": "258", "actual_value": "256"}, cast(dict[str, object], diagnostic)["reason"])
             unrelated, other_route = route(993, "observer-unbound-model")
             self.assertIsNotNone(other_route["execution"])
+            self.assertIsNotNone(other_route["mi_utilization"])
             status, unbound = lookup(unrelated, observer["api_key"])
             self.assertEqual(200, status, unbound)
             self.assertEqual({"status": "not_used"}, cast(dict[str, object], unbound)["mi_evidence"])
@@ -516,16 +517,20 @@ class OllamaMIHTTPTests(ServerHarness):
                     status, result = lookup(accepted, observer["api_key"])
                     self.assertEqual(503, status, result)
                     self.assertEqual("observer_proof_busy", cast(dict[str, str], cast(dict[str, object], result)["error"])["code"])
+                    self.assertEqual((200, unbound), lookup(unrelated, observer["api_key"]))
                     verifier.assert_not_called()
         for value in (None, b"tampered cut"):
             with mock.patch.object(self.plane.store, "get_retained_mi_cut", return_value=value):
                 status, result = lookup(rejected, observer["api_key"])
                 self.assertEqual(200, status)
                 self.assertEqual({"status": "unverifiable"}, cast(dict[str, object], result)["mi_evidence"])
+                self.assertEqual((200, unbound), lookup(unrelated, observer["api_key"]))
         with mock.patch.object(self.plane.store, "get_mi_receipt", return_value=None):
             status, result = lookup(accepted, observer["api_key"])
             self.assertEqual(200, status)
             self.assertEqual({"status": "unverifiable"}, cast(dict[str, object], result)["mi_evidence"])
+            self.assertEqual((200, unbound), lookup(unrelated, observer["api_key"]))
+        self.assertEqual({"status": "unverifiable"}, verify_route_publication(self.plane.store, unrelated, other_route["mi_utilization"]))
         self.assertEqual({"status": "unverifiable"}, verify_route_publication(self.plane.store, accepted, no["mi_utilization"]))
         self.plane.service_revoke_client_key(observer["client_id"])
         self.assertEqual(401, lookup(accepted, observer["api_key"])[0])

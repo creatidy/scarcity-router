@@ -218,12 +218,8 @@ def verify_route_publication(store: ServerStore, decision_id: str, reference: ob
                 if not isinstance(document, dict):
                     return {"status": "unverifiable"}
                 context = cast(dict[str, object], document)
-                participation = context.get("route_mi_participated")
-                if context.get("operation") != "route" or type(participation) is not bool:
-                    return {"status": "unverifiable"}
-                if not participation:
-                    return {"status": "not_used"}
-                if use.cut is not None:
+                if (context.get("operation") == "route" and context.get("route_mi_participated") is True
+                        and use.cut is not None):
                     return {"status": "verified", "publication": asdict(use.cut.reference)}
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError, ServerStoreError):
         pass
