@@ -8,6 +8,7 @@ import hashlib
 import json
 import tempfile
 import unittest
+from collections.abc import Mapping
 from dataclasses import asdict, replace
 from decimal import Decimal
 from pathlib import Path
@@ -21,7 +22,7 @@ from scarcity_router.gateway_openai import parse_chat_completion_request
 from scarcity_router.mi_server_config import MIServer, load_mi_server_config, verify_route_publication
 from scarcity_router.mi_consumer import canonical, ollama_context_reference
 from scarcity_router.resource_state import ExecutionCapabilities, RegistrySnapshot, ResourceHealth, ResourceIdentity, ResourceRegistryEntry, ResourceStateSnapshot
-from scarcity_router.routing_core import ClientAuthorization, ClientRoutingProfile, PinnedTarget, RequestBinding, RouteRequest, admit_pinned_target, route_request
+from scarcity_router.routing_core import ClientAuthorization, ClientRoutingProfile, PinnedTarget, RequestBinding, RouteDecision, RouteRequest, admit_pinned_target, route_request
 from scarcity_router.selection_types import CapabilityMinima, HardConstraints, TaskProfileCatalog, TaskProfileDefinition, TaskRequirement
 from scarcity_router.server_config import ServerConfiguration
 from scarcity_router.selector import canonical_instant, neutral_selector_policy
@@ -472,6 +473,8 @@ class OllamaMIHTTPTests(ServerHarness):
             return status, response
 
         original = reload(992)
+        _ = self.plane.service_add_provider({"provider_id": "replacement-ollama", "adapter_id": "ollama",
+                                              "base_url": "http://127.0.0.1:11435"})
         before_grant, _ = route(991)
         status, issued = self.admin_post("/control/clients", {
             "role": "observer", "label": "scoped lookup", "observe_route_client_id": self.client_id,
@@ -711,18 +714,39 @@ class OllamaMIHTTPTests(ServerHarness):
             self.assertEqual({"code": "no_eligible_target"}, cast(dict[str, object], restricted_pin)["reason"])
             application.client_authorizations = grants
 
-            _ = self.plane.service_add_provider({"provider_id": "replacement-ollama", "adapter_id": "ollama",
-                                                  "base_url": "http://127.0.0.1:11435"})
-            self.plane.service_remove_resource(resource_id)
-            alias_resource_added = False
-            _ = self.plane.service_add_resource({"endpoint_id": "replacement-ollama", "registration": {
-                "identity": {"resource_id": resource_id, "provider": "ollama", "model": "synthetic-model",
-                             "channel": "server_direct_http", "entitlement": "local_ungated"},
-                "freshness_ttl_seconds": 300,
-                "capabilities": {"tool_calls": True, "streaming": True, "context_limit_tokens": 992,
-                                 "output_limit_tokens": 256, "output_limit_control": True},
-            }})
-            alias_resource_added = True
+            original_retain = ControlPlane.retain_observer_route
+            replaced_before_retain = False
+
+            def replace_before_retain(
+                control: ControlPlane, source_client: str, result: Mapping[str, object],
+                decision: RouteDecision, resource_generation: int | None,
+            ) -> None:
+                nonlocal replaced_before_retain
+                if not replaced_before_retain:
+                    replaced_before_retain = True
+                    control.service_remove_resource(resource_id)
+                    _ = control.service_add_resource({"endpoint_id": "replacement-ollama", "registration": {
+                        "identity": {"resource_id": resource_id, "provider": "ollama", "model": "synthetic-model",
+                                     "channel": "server_direct_http", "entitlement": "local_ungated"},
+                        "freshness_ttl_seconds": 300,
+                        "capabilities": {"tool_calls": True, "streaming": True, "context_limit_tokens": 1024,
+                                         "output_limit_tokens": 256, "output_limit_control": True},
+                    }})
+                original_retain(control, source_client, result, decision, resource_generation)
+
+            with mock.patch.object(ControlPlane, "retain_observer_route", replace_before_retain):
+                status, stale_route, _ = self.exchange("POST", "/v1/route", {
+                    "schema_version": 1, "model": alias_id, "requirement": {
+                        "task_level": "L0", "capability_minima": {},
+                        "hard_constraints": {"minimum_input_context_tokens": 993},
+                    }, "binding": {},
+            }, headers={"Authorization": f"Bearer {self.client_key}"}, with_session=False)
+            self.assertEqual(200, status, stale_route)
+            stale_document = cast(dict[str, object], stale_route)
+            stale_route_info = cast(dict[str, object], stale_document["route"])
+            stale_id = cast(str, stale_route_info["decision_id"])
+            self.assertTrue(replaced_before_retain)
+            self.assertEqual(404, lookup(stale_id, observer["api_key"])[0])
             self.assertEqual(404, lookup(cast(str, alias_decision), observer["api_key"])[0])
         finally:
             if previous_profiles is not None and previous_aliases is not None:

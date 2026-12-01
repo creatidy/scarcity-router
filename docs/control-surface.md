@@ -200,9 +200,13 @@ Changing the active publication does not relabel past decisions.
 Receipt verification allows one concurrent proof per observer and two in total.
 If busy, lookup returns `503` (`observer_proof_busy`) without a verification claim.
 
-Store migration 7 starts an empty index; there is no backfill. Router captures
-completed `/v1/route` decisions only while at least one active observer grant
-names the client. A later grant for that client can read still-retained records.
+Store migration 7 introduced the empty index and migration 8 adds resource-incarnation
+guards; there is no backfill. Router captures completed `/v1/route` decisions only
+while at least one active observer grant names the client. A later grant for that
+client can read still-retained records. If resource configuration changes while a
+route is running, its observer record is conservatively not retained. Removing or
+materially rebinding a source resource invalidates decision records tied to its
+previous incarnation.
 The index holds up to 1,024 decisions across opted-in clients, at most 4 KiB per
 record, evicting the oldest by insertion order. Retention is best effort; a
 missing, evicted, ambiguous, or out-of-scope ID returns the same `404`. Invalid

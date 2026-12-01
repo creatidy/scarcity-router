@@ -63,7 +63,7 @@ from typing import Callable, cast
 
 from .gateway_validation import v_safe_id, v_str
 
-STORE_SCHEMA_VERSION = 7
+STORE_SCHEMA_VERSION = 8
 
 STORE_FILE_NAME = "server-state.sqlite3"
 DATA_DIR_NAME = "scarcity-router"
@@ -251,6 +251,13 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             "ALTER TABLE client_keys ADD COLUMN observe_route_client_id TEXT REFERENCES client_keys(client_id)",
             "CREATE INDEX route_observer_grants ON client_keys(observe_route_client_id) WHERE revoked_at IS NULL AND role = 'observer'",
             "CREATE TABLE observer_route_decisions (sequence INTEGER PRIMARY KEY, client_id TEXT NOT NULL, decision_id TEXT NOT NULL, payload BLOB, digest TEXT, equivalence TEXT, UNIQUE(client_id, decision_id))",
+        ),
+    ),
+    (
+        8,
+        (
+            "CREATE TABLE observer_resource_epoch (id INTEGER PRIMARY KEY CHECK (id = 1), generation INTEGER NOT NULL CHECK (generation >= 0))",
+            "INSERT INTO observer_resource_epoch(id, generation) VALUES (1, 0)",
         ),
     ),
 )
@@ -1692,7 +1699,10 @@ class ServerStore:
             )
         return {cast(str, row["client_id"]): cast(str, row["key_hash"]) for row in rows}
 
-    def retain_observer_route(self, client_id: str, decision_id: str, payload: bytes, *, equivalence: bytes) -> None:
+    def retain_observer_route(
+        self, client_id: str, decision_id: str, payload: bytes, *, equivalence: bytes,
+        resource_ids: tuple[str, ...] = (), resource_generation: int | None = None,
+    ) -> None:
         """Keep a bounded index of safe projections, only for opted-in clients."""
         if len(payload) > _OBSERVER_ROUTE_BYTES:
             return
@@ -1704,6 +1714,18 @@ class ServerStore:
                 return
             try:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
+                if resource_ids and resource_generation is None:
+                    _ = self._connection.execute("ROLLBACK")
+                    return
+                for resource_id in resource_ids:
+                    _ = v_safe_id(resource_id, "store.resource_id")
+                if resource_ids:
+                    epoch = _fetch_row(self._connection,
+                        "SELECT generation FROM observer_resource_epoch WHERE id = 1")
+                    current_generation = cast(int, epoch["generation"]) if epoch is not None else -1
+                    if type(resource_generation) is not int or current_generation != resource_generation:
+                        _ = self._connection.execute("ROLLBACK")
+                        return
                 # If an identical ID has conflicting provenance, it is ambiguous.
                 # Keep a tombstone until normal eviction rather than relabel it.
                 _ = self._connection.execute(
@@ -1725,11 +1747,14 @@ class ServerStore:
                 raise
 
     def invalidate_observer_routes_for_resource(self, resource_id: str) -> None:
-        """Tombstone refusal projections whose disclosed candidate used this resource."""
+        """Tombstone retained decisions whose exact candidate used this resource."""
         _ = v_safe_id(resource_id, "store.resource_id")
         with self._lock:
             try:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
+                _ = self._connection.execute(
+                    "UPDATE observer_resource_epoch SET generation = generation + 1 WHERE id = 1"
+                )
                 rows = _fetch_rows(self._connection,
                     "SELECT sequence, payload FROM observer_route_decisions WHERE payload IS NOT NULL")
                 for row in rows:
@@ -1759,6 +1784,32 @@ class ServerStore:
                 if self._connection.in_transaction:
                     _ = self._connection.execute("ROLLBACK")
                 raise
+
+    def capture_observer_resource_generation(self, source_client_id: str) -> int | None:
+        """Capture the resource-configuration epoch for one observer-enabled route."""
+        _ = v_safe_id(source_client_id, "store.client_id")
+        with self._lock:
+            try:
+                _ = self._connection.execute("BEGIN IMMEDIATE")
+                grant = _fetch_row(self._connection,
+                    "SELECT 1 FROM client_keys WHERE observe_route_client_id = ? "
+                    + "AND revoked_at IS NULL AND role = 'observer' LIMIT 1",
+                    (source_client_id,),
+                )
+                if grant is None:
+                    _ = self._connection.execute("COMMIT")
+                    return None
+                row = _fetch_row(self._connection,
+                    "SELECT generation FROM observer_resource_epoch WHERE id = 1")
+                if row is None:
+                    raise ServerStoreError("observer resource epoch was not initialized")
+                generation = cast(int, row["generation"])
+                _ = self._connection.execute("COMMIT")
+            except BaseException:
+                if self._connection.in_transaction:
+                    _ = self._connection.execute("ROLLBACK")
+                raise
+        return generation
 
     @staticmethod
     def _observer_route_digest(client_id: str, decision_id: str, payload: bytes) -> str:

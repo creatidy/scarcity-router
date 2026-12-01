@@ -592,6 +592,19 @@ class ControlPlane:
             raise RuntimeError("control plane has no application")
         return application
 
+    @_state_locked
+    def current_application_with_observer_resource_epoch(
+        self, client_id: str,
+    ) -> tuple[GatewayApplication, int | None]:
+        application = self._application
+        if application is None:  # pragma: no cover - construction invariant
+            raise RuntimeError("control plane has no application")
+        try:
+            generation = self._store.capture_observer_resource_generation(client_id)
+        except (sqlite3.Error, ServerStoreError):
+            generation = None
+        return application, generation
+
     def activate_startup_mi(self, mi_server: MIServer) -> None:
         """Install the committed MI server before either listener serves requests."""
         self._mi_server = mi_server
@@ -667,7 +680,15 @@ class ControlPlane:
             if source is None or source.worker_id != inventory.worker_id or source.kind != source_inventory.kind:
                 raise ValueError("source inventory no longer belongs to this worker")
         self._source_registry.sync_configuration(self._config.sources)
+        prior_registrations = {registration.identity.resource_id: registration
+                               for registration in self._source_registry.derived_registrations()}
         _ = self._source_registry.apply_inventory(inventory)
+        current_registrations = {registration.identity.resource_id: registration
+                                 for registration in self._source_registry.derived_registrations()}
+        changed_derived = {resource_id for resource_id in (prior_registrations.keys() | current_registrations.keys())
+                           if prior_registrations.get(resource_id) != current_registrations.get(resource_id)}
+        for resource_id in sorted(changed_derived):
+            self._store.invalidate_observer_routes_for_resource(resource_id)
         # Daybreak finding 3 (second half): an inventory that is NOT
         # authenticated contradicts every observation this source's
         # resources still hold — a previously-healthy snapshot must not
@@ -676,12 +697,17 @@ class ControlPlane:
         if inventory_sources := {
             s.source_id for s in inventory.sources if s.auth_state != "authenticated"
         }:
-            for resource_id in [
+            retired_resource_ids = {
                 rid
                 for rid in self._observations
                 if rid.partition(":")[0] in inventory_sources
-            ]:
+            }
+            retired_resource_ids.update(
+                rid for rid in prior_registrations if rid.partition(":")[0] in inventory_sources
+            )
+            for resource_id in sorted(retired_resource_ids):
                 _ = self._observations.pop(resource_id, None)
+                self._store.invalidate_observer_routes_for_resource(resource_id)
         self._rebuild_application()
 
     def apply_worker_report(self, report: WorkerStateReport) -> None:
@@ -1316,7 +1342,10 @@ class ControlPlane:
             raise ControlHTTPError.unauthenticated("invalid API key")
         return client_id
 
-    def retain_observer_route(self, client_id: str, result: Mapping[str, object], decision: RouteDecision) -> None:
+    def retain_observer_route(
+        self, client_id: str, result: Mapping[str, object], decision: RouteDecision,
+        resource_generation: int | None,
+    ) -> None:
         """Index completed HTTP route decisions without changing the route response."""
         try:
             projection = project_route_decision(result["route"], gate_exclusions=decision.observer_gate_exclusions,
@@ -1336,12 +1365,22 @@ class ControlPlane:
             reference = result.get("mi_utilization") if participated else None
             cut = decision.mi_use.cut if participated and decision.mi_use is not None else None
             projection["mi_participated"] = participated
+            if decision.target is not None:
+                projection["_visibility_resource_ids"] = [decision.target.resource.resource_id]
+            source_ids = projection.get("_visibility_resource_ids")
+            if not isinstance(source_ids, list):
+                return
+            source_items = cast(list[object], source_ids)
+            if not all(isinstance(item, str) for item in source_items):
+                return
+            resource_ids = tuple(item for item in source_items if isinstance(item, str))
             # Equal projections and cuts are equivalent even across receipt IDs.
             provenance = {"receipt": reference is not None, "cut": asdict(cut.reference) if cut is not None else None}
             equivalence = json.dumps([projection, provenance], sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
             projection["mi_utilization"] = reference
             payload = json.dumps(projection, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-            self._store.retain_observer_route(client_id, decision_id, payload, equivalence=equivalence)
+            self._store.retain_observer_route(client_id, decision_id, payload, equivalence=equivalence,
+                                              resource_ids=resource_ids, resource_generation=resource_generation)
         except (ValueError, KeyError, IndexError, sqlite3.Error):
             # An optional diagnostic index cannot change the routing outcome.
             return
@@ -2988,6 +3027,10 @@ class ControlPlane:
             if (current := config.source_by_id(previous.source_id)) is None
             or current.worker_id != previous.worker_id or current.kind != previous.kind
         }
+        changed_source_incarnations = {
+            previous.source_id for previous in self._config.sources
+            if config.source_by_id(previous.source_id) != previous
+        }
         changed_resources = {
             previous.registration.identity.resource_id for previous in self._config.resources
             if (current := config.resource_by_id(previous.registration.identity.resource_id)) is None
@@ -3007,6 +3050,12 @@ class ControlPlane:
         }
         for resource_id in sorted(resource_incarnations):
             self._store.invalidate_observer_routes_for_resource(resource_id)
+        if changed_source_incarnations:
+            for registration in self._source_registry.derived_registrations():
+                resource_id = registration.identity.resource_id
+                if (is_source_resource_id(resource_id)
+                        and resource_id.partition(":")[0] in changed_source_incarnations):
+                    self._store.invalidate_observer_routes_for_resource(resource_id)
         for resource_id in tuple(self._observations):
             if resource_id in changed_resources or (
                 is_source_resource_id(resource_id) and resource_id.partition(":")[0] in changed_sources

@@ -112,6 +112,79 @@ class ObserverAccessTests(ServerHarness):
         self.plane.service_revoke_client_key(self.client_id)
         self.assertEqual(404, self.exchange("POST", path, readable_query, headers=headers, with_session=False)[0])
 
+    def test_inflight_route_cannot_retain_after_resource_replacement(self) -> None:
+        store = self.plane.store
+        resource_id = "generation-test-resource"
+        self.assertIsNone(store.capture_observer_resource_generation(self.client_id))
+        scoped = self.plane.service_issue_client_key({
+            "label": "generation scoped", "role": "observer", "observe_route_client_id": self.client_id,
+        })
+        decision_id = "rd-" + "d" * 32
+        payload = json.dumps({"schema_version": 1, "decision_id": decision_id, "outcome": "rejected",
+            "model": {"provider": "ollama", "model": "synthetic-model", "variant": "unconfigured"},
+            "reason": {"code": "context_limit_insufficient"}, "mi_participated": False,
+            "mi_utilization": None, "_visibility_resource_ids": [resource_id]}).encode()
+
+        in_flight = store.capture_observer_resource_generation(self.client_id)
+        assert in_flight is not None
+        store.invalidate_observer_routes_for_resource(resource_id)
+        store.retain_observer_route(self.client_id, decision_id, payload, equivalence=payload,
+            resource_ids=(resource_id,), resource_generation=in_flight)
+        self.assertIsNone(store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
+
+        replacement = store.capture_observer_resource_generation(self.client_id)
+        assert replacement is not None
+        store.retain_observer_route(self.client_id, decision_id, payload, equivalence=payload,
+            resource_ids=(resource_id,), resource_generation=replacement)
+        self.assertIsNotNone(store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
+        store.invalidate_observer_routes_for_resource(resource_id)
+        self.assertIsNone(store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
+
+    def test_retired_source_refusal_stays_unavailable_after_same_id_readoption(self) -> None:
+        from scarcity_router.model_inventory import source_resource_id
+
+        source = SourceConfig("owned", "codex_subscription", "Synthetic", "worker-1")
+        report = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
+            source_id="owned", adapter_id="codex:owned", kind="codex_subscription",
+            observed_at="2026-09-16T12:00:00.000Z", auth_state="authenticated",
+            runtime_name="codex", runtime_version="1",
+            models=(DiscoveredModel("restricted-model", ("high",)),),
+        ),))
+        resource_id = source_resource_id("owned", "restricted-model", "high")
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(ServerConfiguration(sources=(source,)))  # pyright: ignore[reportPrivateUsage]
+            self.plane._apply_source_inventory(report)  # pyright: ignore[reportPrivateUsage]
+            self.plane.service_set_source_model_policy("owned", {"allowed_models": ["restricted-model"]})
+            self.plane._apply_source_inventory(report)  # pyright: ignore[reportPrivateUsage]
+        self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+        scoped = self.plane.service_issue_client_key({
+            "label": "source refusal", "role": "observer", "observe_route_client_id": self.client_id,
+        })
+        store = self.plane.store
+        decision_id = "rd-" + "e" * 32
+        payload = json.dumps({"schema_version": 1, "decision_id": decision_id, "outcome": "rejected",
+            "model": {"provider": "openai", "model": "restricted-model", "variant": "high"},
+            "reason": {"code": "hard_constraint_failed"}, "mi_participated": False,
+            "mi_utilization": None, "_visibility_resource_ids": [resource_id]}).encode()
+        generation = store.capture_observer_resource_generation(self.client_id)
+        assert generation is not None
+        store.retain_observer_route(self.client_id, decision_id, payload, equivalence=payload,
+            resource_ids=(resource_id,), resource_generation=generation)
+        self.assertIsNotNone(store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
+
+        retired = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
+            source_id="owned", adapter_id="codex:owned", kind="codex_subscription",
+            observed_at="2026-09-16T12:01:00.000Z", auth_state="authenticated",
+            runtime_name="codex", runtime_version="1", models=(),
+        ),))
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            for _ in range(3):
+                self.plane._apply_source_inventory(retired)  # pyright: ignore[reportPrivateUsage]
+            self.assertFalse(self.plane.current_application().registry.is_registered(resource_id))
+            self.plane._apply_source_inventory(report)  # pyright: ignore[reportPrivateUsage]
+        self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+        self.assertIsNone(store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
+
     def test_roles_are_hash_only_isolated_and_individually_revocable(self) -> None:
         records = {record.client_id: record for record in self.plane.store.list_client_keys()}
         self.assertEqual("observer", records[self.observer_id].role)
