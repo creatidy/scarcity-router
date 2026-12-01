@@ -38,8 +38,11 @@ def is_route_decision_id(value: object) -> bool:
 def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, ModelIdentity], ...] = (),
                            candidate_identities: frozenset[ModelIdentity] | None = None,
                            mi_blocked: frozenset[ModelIdentity] | None = None,
+                           mi_blocked_resources: tuple[tuple[str, ModelIdentity], ...] = (),
                            identity_refusals: tuple[tuple[str, ModelIdentity, str, str], ...] = (),
                            gate_token_refusals: tuple[tuple[str, ModelIdentity, str, str, int, int], ...] = (),
+                           visible_resources: tuple[tuple[str, ModelIdentity], ...] = (),
+                           include_provenance: bool = False,
                            output_floor_from_cap: bool = False,
                            token_refusals: tuple[tuple[str, str, str, int, int], ...] = ()) -> dict[str, object]:
     """Project from the originating client's authorization-filtered route."""
@@ -50,6 +53,15 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
     target = document["target"]
     model: object = None
     reason: dict[str, object] = {"code": "selected"}
+    visibility_resource_ids: set[str] = set()
+
+    def projected_response() -> dict[str, object]:
+        response = {"schema_version": 1, "decision_id": decision_id,
+                    "outcome": "selected" if target is not None else "rejected", "model": model, "reason": reason}
+        if include_provenance:
+            response["_visibility_resource_ids"] = sorted(visibility_resource_ids)
+        return response
+
     if target is not None:
         model = _fields(_object(target)["model"], ("provider", "model", "variant"))
     else:
@@ -81,11 +93,13 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
             code = next((candidate for candidate in (
                 "pin_target_not_found", "pin_model_not_found", "pinned_request_failed", "no_eligible_target"
             ) if candidate in codes), "no_solution")
-            return {"schema_version": 1, "decision_id": decision_id, "outcome": "rejected",
-                    "model": None, "reason": {"code": code}}
+            model, reason = None, {"code": code}
+            return projected_response()
         if candidates:
             candidate = candidates[0]
             model = _fields(candidate["identity"], ("provider", "model", "variant"))
+            visibility_resource_ids.update(resource_id for resource_id, identity in visible_resources
+                                           if identity.to_dict() == model)
             reason = {"code": _list(candidate["reason_codes"])[0], "stage": candidate["exclusion_stage"]}
             failures = _list(candidate.get("hard_constraint_failures", []))
             if failures:
@@ -113,14 +127,31 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
             if len(identity_refusals) == 1:
                 _resource_id, identity, stage, code = identity_refusals[0]
                 model, reason = identity.to_dict(), {"code": code, "stage": stage}
-            elif len(gate_token_candidates) == 1:
-                identity, code, constraint, required, actual = next(iter(gate_token_candidates))
+                visibility_resource_ids.add(_resource_id)
+            elif gate_token_candidates:
+                per_resource: dict[str, set[tuple[ModelIdentity, str, str, int, int]]] = {}
+                for resource_id, identity, code, constraint, required, actual in gate_token_refusals:
+                    per_resource.setdefault(resource_id, set()).add((identity, code, constraint, required, actual))
+                chosen: dict[str, tuple[ModelIdentity, str, str, int, int]] = {}
+                priority = {"minimum_input_context_tokens": 0, "maximum_output_tokens": 1,
+                            "minimum_output_tokens": 2}
+                for resource_id, checks in per_resource.items():
+                    if checks:
+                        chosen[resource_id] = min(checks, key=lambda check: priority.get(check[2], 3))
+                diagnoses = set(chosen.values())
+                if len(diagnoses) != 1:
+                    return projected_response()
+                identity, code, constraint, required, actual = next(iter(diagnoses))
                 model = identity.to_dict()
                 reason = {"code": code, "stage": "compatibility", "constraint": constraint,
                           "reason": "insufficient", "required_value": str(required), "actual_value": str(actual)}
+                visibility_resource_ids.update(resource_id for resource_id, diagnosis in chosen.items()
+                                               if diagnosis == (identity, code, constraint, required, actual))
             elif mi_blocked is not None and len(mi_blocked) == 1:
                 model = next(iter(mi_blocked)).to_dict()
                 reason = {"code": "resource_blocked", "stage": "authorization"}
+                visibility_resource_ids.update(resource_id for resource_id, identity in mi_blocked_resources
+                                               if identity in mi_blocked)
             elif gate_exclusions:
                 # Only use exclusions the route matched to the requested model
                 # and the public projection independently confirmed visible.
@@ -135,20 +166,21 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
                         required == previous[1] and constraint == "maximum_output_tokens"
                     ):
                         refusals[key] = (constraint, required, actual)
-                matches = {(identity, stage, code, refusals.get((resource_id, code)) if stage == "compatibility" else None)
+                matches = {(resource_id, identity, stage, code,
+                            refusals.get((resource_id, code)) if stage == "compatibility" else None)
                            for resource_id, identity in gate_exclusions for exclusion in exclusions
                            if exclusion.get("resource_id") == resource_id and exclusion.get("provider") == identity.provider
                            and exclusion.get("model") == identity.model
                            for stage, code in [(cast(str, exclusion["stage"]), cast(str, _list(exclusion["reason_codes"])[0]))]}
                 if len(matches) == 1:
-                    identity, stage, code, numbers = next(iter(matches))
+                    resource_id, identity, stage, code, numbers = next(iter(matches))
                     model, reason = identity.to_dict(), {"code": code, "stage": stage}
+                    visibility_resource_ids.add(resource_id)
                     if numbers is not None:
                         constraint, required, actual = numbers
                         reason.update({"constraint": constraint, "reason": "insufficient",
                                        "required_value": str(required), "actual_value": str(actual)})
-    return {"schema_version": 1, "decision_id": decision_id,
-            "outcome": "selected" if target is not None else "rejected", "model": model, "reason": reason}
+    return projected_response()
 
 
 def _object(value: object) -> dict[str, object]:

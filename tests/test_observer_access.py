@@ -416,6 +416,18 @@ class ObserverDecisionProjectionTests(TestCase):
         self.assertIsNone(projected["model"])
         self.assertEqual({"code": "no_eligible_target"}, projected["reason"])
 
+    def test_conflicting_resource_limits_for_one_identity_remain_generic(self) -> None:
+        identity = ModelIdentity("ollama", "one", "unconfigured")
+        route: dict[str, object] = {"decision_id": "rd-" + "b" * 32, "target": None,
+            "reason_codes": ["no_eligible_target"],
+            "selection": {"closest_candidates": [], "excluded": []}, "target_exclusions": []}
+        projected = project_route_decision(route, gate_token_refusals=(
+            ("resource-a", identity, "context_limit_insufficient", "minimum_input_context_tokens", 993, 992),
+            ("resource-b", identity, "context_limit_insufficient", "minimum_input_context_tokens", 993, 900),
+        ))
+        self.assertIsNone(projected["model"])
+        self.assertEqual({"code": "no_eligible_target"}, projected["reason"])
+
     def test_required_variant_gate_refusal_precedes_ineligible_sibling(self) -> None:
         required = ModelIdentity("openai", "example", "medium")
         sibling = ModelIdentity("openai", "example", "high")

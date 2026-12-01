@@ -1322,15 +1322,14 @@ class ControlPlane:
             projection = project_route_decision(result["route"], gate_exclusions=decision.observer_gate_exclusions,
                                                 candidate_identities=decision.observer_candidate_identities,
                                                 mi_blocked=decision.observer_mi_blocked,
+                                                mi_blocked_resources=decision.observer_mi_blocked_resources,
                                                 identity_refusals=decision.observer_identity_refusals,
                                                 gate_token_refusals=decision.observer_gate_token_refusals,
+                                                visible_resources=decision.observer_visible_resources,
+                                                include_provenance=True,
                                                 output_floor_from_cap=decision.observer_output_floor_from_cap,
                                                 token_refusals=decision.observer_token_refusals)
             decision_id = cast(str, projection["decision_id"])
-            projection["_visibility_resource_ids"] = sorted({
-                resource_id for resource_id, identity in decision.observer_visible_resources
-                if identity.to_dict() == projection["model"]
-            }) if isinstance(projection["model"], dict) else []
             # Retain use independently of whether a proof could be retained.
             participated = decision.mi_participated
             reference = result.get("mi_utilization") if participated else None

@@ -185,6 +185,9 @@ Only input and output token checks expose required and actual values, as
 decimal strings when retained. The response has no
 execution pin, source IDs, raw receipts, prompts or completions. No listing,
 rerouting, provider queries or inference occurs on lookup.
+If one resource fails multiple checks, input-context refusal is reported
+before output-cap or output-floor refusal; conflicting resource-level values
+remain generic.
 
 `mi_evidence.status` is `verified` only when the retained utilization proves
 the publication supplied a tighter limit checked against a candidate's requested

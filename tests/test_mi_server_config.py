@@ -644,6 +644,24 @@ class OllamaMIHTTPTests(ServerHarness):
             self.assertEqual({"code": "output_limit_insufficient", "stage": "compatibility",
                               "constraint": "maximum_output_tokens", "reason": "insufficient",
                               "required_value": "258", "actual_value": "256"}, capped_refusal["reason"])
+            application.profiles = TaskProfileCatalog((TaskProfileDefinition(profile_id, TaskRequirement(
+                "L0", CapabilityMinima(), hard_constraints=HardConstraints(minimum_input_context_tokens=993),
+            )),))
+            status, combined_route, _ = self.exchange("POST", "/v1/route", {
+                "schema_version": 1, "model": alias_id, "requirement": {
+                    "task_level": "L0", "capability_minima": {}, "hard_constraints": {},
+                }, "binding": {"maximum_output_tokens": 258},
+            }, headers={"Authorization": f"Bearer {self.client_key}"}, with_session=False)
+            self.assertEqual(200, status, combined_route)
+            combined_envelope = cast(dict[str, object], combined_route)
+            self.assertIsNone(combined_envelope["execution"])
+            combined_decision = cast(dict[str, object], combined_envelope["route"])["decision_id"]
+            status, combined_projection = lookup(cast(str, combined_decision), observer["api_key"])
+            self.assertEqual(200, status, combined_projection)
+            self.assertEqual({"code": "context_limit_insufficient", "stage": "compatibility",
+                              "constraint": "minimum_input_context_tokens", "reason": "insufficient",
+                              "required_value": "993", "actual_value": "992"},
+                             cast(dict[str, object], combined_projection)["reason"])
             restricted_grants = dict(grants)
             restricted_grants[self.client_id] = ClientAuthorization(allowed_providers=("ollama",),
                 blocked_resource_ids=(resource_id, "matching", "observer-unbound"))
@@ -658,6 +676,37 @@ class OllamaMIHTTPTests(ServerHarness):
             self.assertEqual(200, status, restricted_capped)
             self.assertIsNone(cast(dict[str, object], restricted_capped)["model"])
             self.assertEqual({"code": "no_eligible_target"}, cast(dict[str, object], restricted_capped)["reason"])
+            status, restricted_combined = lookup(cast(str, combined_decision), observer["api_key"])
+            self.assertEqual(200, status, restricted_combined)
+            self.assertIsNone(cast(dict[str, object], restricted_combined)["model"])
+
+            pin_grants = dict(grants)
+            pin_grants[self.client_id] = ClientAuthorization(allowed_providers=("ollama",),
+                blocked_resource_ids=("observer-unbound",))
+            application.client_authorizations = pin_grants
+            pinned_model = f"sr-pin:{resource_id}/ollama/synthetic-model/unconfigured"
+            status, pinned_route, _ = self.exchange("POST", "/v1/route", {
+                "schema_version": 1, "model": pinned_model, "requirement": {
+                    "task_level": "L0", "capability_minima": {},
+                    "hard_constraints": {"minimum_input_context_tokens": 993},
+                }, "binding": {},
+            }, headers={"Authorization": f"Bearer {self.client_key}"}, with_session=False)
+            self.assertEqual(200, status, pinned_route)
+            pinned_envelope = cast(dict[str, object], pinned_route)
+            self.assertIsNone(pinned_envelope["execution"])
+            pinned_decision = cast(dict[str, object], pinned_envelope["route"])["decision_id"]
+            status, pinned_projection = lookup(cast(str, pinned_decision), observer["api_key"])
+            self.assertEqual(200, status, pinned_projection)
+            self.assertEqual({"provider": "ollama", "model": "synthetic-model", "variant": "unconfigured"},
+                             cast(dict[str, object], pinned_projection)["model"])
+            pin_restricted = dict(pin_grants)
+            pin_restricted[self.client_id] = ClientAuthorization(allowed_providers=("ollama",),
+                blocked_resource_ids=(resource_id, "observer-unbound"))
+            application.client_authorizations = pin_restricted
+            status, restricted_pin = lookup(cast(str, pinned_decision), observer["api_key"])
+            self.assertEqual(200, status, restricted_pin)
+            self.assertIsNone(cast(dict[str, object], restricted_pin)["model"])
+            self.assertEqual({"code": "no_eligible_target"}, cast(dict[str, object], restricted_pin)["reason"])
             application.client_authorizations = grants
         finally:
             if previous_profiles is not None and previous_aliases is not None:

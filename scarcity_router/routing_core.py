@@ -2276,6 +2276,7 @@ class RouteDecision:
     observer_token_refusals: tuple[tuple[str, str, str, int, int], ...] = field(default=(), compare=False, repr=False)
     observer_candidate_identities: frozenset[ModelIdentity] | None = field(default=None, compare=False, repr=False)
     observer_mi_blocked: frozenset[ModelIdentity] = field(default=frozenset(), compare=False, repr=False)
+    observer_mi_blocked_resources: tuple[tuple[str, ModelIdentity], ...] = field(default=(), compare=False, repr=False)
     observer_output_floor_from_cap: bool = field(default=False, compare=False, repr=False)
     observer_identity_refusals: tuple[tuple[str, ModelIdentity, str, str], ...] = field(default=(), compare=False, repr=False)
     observer_gate_token_refusals: tuple[tuple[str, ModelIdentity, str, str, int, int], ...] = field(default=(), compare=False, repr=False)
@@ -3268,6 +3269,7 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
 
     mi_exclusions: set[tuple[str, ModelIdentity]] = set()
     mi_blocked: set[ModelIdentity] = set()
+    mi_blocked_resources: set[tuple[str, ModelIdentity]] = set()
     identity_refusals: set[tuple[str, ModelIdentity, str, str]] = set()
 
     def matches_required_identity(identity: ModelIdentity) -> bool:
@@ -3293,6 +3295,7 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
         # Called only after this resource passed the originating client's authorization gate.
         if blocked:
             mi_blocked.update(matching)
+            mi_blocked_resources.update((resource.resource_id, identity) for identity in matching)
         mi_participated = bool(mi_exclusions)
 
     def observe_identity_refusal(resource: ResourceIdentity, identity: ModelIdentity, reason: str, feature: str | None) -> None:
@@ -3527,7 +3530,7 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
     observer_visible_resources = tuple(sorted(
         ({(gate.entry.identity.resource_id, identity)
           for gate in gates if gate.stage != "authorization"
-          for identity in gate.bound_identities}
+          for identity in gate.bound_identities if relevant(gate.entry.identity, identity)}
          | mi_exclusions
          | {(resource_id, identity) for resource_id, identity, _stage, _code in identity_refusals}
          | {(resource_id, identity) for resource_id, identity, _code, _constraint, _required, _actual
@@ -3547,6 +3550,8 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
             pinned=has_pin,
         ), mi_participated=mi_participated, observer_mi_blocked=frozenset(mi_blocked),
             observer_identity_refusals=tuple(identity_refusals),
+            observer_mi_blocked_resources=tuple(sorted(mi_blocked_resources,
+                key=lambda item: (item[0], item[1].provider, item[1].model, item[1].variant))),
             observer_gate_token_refusals=observer_gate_token_refusals,
             observer_visible_resources=observer_visible_resources,
             observer_output_floor_from_cap=(request.request.maximum_output_tokens is not None
