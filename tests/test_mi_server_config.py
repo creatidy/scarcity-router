@@ -483,8 +483,7 @@ class OllamaMIHTTPTests(ServerHarness):
         self.assertIsNotNone(no_demand_result["mi_utilization"])
         status, no_demand_projection = lookup(no_demand, observer["api_key"])
         self.assertEqual(200, status, no_demand_projection)
-        self.assertEqual({"status": "verified", "publication": asdict(original)},
-                         cast(dict[str, object], no_demand_projection)["mi_evidence"])
+        self.assertEqual({"status": "not_used"}, cast(dict[str, object], no_demand_projection)["mi_evidence"])
         other_client = self.plane.service_issue_client_key({"label": "other inference"})
         other = self.plane.service_issue_client_key({"label": "other scope", "role": "observer",
                                                     "observe_route_client_id": other_client["client_id"]})
@@ -554,7 +553,7 @@ class OllamaMIHTTPTests(ServerHarness):
                     status, saturated_not_used = lookup(unrelated, observer["api_key"])
                     self.assertEqual((200, unbound), (status, saturated_not_used))
                     status, saturated_used = lookup(no_demand, observer["api_key"])
-                    self.assertEqual(503, status, saturated_used)
+                    self.assertEqual((200, no_demand_projection), (status, saturated_used))
                     verifier.assert_not_called()
         for value in (None, b"tampered cut"):
             with mock.patch.object(self.plane.store, "get_retained_mi_cut", return_value=value):
@@ -562,12 +561,15 @@ class OllamaMIHTTPTests(ServerHarness):
                 self.assertEqual(200, status)
                 self.assertEqual({"status": "unverifiable"}, cast(dict[str, object], result)["mi_evidence"])
                 self.assertEqual((200, unbound), lookup(unrelated, observer["api_key"]))
-                self.assertEqual({"status": "unverifiable"}, cast(dict[str, object], lookup(no_demand, observer["api_key"])[1])["mi_evidence"])
+                self.assertEqual({"status": "not_used"},
+                                 cast(dict[str, object], lookup(no_demand, observer["api_key"])[1])["mi_evidence"])
         with mock.patch.object(self.plane.store, "get_mi_receipt", return_value=None):
             status, result = lookup(accepted, observer["api_key"])
             self.assertEqual(200, status)
             self.assertEqual({"status": "unverifiable"}, cast(dict[str, object], result)["mi_evidence"])
             self.assertEqual((200, unbound), lookup(unrelated, observer["api_key"]))
+            self.assertEqual({"status": "not_used"},
+                cast(dict[str, object], lookup(no_demand, observer["api_key"])[1])["mi_evidence"])
         self.assertEqual({"status": "unverifiable"}, verify_route_publication(self.plane.store, unrelated, other_route["mi_utilization"]))
         self.assertEqual({"status": "unverifiable"}, verify_route_publication(self.plane.store, accepted, no["mi_utilization"]))
 
@@ -708,6 +710,20 @@ class OllamaMIHTTPTests(ServerHarness):
             self.assertIsNone(cast(dict[str, object], restricted_pin)["model"])
             self.assertEqual({"code": "no_eligible_target"}, cast(dict[str, object], restricted_pin)["reason"])
             application.client_authorizations = grants
+
+            _ = self.plane.service_add_provider({"provider_id": "replacement-ollama", "adapter_id": "ollama",
+                                                  "base_url": "http://127.0.0.1:11435"})
+            self.plane.service_remove_resource(resource_id)
+            alias_resource_added = False
+            _ = self.plane.service_add_resource({"endpoint_id": "replacement-ollama", "registration": {
+                "identity": {"resource_id": resource_id, "provider": "ollama", "model": "synthetic-model",
+                             "channel": "server_direct_http", "entitlement": "local_ungated"},
+                "freshness_ttl_seconds": 300,
+                "capabilities": {"tool_calls": True, "streaming": True, "context_limit_tokens": 992,
+                                 "output_limit_tokens": 256, "output_limit_control": True},
+            }})
+            alias_resource_added = True
+            self.assertEqual(404, lookup(cast(str, alias_decision), observer["api_key"])[0])
         finally:
             if previous_profiles is not None and previous_aliases is not None:
                 application.profiles, application.aliases = previous_profiles, previous_aliases

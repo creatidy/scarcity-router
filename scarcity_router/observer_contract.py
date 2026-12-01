@@ -183,21 +183,21 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
                         reason.update({"constraint": constraint, "reason": "insufficient",
                                        "required_value": str(required), "actual_value": str(actual)})
     if target is None and include_provenance and model is not None:
-        candidate_key = _model_key(model)
-        for exclusion_value in _list(document.get("target_exclusions", [])):
-            exclusion = _object(exclusion_value)
-            exclusion_key = _model_key(exclusion)
-            exclusion_matches = (exclusion_key == candidate_key if exclusion_key is not None else
-                                 candidate_key is not None
-                                 and exclusion.get("provider") == candidate_key[0]
-                                 and exclusion.get("model") == candidate_key[1])
-            if not exclusion_matches or exclusion.get("resource_id") in visibility_resource_ids:
+        exclusions = [_object(item) for item in _list(document.get("target_exclusions", []))]
+        for resource_id, identity in gate_exclusions:
+            if identity.to_dict() != model or resource_id in visibility_resource_ids:
                 continue
-            stage = exclusion.get("stage")
-            codes = _list(exclusion.get("reason_codes", []))
-            if stage != reason.get("stage") or reason.get("code") not in codes:
-                model, reason = None, {"code": "no_eligible_target"}
-                visibility_resource_ids.clear()
+            for exclusion in exclusions:
+                if (exclusion.get("resource_id") == resource_id
+                        and exclusion.get("provider") == identity.provider
+                        and exclusion.get("model") == identity.model):
+                    stage = exclusion.get("stage")
+                    codes = _list(exclusion.get("reason_codes", []))
+                    if stage != reason.get("stage") or reason.get("code") not in codes:
+                        model, reason = None, {"code": "no_eligible_target"}
+                        visibility_resource_ids.clear()
+                        break
+            if model is None:
                 break
     return projected_response()
 

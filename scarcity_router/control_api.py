@@ -2985,19 +2985,16 @@ class ControlPlane:
         )
         changed_sources = {
             previous.source_id for previous in self._config.sources
-            if (current := config.source_by_id(previous.source_id)) is None
-            or current.worker_id != previous.worker_id or current.kind != previous.kind
+            if config.source_by_id(previous.source_id) != previous
         }
         changed_resources = {
             previous.registration.identity.resource_id for previous in self._config.resources
-            if (current := config.resource_by_id(previous.registration.identity.resource_id)) is None
-            or not current.enabled or current.worker_id != previous.worker_id
-            or current.registration.identity != previous.registration.identity
-            or current.endpoint_id != previous.endpoint_id
-            or current.local_adapter_id != previous.local_adapter_id
+            if config.resource_by_id(previous.registration.identity.resource_id) != previous
             or (previous.endpoint_id is not None and
                 self._config.provider_by_id(previous.endpoint_id) != config.provider_by_id(previous.endpoint_id))
         }
+        for resource_id in sorted(changed_resources):
+            self._store.invalidate_observer_routes_for_resource(resource_id)
         for resource_id in tuple(self._observations):
             if resource_id in changed_resources or (
                 is_source_resource_id(resource_id) and resource_id.partition(":")[0] in changed_sources

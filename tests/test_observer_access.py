@@ -372,6 +372,28 @@ class ObserverAccessTests(ServerHarness):
 
 
 class ObserverDecisionProjectionTests(TestCase):
+    def test_alias_considers_authorized_gate_failures_but_exact_pin_excludes_siblings(self) -> None:
+        pinned = ModelIdentity("ollama", "pinned-model", "unconfigured")
+        alternative = ModelIdentity("ollama", "alternative-model", "unconfigured")
+        route: dict[str, object] = {"decision_id": "rd-" + "c" * 32, "target": None,
+            "reason_codes": ["no_eligible_target"],
+            "selection": {"closest_candidates": [], "excluded": []},
+            "target_exclusions": [{"resource_id": "alternative-resource", "provider": alternative.provider,
+                "model": alternative.model, "variant": alternative.variant, "stage": "availability",
+                "reason_codes": ["resource_unavailable"]}]}
+        token_refusal = (("token-resource", pinned, "context_limit_insufficient",
+                          "minimum_input_context_tokens", 993, 992),)
+        alias = project_route_decision(route, gate_token_refusals=token_refusal,
+            gate_exclusions=(("alternative-resource", alternative),))
+        self.assertIsNone(alias["model"])
+        self.assertEqual({"code": "no_eligible_target"}, alias["reason"])
+
+        exact_pin = project_route_decision(route, gate_token_refusals=token_refusal)
+        self.assertEqual(pinned.to_dict(), exact_pin["model"])
+        self.assertEqual({"code": "context_limit_insufficient", "stage": "compatibility",
+            "constraint": "minimum_input_context_tokens", "reason": "insufficient",
+            "required_value": "993", "actual_value": "992"}, exact_pin["reason"])
+
     def test_distinct_selector_and_gate_candidates_remain_generic(self) -> None:
         first = ModelIdentity("ollama", "one", "unconfigured")
         second = ModelIdentity("ollama", "two", "unconfigured")

@@ -3250,9 +3250,8 @@ def route_request(request: RouteRequest) -> RouteDecision:
         effective_request, baseline, context = _mi_inputs(request)
         decision = _route_request(effective_request, mi_baseline=baseline, before_mi_request=request)
         ollama_mi_applied = _ollama_mi_applied(effective_request, decision.target)
-        mi_participated = decision.mi_participated or ollama_mi_applied
-        context["route_mi_participated"] = mi_participated
-        return replace(decision, ollama_mi_applied=ollama_mi_applied, mi_participated=mi_participated,
+        context["route_mi_participated"] = decision.mi_participated
+        return replace(decision, ollama_mi_applied=ollama_mi_applied,
                        mi_use=bind_use(decision.to_dict(), request.mi_admission.captured, at=request.evaluated_at, context=canonical(context)))
     return _route_request(request)
 
@@ -3574,16 +3573,15 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
             observer_candidate_identities=(
             frozenset(entry.identity for entry in request.catalog.entries if matches_required_identity(entry.identity))
             if has_required_identity else None
-        ), observer_token_refusals=tuple(
-            (gate.entry.identity.resource_id, code, constraint, required, actual)
-            for gate in gates for code, constraint, required, actual in gate.token_refusals
-        ), observer_gate_exclusions=(*effort_exclusions, *(
-            (gate.entry.identity.resource_id, identity)
-            for gate in gates if not gate.qualified
-            for identity in gate.bound_identities
-            if (pin is not None or pin_model is not None or has_required_identity) and relevant(gate.entry.identity, identity)
-            and (gate.stage in ("availability", "compatibility") or (gate.entry.identity.resource_id, identity) in mi_exclusions)
-        )))
+         ), observer_token_refusals=tuple(
+             (gate.entry.identity.resource_id, code, constraint, required, actual)
+             for gate in gates for code, constraint, required, actual in gate.token_refusals
+         ), observer_gate_exclusions=(*effort_exclusions, *(
+             (gate.entry.identity.resource_id, identity)
+             for gate in gates if not gate.qualified
+             for identity in gate.bound_identities
+             if gate.stage != "authorization" and relevant(gate.entry.identity, identity)
+         )))
 
     selected_identity = selection.selected.identity
     selected_gates = (

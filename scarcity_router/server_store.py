@@ -1724,6 +1724,42 @@ class ServerStore:
                     _ = self._connection.execute("ROLLBACK")
                 raise
 
+    def invalidate_observer_routes_for_resource(self, resource_id: str) -> None:
+        """Tombstone refusal projections whose disclosed candidate used this resource."""
+        _ = v_safe_id(resource_id, "store.resource_id")
+        with self._lock:
+            try:
+                _ = self._connection.execute("BEGIN IMMEDIATE")
+                rows = _fetch_rows(self._connection,
+                    "SELECT sequence, payload FROM observer_route_decisions WHERE payload IS NOT NULL")
+                for row in rows:
+                    payload = cast(object, row["payload"])
+                    if not isinstance(payload, bytes):
+                        continue
+                    try:
+                        document = cast(dict[str, object], json.loads(payload))
+                    except (ValueError, TypeError, RecursionError):
+                        continue
+                    if type(document) is not dict:
+                        continue
+                    source_ids = document.get("_visibility_resource_ids")
+                    legacy_candidate = ("_visibility_resource_ids" not in document
+                                        and document.get("outcome") == "rejected"
+                                        and document.get("model") is not None)
+                    matching_source = (isinstance(source_ids, list)
+                        and any(isinstance(item, str) and item == resource_id for item in cast(list[object], source_ids)))
+                    if legacy_candidate or matching_source:
+                        _ = self._connection.execute(
+                            "UPDATE observer_route_decisions SET payload = NULL, digest = NULL, equivalence = NULL "
+                            + "WHERE sequence = ?",
+                            (row["sequence"],),
+                        )
+                _ = self._connection.execute("COMMIT")
+            except BaseException:
+                if self._connection.in_transaction:
+                    _ = self._connection.execute("ROLLBACK")
+                raise
+
     @staticmethod
     def _observer_route_digest(client_id: str, decision_id: str, payload: bytes) -> str:
         return hashlib.sha256(client_id.encode() + b"\0" + decision_id.encode() + b"\0" + payload).hexdigest()
