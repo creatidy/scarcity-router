@@ -317,13 +317,31 @@ that cannot receive a fresh review within that bound.
 
 Each review is fresh, user-visible, read-only and covers the complete PR at exact
 frozen HEAD/base. Serialize dependent phases; no pushes/edits during review.
-Every HEAD/base change invalidates approval. Only exact APPROVE with empty findings,
-clean checkout, successful required validation and fresh canonical currentness
-yields READY_TO_MERGE. Standalone delivery stops there; only explicit `/loop`
-continues through merge, integrated acceptance, closure and SELECT. Genuine owner
-decisions stop the whole loop with STOP_AND_ASK; remaining actionable findings
-at the bound yield STOP_REVISE. Infrastructure failures require diagnosed bounded
-technical recovery before BLOCKED, with failed/COMMENT ordinals preserved.
+Reviewers fetch the complete compact diff once, track changed-path/hunk coverage and do
+not repeat a successful read of the same ref/path without a new material question or
+a truncated result. Per reviewer session, use a 60-minute or 60 read-only source/Git/
+Forgejo-call ceiling, whichever comes first. The orchestrator schedules one deadline
+wakeup; at expiry it checks once and stops a still-busy reviewer. Do not chain short
+polls, automatically restart or silently substitute. A stopped/failed session with
+no valid JSON is `NO_RESULT`, consumes its ordinal and is not approval or a code finding.
+
+Every HEAD/base change invalidates approval. `REQUEST_CHANGES` requires a concrete
+violation of a binding requirement or a material risk in a supported scenario; each
+blocking finding identifies the requirement/behavior, trigger, evidence, practical
+consequence and smallest sufficient remediation. P0/P1 security and data-integrity
+defects remain blocking; severity alone is not dispositive for P2. `findings` contains
+blockers only. Optional suggestions are a separate nonbinding list; the author verifies
+findings against code/acceptance, groups shared causes and chooses the smallest fix.
+Suggestions are not auto-implemented and do not require another review. `COMMENT` is
+for a completed review with an exact material uncertainty/limitation, not an optional
+missing check. Only exact APPROVE with empty blocking findings and material limitations,
+complete mandatory coverage, clean checkout, successful required validation and fresh
+canonical currentness yields READY_TO_MERGE. Standalone delivery stops there; only an
+explicit `/loop` continues through merge, integrated acceptance, closure and SELECT.
+Genuine owner decisions stop the whole loop with STOP_AND_ASK; remaining actionable findings at the
+bound yield STOP_REVISE; an exhausted/final `NO_RESULT` yields BLOCKED. Infrastructure
+failures require diagnosed bounded technical recovery before BLOCKED, with
+failed/COMMENT/NO_RESULT ordinals preserved.
 Authorized `/loop` and `/finish-pr` use native Kilo session management for ordinary
 review creation and result collection. If that native session/result capability itself
 is unsupported after bounded recovery, report the exact pending gate. Do not require
@@ -342,7 +360,7 @@ for a human decision.
 path, recovery, upgrade/model-change, unnecessary technical IDs, automatic
 configuration discovery, actionable errors, necessary security friction,
 repeated manual work, understandable state). A material UX regression is
-`CHANGES_REQUESTED` even when the implementation is technically correct — see
+`REQUEST_CHANGES` even when the implementation is technically correct — see
 [`docs/llm-operating-policy.md`](docs/llm-operating-policy.md).
 
 The detailed operating policy is

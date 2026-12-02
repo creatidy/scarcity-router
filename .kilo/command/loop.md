@@ -239,6 +239,14 @@ native session/result capability itself fails, apply bounded technical recovery 
 report only the exact unresolved gate. No hidden launcher, generated owner script or
 alternative runner is permitted.
 
+Each session is bounded to 60 minutes or 60 read-only source/Git/Forgejo calls, whichever
+comes first. State both limits and the no-repeat rule in the initial reviewer prompt.
+The primary schedules one deadline wakeup at dispatch, accepts an earlier terminal
+result and cancels that wakeup, or checks once at expiry and stops a still-busy reviewer.
+Do not chain short busy polls, prompt repeatedly for progress, or silently start a replacement.
+A stopped/failed session without final JSON is `NO_RESULT`, consumes its ordinal and
+never supplies approval or a code finding.
+
 Default maximum 10 includes initial/COMMENT/invalidated/retry attempts. Only verified
 finite canonical owner exceptions apply; unintegrated D-069A grants none. Keep
 minimal actual ordinals/outcomes/refs canonically; no local directory or progress
@@ -249,13 +257,21 @@ The completed #212/PR #213 history remains under D-077 and the current notice ab
 it supplies no pending review or transferable exception. Preserve actual outcomes,
 not obsolete handoff instructions or agent transcriptions as owner source.
 
-Review the complete actual changes plus useful context, not unrelated unchanged
-bodies. Require exact refs, authentic independent identity/scope/source/context,
-material findings/limitations and UX assessment. HEAD/base change invalidates
-approval. Serialize phases; no source edits/switches during an active review.
-Diagnose genuine findings/uncertainty/infrastructure separately, remediate within
-accepted scope/budget and start the next authorized fresh reviewer session natively.
-Preserve failed/COMMENT history; at the bound actionable defects yield STOP_REVISE.
+Review the complete actual changes once plus useful context, not unrelated unchanged
+bodies. Track changed-path/hunk coverage and do not repeat successful reads of the same
+ref/path without a new material question or truncation. Require exact refs, authentic
+independent identity/scope/source/context, material findings/limitations and UX
+assessment. `REQUEST_CHANGES` needs a confirmed requirement violation or material risk
+in a supported scenario; each blocker names its requirement, trigger, evidence, practical
+consequence and minimal remediation. A severity label alone is not a blocker. `findings`
+contains blockers only; optional `suggestions` are separate and do not prevent an exact
+APPROVE with empty blocking findings. The author validates and groups findings before
+the smallest fix; suggestions are not applied automatically. `COMMENT` is a completed
+review with a material unresolved assessment gap, not an optional missing check. HEAD/
+base change invalidates approval. Serialize phases; no source edits/switches during an
+active review. Preserve every failed/COMMENT/NO_RESULT ordinal. At the count bound,
+actionable defects yield STOP_REVISE; a final no-result session yields BLOCKED. Do not
+start another reviewer without remaining canonical review authority.
 
 ## Security Review
 
@@ -295,8 +311,9 @@ invalidates continuation; stop with evidence rather than merge. Otherwise
 re-fetch canonical PR metadata and current canonical develop through normal Git;
 verify approved HEAD/base exactly match current remote and local frozen objects,
 and ordinary correctness/security acceptance covers those same exact objects.
-Require empty findings, clean checkout, successful required full-gate evidence for
-the actual CI checkout/explicit merge tree, open/unmerged PR and target develop.
+Require empty blocking findings, clean checkout, successful required full-gate evidence
+for the actual CI checkout/explicit merge tree, open/unmerged PR and target develop.
+Separate nonblocking suggestions do not prevent an otherwise exact APPROVE.
 Verify all required CI steps and HEAD/base currentness; a badge alone is insufficient.
 A changed HEAD/base invalidates APPROVE: return to FINISH with
 the SAME counter (or terminate at the bound); never merge stale approval.

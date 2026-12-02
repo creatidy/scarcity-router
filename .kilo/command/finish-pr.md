@@ -32,40 +32,56 @@ management; it does not self-review or invoke hidden inference.
 4. If independent review is pending, prepare concise instructions directly: exact
    Issue/PR acceptance and legitimate owner-decision references, frozen HEAD/base/
    merge-base, complete canonical compact Git diff and changed regions with useful
-   context, validation and exact pending gate. Use actual Git objects and canonical
-   records, not duplicated source trees, receipt hierarchies or large transcripts.
-   Optional deeper source inspection is the reviewer's material judgment.
+   context, validation and exact pending gate. Supply changed paths once; do not
+   repeat scope/history or duplicate source excerpts. Use actual Git objects and
+   canonical records, not duplicated source trees, receipt hierarchies or large
+   transcripts. Optional deeper source inspection is the reviewer's material judgment.
 5. Start a fresh separate, user-visible ordinary Kilo reviewer session through the
    native Agent Manager using the existing primary `.kilo/agents/pr-reviewer.md` role.
-   This is authorized workflow orchestration, not a hidden model
-   launcher. Do not require the owner to start the session. Use the existing checkout
-   when safe; a separate worktree/checkout is not an independence requirement. The
-   implementation agent freezes the exact source until review completes. Never use
-   scripts/subprocesses, batch model CLI, HTTP inference, Task/subagent, background
-   model jobs or generated wrappers. No persistent `.review-evidence-*` folders or
-   renamed equivalent are created or required.
-6. Give the reviewer only task/scope, acceptance, exact PR/HEAD/base/merge-base refs,
-   relevant contracts and source access instructions. Do not pass implementation
-   conversation/history, reasoning, private deliberations, prior desired conclusions,
-   credentials or a preferred verdict. Collect the final result through native Kilo
-   session communication or exact-session retrieval; do not ask the owner to copy or
-   relay prompts/results. If that native capability itself is unsupported, recover
-   within the technical budget and name the exact remaining gate; do not skip review.
+   This is authorized workflow orchestration, not a hidden model launcher. Do not
+   require the owner to start the session. Use the existing checkout when safe; a
+   separate worktree/checkout is not an independence requirement. The implementation
+   agent freezes the exact source until review completes. Never use scripts/subprocesses,
+   batch model CLI, HTTP inference, Task/subagent, background model jobs or generated
+   wrappers. No persistent `.review-evidence-*` folders or renamed equivalent are
+   created or required.
+   Send only task/scope, acceptance, exact PR/HEAD/base/merge-base refs, relevant
+   contracts and source access instructions as the initial prompt. Do not pass
+   implementation conversation/history, reasoning, private deliberations, prior desired
+   conclusions, credentials or a preferred verdict.
+   The review session has a 60-minute/60 read-only source/Git/Forgejo-call ceiling,
+   whichever comes first. State both limits and the no-repeat rule in the initial
+   reviewer prompt. Immediately schedule one deadline wakeup for that session.
+   If a native final result arrives earlier, cancel that wakeup. At the deadline inspect
+   status once; if there is no valid final JSON, stop a still-busy reviewer and record
+   `NO_RESULT`. Do not chain short busy polls, prompt repeatedly for progress, or
+   silently start a replacement.
+6. Collect the final result through native Kilo session communication or exact-session
+   retrieval; do not ask the owner to copy or relay prompts/results. If that native
+   capability itself is unsupported, recover within the technical budget and name the
+   exact remaining gate; do not skip review.
 7. Record actual invocation ordinal, selected model/harness, native session reference
    when available, exact reviewed refs, verdict, material findings/limitations and
    explicit UX assessment minimally in canonical records. Reserve only an imminent
    authorized review or required owner handoff; a pending reservation is not execution.
    Approval needs authentic independent scope/identity, complete actual changes,
-   source integrity, no unauthorized access/context and no unresolved blocking
-   finding. Exit0, labels, self-report or tests alone are not approval. Any HEAD/base
-   change invalidates approval; do not edit source during an active review.
-8. COMMENT/REQUEST_CHANGES consume an actual attempt. Distinguish substantive
-   defects, uncertainty and infrastructure failure; do not manufacture blockers
-   from optional unread unchanged lines or style preferences. Remediate only when
-   authorized and a subsequent independent gate can still be satisfied, or when
-   the owner explicitly grants remediation-only/combined acceptance. No automatic
-   model fallback, review retry or ceiling extension. At the bound report STOP_REVISE
-   for actionable defects; report genuine external/decision blockers honestly.
+   source integrity, no unauthorized access/context and no unresolved blocking finding
+   or material limitation. `findings` contains blockers only; optional `suggestions` are
+   separate and do not block APPROVE or require another review. Exit0, labels,
+   self-report or tests alone are not approval. Any HEAD/base change invalidates
+   approval; do not edit source during an active review.
+8. Validate each reviewer finding against binding acceptance and frozen code before
+   changing source. Group findings by common cause, fix the smallest sufficient issue,
+   and do not auto-implement suggestions. If disagreeing, record concise source/
+   requirement evidence. `REQUEST_CHANGES` is for concrete violations or material
+   supported-scenario risks whose finding names the requirement, trigger, evidence,
+   practical consequence and minimal remediation; severity alone never blocks. `COMMENT`
+   is for a completed review with an exact material uncertainty/limitation. Tool/session
+   failure with no final JSON is `NO_RESULT`, not a code finding or approval. No
+   automatic model fallback, review retry or ceiling extension. At the ordinal bound
+   report STOP_REVISE for actionable findings; report a final `NO_RESULT` as BLOCKED
+   and report exhausted technical paths or external/decision blockers honestly. No next
+   review is authorized after the effective maximum without a fresh direct owner decision.
 
 ## Security And Delivery
 
@@ -79,8 +95,9 @@ Daybreak is not a PR merge gate. Its final comprehensive frozen release-candidat
 audit is a production-release acceptance gate, not an implementation or develop
 integration prerequisite. Follow `docs/llm-operating-policy.md#final-release-candidate-audit`;
 do not invoke Daybreak or reserve routine per-PR manual-security ordinals.
-Ordinary exact correctness/security APPROVE, empty findings, validation and currentness
-yield READY_TO_MERGE, including security-critical PRs. Standalone finish never merges;
+Ordinary exact correctness/security APPROVE with empty blocking findings, validation
+and currentness yield READY_TO_MERGE, including security-critical PRs. Separate
+nonblocking suggestions do not prevent readiness. Standalone finish never merges;
 only an explicit applicable `/loop` can later merge/close after all acceptance gates.
 No further routine owner confirmation is required inside that authorized loop.
 

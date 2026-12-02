@@ -343,6 +343,29 @@ class WorkflowContractTests(unittest.TestCase):
             with self.subTest(requirement=requirement):
                 self.assertIn(requirement, reviewer)
 
+    def test_review_verdict_suggestions_and_session_budget_are_consistent(self) -> None:
+        reviewer = text(".kilo/agents/pr-reviewer.md")
+        finish = text(".kilo/command/finish-pr.md")
+        review = text(".kilo/command/review-pr.md")
+        loop = text(".kilo/command/loop.md")
+        recovery = text(".kilo/rules/35-technical-recovery.md")
+        policy = text("docs/llm-operating-policy.md")
+        for document in (reviewer, finish, review, loop, recovery, policy):
+            with self.subTest(document=document[:80]):
+                self.assertIn("suggestions", document)
+                self.assertIn("NO_RESULT", document)
+                self.assertIn("review", document.lower())
+        self.assertIn("Block for consequences, not labels", reviewer)
+        self.assertIn("a P2 label alone does not", reviewer)
+        self.assertIn("Use `findings` only for blockers", reviewer)
+        self.assertIn("60 minutes or 60 read-only", reviewer)
+        self.assertIn("one deadline wakeup", finish)
+        self.assertIn("stop a still-busy reviewer", finish)
+        self.assertIn("do not chain short", finish.lower())
+        self.assertIn("The author verifies findings against code and acceptance", policy)
+        self.assertIn("do not re-fetch identical sources", policy)
+        self.assertIn("NO_RESULT", text("docs/decisions.md"))
+
     def test_final_command_inventory(self) -> None:
         self.assertEqual(
             sorted(path.name for path in (ROOT / ".kilo/command").iterdir()),
@@ -494,7 +517,7 @@ class WorkflowContractTests(unittest.TestCase):
             "Only this explicit `/loop` authority permits merging",
             "re-fetch canonical PR metadata and current canonical develop",
             "approved HEAD/base exactly match current remote and local frozen objects",
-            "empty findings, clean checkout, successful required full-gate evidence for the actual CI checkout/explicit merge tree, open/unmerged PR and target develop",
+            "empty blocking findings, clean checkout, successful required full-gate evidence for the actual CI checkout/explicit merge tree, open/unmerged PR and target develop",
             "Verify all required CI steps and HEAD/base currentness; a badge alone is insufficient",
             "return to FINISH with the SAME counter",
             "Recheck selected issue authority/acceptance/gates/labels",
