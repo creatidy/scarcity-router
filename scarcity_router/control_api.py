@@ -711,26 +711,35 @@ class ControlPlane:
                                if resource_id in prior_registrations else None)
                            != (_source_registration_incarnation(current_registrations[resource_id])
                                if resource_id in current_registrations else None)}
-        # A healthy-but-unverified source such as ZCode is not an auth loss.
-        inventory_sources = {
+        unauthenticated_sources = {
+            source.source_id for source in inventory.sources
+            if source.auth_state != "authenticated"
+        }
+        # ZCode's honest unverified state does not revoke unchanged route
+        # history, but it must not carry forward an older health observation.
+        history_invalidated_sources = {
             source.source_id for source in inventory.sources
             if source.auth_state != "authenticated" and not (
                 source.kind in AUTH_UNPROBEABLE_KINDS and source.auth_state == "unverified"
             )
         }
         invalidated = set(changed_derived)
-        if inventory_sources:
-            retired_resource_ids = {
+        if unauthenticated_sources:
+            observation_ids = {
                 rid
                 for rid in self._observations
-                if rid.partition(":")[0] in inventory_sources
+                if rid.partition(":")[0] in unauthenticated_sources
             }
-            retired_resource_ids.update(
-                rid for rid in prior_registrations if rid.partition(":")[0] in inventory_sources
-            )
-            for resource_id in sorted(retired_resource_ids):
+            for resource_id in sorted(observation_ids):
                 _ = self._observations.pop(resource_id, None)
-            invalidated.update(retired_resource_ids)
+            invalidated.update(
+                rid for rid in observation_ids
+                if rid.partition(":")[0] in history_invalidated_sources
+            )
+            invalidated.update(
+                rid for rid in prior_registrations
+                if rid.partition(":")[0] in history_invalidated_sources
+            )
         if invalidated:
             if pending_observer_invalidations is None:
                 self._store.invalidate_observer_routes_for_resources(tuple(sorted(invalidated)))
@@ -3132,56 +3141,75 @@ class ControlPlane:
         _ = build_compatibility_cells(
             config, provider_secret_reader=self._store.get_provider_secret
         )
-        if config != self._config:
-            _ = self._store.advance_observer_resource_epoch()
+        previous_config = self._config
         changed_sources = {
-            previous.source_id for previous in self._config.sources
+            previous.source_id for previous in previous_config.sources
             if (current := config.source_by_id(previous.source_id)) is None
             or current.worker_id != previous.worker_id or current.kind != previous.kind
         }
         changed_source_incarnations = {
-            previous.source_id for previous in self._config.sources
+            previous.source_id for previous in previous_config.sources
             if config.source_by_id(previous.source_id) != previous
         }
         changed_resources = {
-            previous.registration.identity.resource_id for previous in self._config.resources
+            previous.registration.identity.resource_id for previous in previous_config.resources
             if (current := config.resource_by_id(previous.registration.identity.resource_id)) is None
             or not current.enabled or current.worker_id != previous.worker_id
             or current.registration.identity != previous.registration.identity
             or current.endpoint_id != previous.endpoint_id
             or current.local_adapter_id != previous.local_adapter_id
             or (previous.endpoint_id is not None and
-                self._config.provider_by_id(previous.endpoint_id) != config.provider_by_id(previous.endpoint_id))
+                previous_config.provider_by_id(previous.endpoint_id) != config.provider_by_id(previous.endpoint_id))
         }
-        previous_resources = {item.registration.identity.resource_id: item for item in self._config.resources}
+        previous_resources = {item.registration.identity.resource_id: item for item in previous_config.resources}
         current_resources = {item.registration.identity.resource_id: item for item in config.resources}
         resource_ids = previous_resources.keys() | current_resources.keys()
         resource_incarnations = {resource_id for resource_id in resource_ids
             if previous_resources.get(resource_id) != current_resources.get(resource_id)}
         resource_incarnations.update(
-            previous.registration.identity.resource_id for previous in self._config.resources
+            previous.registration.identity.resource_id for previous in previous_config.resources
             if previous.endpoint_id is not None
-            and self._config.provider_by_id(previous.endpoint_id) != config.provider_by_id(previous.endpoint_id)
+            and previous_config.provider_by_id(previous.endpoint_id) != config.provider_by_id(previous.endpoint_id)
         )
-        for resource_id in sorted(resource_incarnations):
-            self._store.invalidate_observer_routes_for_resource(resource_id)
+        observer_resource_ids = set(resource_incarnations)
         if changed_source_incarnations:
             for registration in self._source_registry.derived_registrations():
                 resource_id = registration.identity.resource_id
                 if (is_source_resource_id(resource_id)
                         and resource_id.partition(":")[0] in changed_source_incarnations):
-                    self._store.invalidate_observer_routes_for_resource(resource_id)
-        for resource_id in tuple(self._observations):
-            if resource_id in changed_resources or (
-                is_source_resource_id(resource_id) and resource_id.partition(":")[0] in changed_sources
-            ):
-                _ = self._observations.pop(resource_id, None)
-        self._config = config
-        self._sink.update_retention(config.audit_retention)
-        self._rebuild_application()
-        self._store.save_configuration_document(
-            config.to_document(), at=format_utc(self._clock())
-        )
+                    observer_resource_ids.add(resource_id)
+
+        previous_source_registry = self._source_registry
+        previous_observations = self._observations
+        previous_application = self._application
+        previous_adapters = self._adapters
+        previous_generation = self._application_generation
+        self._source_registry = copy.deepcopy(previous_source_registry)
+        self._observations = dict(previous_observations)
+        try:
+            for resource_id in tuple(self._observations):
+                if resource_id in changed_resources or (
+                    is_source_resource_id(resource_id) and resource_id.partition(":")[0] in changed_sources
+                ):
+                    _ = self._observations.pop(resource_id, None)
+            self._config = config
+            self._rebuild_application()
+            self._store.save_configuration_document(
+                config.to_document(),
+                at=format_utc(self._clock()),
+                observer_resource_ids=tuple(sorted(observer_resource_ids)),
+                advance_observer_epoch=config != previous_config,
+            )
+            self._sink.update_retention(config.audit_retention)
+        except Exception:
+            self._config = previous_config
+            self._source_registry = previous_source_registry
+            self._observations = previous_observations
+            self._application = previous_application
+            self._adapters = previous_adapters
+            self._application_generation = previous_generation
+            self._sink.update_retention(previous_config.audit_retention)
+            raise
 
     def _worker_id_exists(self, worker_id: str) -> bool:
         """Whether the M05 pairing store knows this worker device."""

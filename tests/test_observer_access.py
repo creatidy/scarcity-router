@@ -305,11 +305,14 @@ class ObserverAccessTests(ServerHarness):
     def test_unchanged_unverified_zcode_inventory_preserves_refusal_history(self) -> None:
         from scarcity_router.model_inventory import source_resource_id
 
+        now = datetime.now(timezone.utc)
+        evaluation_time = canonical_instant(now)
+        self.plane._registry_clock = lambda: evaluation_time  # pyright: ignore[reportPrivateUsage]
         source = SourceConfig("zcode", "zcode_subscription", "ZCode", "worker-1",
                               allowed_models=("plan-managed",))
         inventory = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
             source_id="zcode", adapter_id="zcode:zcode", kind="zcode_subscription",
-            observed_at="2026-09-16T12:00:00.000Z", auth_state="unverified",
+            observed_at=canonical_instant(now), auth_state="unverified",
             runtime_name="zcode", runtime_version="1",
             models=(DiscoveredModel("plan-managed", ()),),
         ),))
@@ -318,6 +321,16 @@ class ObserverAccessTests(ServerHarness):
             self.plane._apply_source_inventory(inventory)  # pyright: ignore[reportPrivateUsage]
         resource_id = source_resource_id("zcode", "plan-managed")
         self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+        registry_entry = next(item for item in self.plane.current_application().registry.registry_snapshot(
+            now=evaluation_time).entries if item.identity.resource_id == resource_id)
+        healthy = ResourceStateSnapshot(schema_version=1, identity=registry_entry.identity,
+            observed_at=evaluation_time, health=ResourceHealth(status="ok"))
+        self.plane.apply_worker_report(WorkerStateReport(schema_version=1, worker_id="worker-1",
+            reported_at=evaluation_time, resources=(healthy,)))
+        observed_entry = next(item for item in self.plane.current_application().registry.registry_snapshot(
+            now=evaluation_time).entries if item.identity.resource_id == resource_id)
+        assert observed_entry.observation is not None
+        self.assertEqual("ok", observed_entry.observation.health.status)
         scoped = self.plane.service_issue_client_key({
             "label": "zcode refusal", "role": "observer", "observe_route_client_id": self.client_id,
         })
@@ -333,17 +346,77 @@ class ObserverAccessTests(ServerHarness):
             resource_ids=(resource_id,), resource_generation=generation)
         epoch = store.capture_observer_resource_generation(self.client_id)
         self.assertEqual(generation, epoch)
+        repeated = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
+            source_id="zcode", adapter_id="zcode:zcode", kind="zcode_subscription",
+            observed_at=canonical_instant(now + timedelta(seconds=5)), auth_state="unverified",
+            runtime_name="zcode", runtime_version="1",
+            models=(DiscoveredModel("plan-managed", ()),),
+        ),))
+        repeated_at = canonical_instant(now + timedelta(seconds=5))
+        empty_report = WorkerStateReport(schema_version=1, worker_id="worker-1",
+            reported_at=repeated_at, resources=())
+        self.plane._registry_clock = lambda: repeated_at  # pyright: ignore[reportPrivateUsage]
         with patch.object(self.plane, "_worker_id_exists", return_value=True):
-            repeated = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
-                source_id="zcode", adapter_id="zcode:zcode", kind="zcode_subscription",
-                observed_at="2026-09-16T12:00:05.000Z", auth_state="unverified",
-                runtime_name="zcode", runtime_version="1",
-                models=(DiscoveredModel("plan-managed", ()),),
-            ),))
-            self.plane._apply_source_inventory(repeated)  # pyright: ignore[reportPrivateUsage]
+            _ = self.plane.apply_combined_worker_report(empty_report, (repeated,))
         self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
         self.assertEqual(epoch, store.capture_observer_resource_generation(self.client_id))
         self.assertIsNotNone(store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
+        cleared_entry = next(item for item in self.plane.current_application().registry.registry_snapshot(
+            now=repeated_at).entries
+            if item.identity.resource_id == resource_id)
+        self.assertIsNone(cleared_entry.observation)
+
+    def test_config_persistence_failure_rolls_back_all_observer_invalidations(self) -> None:
+        resource_ids = ("config-one", "config-two")
+        resources = tuple(ResourceConfig(ResourceRegistration(
+            ResourceIdentity(resource_id, "local_app_adapter", "ollama", "local", "local_ungated"),
+            freshness_ttl_seconds=60,
+        )) for resource_id in resource_ids)
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(ServerConfiguration(resources=resources))  # pyright: ignore[reportPrivateUsage]
+        scoped = self.plane.service_issue_client_key({
+            "label": "atomic config observer", "role": "observer", "observe_route_client_id": self.client_id,
+        })
+        observer_id = cast(str, scoped["client_id"])
+        store = self.plane.store
+        generation = store.capture_observer_resource_generation(self.client_id)
+        assert generation is not None
+        decision_ids: list[str] = []
+        for index, resource_id in enumerate(resource_ids):
+            decision_id = "rd-" + str(index + 8) * 32
+            decision_ids.append(decision_id)
+            payload = json.dumps({"schema_version": 1, "decision_id": decision_id, "outcome": "rejected",
+                "model": {"provider": "openai", "model": f"model-{index}", "variant": "unconfigured"},
+                "reason": {"code": "no_eligible_target"}, "mi_participated": False,
+                "mi_utilization": None, "_visibility_resource_ids": [resource_id]}).encode()
+            store.retain_observer_route(self.client_id, decision_id, payload, equivalence=payload,
+                resource_ids=(resource_id,), resource_generation=generation)
+        previous_config = self.plane.configuration
+        previous_application = self.plane.current_application()
+        previous_document = store.load_configuration_document()
+        previous_epoch = store.current_observer_resource_epoch()
+        disabled = replace(previous_config, resources=tuple(replace(item, enabled=False) for item in resources))
+        original_invalidate = store._invalidate_observer_routes_in_transaction  # pyright: ignore[reportPrivateUsage]
+        calls = 0
+
+        def invalidate_then_fail(resource_set: set[str]) -> None:
+            nonlocal calls
+            calls += 1
+            original_invalidate(resource_set)
+            if len(resource_set) > 1 or calls == 2:
+                raise sqlite3.OperationalError("synthetic configuration persistence failure")
+
+        with patch.object(store, "_invalidate_observer_routes_in_transaction", side_effect=invalidate_then_fail):
+            with self.assertRaises(ServerStoreError):
+                self.plane._save_config(disabled)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(1, calls)
+        self.assertEqual(previous_config, self.plane.configuration)
+        self.assertIs(previous_application, self.plane.current_application())
+        self.assertEqual(previous_document, store.load_configuration_document())
+        self.assertEqual(previous_epoch, store.current_observer_resource_epoch())
+        for resource_id, decision_id in zip(resource_ids, decision_ids, strict=True):
+            self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+            self.assertIsNotNone(store.get_observer_route(observer_id, decision_id))
 
     def test_roles_are_hash_only_isolated_and_individually_revocable(self) -> None:
         records = {record.client_id: record for record in self.plane.store.list_client_keys()}

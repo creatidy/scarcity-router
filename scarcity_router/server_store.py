@@ -1345,9 +1345,17 @@ class ServerStore:
                     _ = self._connection.execute("ROLLBACK")
                 raise
 
-    def save_configuration_document(self, document: Mapping[str, object], at: str) -> None:
-        """Atomically replace the authoritative configuration document."""
+    def save_configuration_document(
+        self,
+        document: Mapping[str, object],
+        at: str,
+        *,
+        observer_resource_ids: tuple[str, ...] = (),
+        advance_observer_epoch: bool = False,
+    ) -> None:
+        """Atomically persist configuration and its observer invalidations."""
         encoded = json.dumps(dict(document), sort_keys=True, allow_nan=False)
+        resources = {v_safe_id(item, "store.resource_id") for item in observer_resource_ids}
         with self._lock:
             try:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
@@ -1358,12 +1366,23 @@ class ServerStore:
                     + "updated_at = excluded.updated_at",
                     (encoded, at),
                 )
+                if advance_observer_epoch:
+                    _ = self._connection.execute(
+                        "UPDATE observer_resource_epoch SET generation = generation + 1 WHERE id = 1"
+                    )
+                if resources:
+                    self._invalidate_observer_routes_in_transaction(resources)
                 _ = self._connection.execute("COMMIT")
             except sqlite3.Error as exc:
-                _ = self._connection.execute("ROLLBACK")
+                if self._connection.in_transaction:
+                    _ = self._connection.execute("ROLLBACK")
                 raise ServerStoreError(
                     f"server store configuration write failed: {exc}"
                 ) from None
+            except BaseException:
+                if self._connection.in_transaction:
+                    _ = self._connection.execute("ROLLBACK")
+                raise
 
     def configuration_updated_at(self) -> str | None:
         with self._lock:
