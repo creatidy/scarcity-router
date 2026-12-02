@@ -110,6 +110,7 @@ from .machine_api import (
 )
 from .capacity import CapacityDiagnostic, CapacitySnapshot
 from .eligibility import ExecutionEligibility
+from .execution_assurance import ExecutionAssurance
 from .execution_sources import SourceRegistry, add_configured_resources
 from .model_inventory import AUTH_UNPROBEABLE_KINDS, ModelInventoryReport, is_source_resource_id
 from .observer_contract import is_route_decision_id, project_route_decision, project_snapshot
@@ -135,7 +136,7 @@ from .routing_core import (
     route_request,
     observer_candidate_is_visible,
 )
-from .selection_types import ModelIdentity
+from .selection_types import ModelCatalog, ModelIdentity
 from .config import resolve_default_selector_policy
 from .selector import SelectorPolicy, neutral_selector_policy
 from .simulation import CapacityPercentageOverride, SimulationResult
@@ -429,6 +430,18 @@ class ProducerSnapshot:
     resources: tuple[ProducerResource, ...]
     sources: tuple[ProducerSource, ...]
     discoveries: tuple[ProducerDiscovery, ...]
+
+
+@dataclass(frozen=True)
+class ObserverVisibilitySnapshot:
+    source_client_active: bool
+    catalog: ModelCatalog
+    registry_snapshot: RegistrySnapshot
+    admin_constraints: AdministratorConstraints
+    client_authorization: ClientAuthorization
+    execution_assurances: tuple[ExecutionAssurance, ...]
+    assessed_at: datetime
+    resource_epoch: int
 
 
 def _source_registration_incarnation(registration: ResourceRegistration) -> ResourceRegistration:
@@ -1371,6 +1384,7 @@ class ControlPlane:
         try:
             projection = project_route_decision(result["route"], gate_exclusions=decision.observer_gate_exclusions,
                                                 candidate_identities=decision.observer_candidate_identities,
+                                                selector_refusals=decision.observer_selector_refusals,
                                                 mi_blocked=decision.observer_mi_blocked,
                                                 mi_blocked_resources=decision.observer_mi_blocked_resources,
                                                 identity_refusals=decision.observer_identity_refusals,
@@ -1439,20 +1453,31 @@ class ControlPlane:
             retained = self._store.get_observer_route(observer_id, identifier)
             if retained is None:
                 raise ControlHTTPError.not_found("route decision unavailable")
-            source_client_id, payload = retained
+            source_client_id, payload, retained_epoch = retained
+            visibility_before = self._observer_visibility_snapshot(source_client_id)
+            if visibility_before is None or visibility_before.resource_epoch != retained_epoch:
+                raise ControlHTTPError.not_found("route decision unavailable")
+            if self._store.get_observer_route(observer_id, identifier) != retained:
+                raise ControlHTTPError.not_found("route decision unavailable")
             result = cast(dict[str, object], json.loads(payload))
             visibility_resource_ids = result.pop("_visibility_resource_ids", None)
             mi_visibility_bindings = result.pop("_mi_visibility_bindings", None)
+            refused_identity: ModelIdentity | None = None
+            refused_resources: tuple[str, ...] = ()
             if result.get("outcome") == "rejected" and result.get("model") is not None:
                 try:
-                    model = ModelIdentity.from_dict(result["model"])
+                    refused_identity = ModelIdentity.from_dict(result["model"])
                     resource_items = cast(list[object], visibility_resource_ids) if isinstance(visibility_resource_ids, list) else []
-                    resources = tuple(item for item in resource_items if isinstance(item, str))
-                    visible = (len(resources) == len(resource_items)
-                              and self._observer_candidate_is_currently_visible(source_client_id, model, resources))
+                    refused_resources = tuple(item for item in resource_items if isinstance(item, str))
+                    visible = (len(refused_resources) == len(resource_items)
+                               and self._observer_candidate_visible_in_snapshot(
+                                   visibility_before, refused_identity, refused_resources,
+                               ))
                 except (ValueError, TypeError):
                     visible = False
                 if not visible:
+                    refused_identity = None
+                    refused_resources = ()
                     result["model"] = None
                     result["reason"] = {"code": "no_eligible_target"}
             participated = result.pop("mi_participated", None)
@@ -1461,7 +1486,7 @@ class ControlPlane:
                 result["mi_evidence"] = {"status": "not_used"}
             elif participated is not True or reference is None:
                 result["mi_evidence"] = {"status": "unverifiable"}
-            elif not self._observer_mi_provenance_is_currently_visible(source_client_id, mi_visibility_bindings):
+            elif not self._observer_mi_bindings_visible_in_snapshot(visibility_before, mi_visibility_bindings):
                 result["mi_evidence"] = {"status": "unverifiable"}
             else:
                 with self._observer_proof_lock:
@@ -1471,12 +1496,29 @@ class ControlPlane:
                 try:
                     from .mi_server_config import verify_route_publication
 
-                    result["mi_evidence"] = verify_route_publication(self._store, identifier, reference)
+                    proof = verify_route_publication(self._store, identifier, reference)
+                    result["mi_evidence"] = (proof if proof.get("status") == "verified"
+                                             else {"status": "unverifiable"})
                 except (ImportError, sqlite3.Error):
                     result["mi_evidence"] = {"status": "unverifiable"}
                 finally:
                     with self._observer_proof_lock:
                         self._observer_proofs.remove(observer_id)
+            visibility_after = self._observer_visibility_snapshot(source_client_id)
+            retained_after = self._store.get_observer_route(observer_id, identifier)
+            if (visibility_after is None or retained_after != retained
+                    or visibility_after.resource_epoch != visibility_before.resource_epoch):
+                raise ControlHTTPError.not_found("route decision unavailable")
+            if refused_identity is not None and not self._observer_candidate_visible_in_snapshot(
+                visibility_after, refused_identity, refused_resources,
+            ):
+                result["model"] = None
+                result["reason"] = {"code": "no_eligible_target"}
+            evidence = result.get("mi_evidence")
+            if (participated is True and reference is not None and isinstance(evidence, dict)
+                    and cast(dict[str, object], evidence).get("status") == "verified"
+                    and not self._observer_mi_bindings_visible_in_snapshot(visibility_after, mi_visibility_bindings)):
+                result["mi_evidence"] = {"status": "unverifiable"}
             self._send_json(handler, HTTPStatus.OK, result)
             return
         if path == "/observer/v1/snapshot":
@@ -1529,41 +1571,56 @@ class ControlPlane:
             return
         raise ControlHTTPError.not_found("unknown observer URL")
 
-    def _observer_candidate_is_currently_visible(
-        self, source_client_id: str, identity: ModelIdentity, resource_ids: tuple[str, ...],
-    ) -> bool:
+    @_state_locked
+    def _observer_visibility_snapshot(self, source_client_id: str) -> ObserverVisibilitySnapshot | None:
         try:
-            application = self.current_application()
+            application = self._application
+            if application is None:
+                return None
             directory = application.client_key_directory
-            if directory is None or source_client_id not in directory.client_ids:
-                return False
             now = self._clock()
-            snapshot = application.registry.registry_snapshot(now=format_utc(now))
-            client_grant = ((application.client_authorizations or {}).get(source_client_id, ClientAuthorization()))
-            assurances = execution_assurances(snapshot.entries, application.adapters, client_grant.strict_no_payg)
-            return observer_candidate_is_visible(identity, resource_ids, catalog=application.catalog,
-                registry_snapshot=snapshot, admin_constraints=application.admin_constraints,
-                client_authorization=client_grant, execution_assurances=assurances, assessed_at=now)
+            registry_snapshot = application.registry.registry_snapshot(now=format_utc(now))
+            client_grant = (application.client_authorizations or {}).get(source_client_id, ClientAuthorization())
+            assurances = execution_assurances(registry_snapshot.entries, application.adapters,
+                                              client_grant.strict_no_payg)
+            return ObserverVisibilitySnapshot(
+                source_client_active=(directory is not None and source_client_id in directory.client_ids),
+                catalog=application.catalog, registry_snapshot=registry_snapshot,
+                admin_constraints=application.admin_constraints, client_authorization=client_grant,
+                execution_assurances=assurances, assessed_at=now,
+                resource_epoch=self._store.current_observer_resource_epoch(),
+            )
         except Exception:
             # A local visibility-check failure must suppress details, not leak them.
-            return False
+            return None
 
-    def _observer_mi_provenance_is_currently_visible(self, source_client_id: str, value: object) -> bool:
-        if not isinstance(value, list) or not value:
+    @staticmethod
+    def _observer_candidate_visible_in_snapshot(
+        snapshot: ObserverVisibilitySnapshot | None, identity: ModelIdentity, resource_ids: tuple[str, ...],
+    ) -> bool:
+        return snapshot is not None and snapshot.source_client_active and observer_candidate_is_visible(
+            identity, resource_ids, catalog=snapshot.catalog, registry_snapshot=snapshot.registry_snapshot,
+            admin_constraints=snapshot.admin_constraints, client_authorization=snapshot.client_authorization,
+            execution_assurances=snapshot.execution_assurances, assessed_at=snapshot.assessed_at,
+        )
+
+    @classmethod
+    def _observer_mi_bindings_visible_in_snapshot(cls, snapshot: ObserverVisibilitySnapshot | None,
+                                                   value: object) -> bool:
+        if snapshot is None or not snapshot.source_client_active or not isinstance(value, list) or not value:
             return False
         for item in cast(list[object], value):
             if type(item) is not dict:
                 return False
             binding = cast(dict[str, object], item)
             resource_id = binding.get("resource_id")
-            identity_document = binding.get("identity")
             if not isinstance(resource_id, str):
                 return False
             try:
-                identity = ModelIdentity.from_dict(identity_document)
+                identity = ModelIdentity.from_dict(binding.get("identity"))
             except (ValueError, TypeError):
                 return False
-            if not self._observer_candidate_is_currently_visible(source_client_id, identity, (resource_id,)):
+            if not cls._observer_candidate_visible_in_snapshot(snapshot, identity, (resource_id,)):
                 return False
         return True
 
@@ -3069,6 +3126,8 @@ class ControlPlane:
         _ = build_compatibility_cells(
             config, provider_secret_reader=self._store.get_provider_secret
         )
+        if config != self._config:
+            _ = self._store.advance_observer_resource_epoch()
         changed_sources = {
             previous.source_id for previous in self._config.sources
             if (current := config.source_by_id(previous.source_id)) is None

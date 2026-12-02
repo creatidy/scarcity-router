@@ -567,6 +567,7 @@ class OllamaMIHTTPTests(ServerHarness):
                 self.assertNotIn("publication", cast(dict[str, object], restricted_route["mi_evidence"]))
                 receipt_reader.assert_not_called()
             current_application.client_authorizations = previous_authorizations
+
             execute.assert_not_called()
 
         missing = lookup("rd-" + "0" * 32, observer["api_key"])
@@ -603,6 +604,25 @@ class OllamaMIHTTPTests(ServerHarness):
                 cast(dict[str, object], lookup(no_demand, observer["api_key"])[1])["mi_evidence"])
         self.assertEqual({"status": "unverifiable"}, verify_route_publication(self.plane.store, unrelated, other_route["mi_utilization"]))
         self.assertEqual({"status": "unverifiable"}, verify_route_publication(self.plane.store, accepted, no["mi_utilization"]))
+
+        in_flight_id, _ = route(992)
+        original_config = self.plane.configuration
+        rebound_config = replace(original_config, resources=tuple(
+            replace(resource, endpoint_id="replacement-ollama")
+            if resource.registration.identity.resource_id == "matching" else resource
+            for resource in original_config.resources
+        ))
+
+        def rebind_during_proof(store: ServerStore, decision_id: str, reference: object) -> dict[str, object]:
+            if decision_id == in_flight_id:
+                self.plane._save_config(rebound_config)  # pyright: ignore[reportPrivateUsage]
+            return verify_route_publication(store, decision_id, reference)
+
+        try:
+            with mock.patch("scarcity_router.mi_server_config.verify_route_publication", side_effect=rebind_during_proof):
+                self.assertEqual(404, lookup(in_flight_id, observer["api_key"])[0])
+        finally:
+            self.plane._save_config(original_config)  # pyright: ignore[reportPrivateUsage]
 
         application = self.plane.current_application()
         alias_id, resource_id, profile_id = "observer-alias", "alias-992", "observer-alias-profile"

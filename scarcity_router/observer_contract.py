@@ -37,6 +37,7 @@ def is_route_decision_id(value: object) -> bool:
 
 def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, ModelIdentity], ...] = (),
                            candidate_identities: frozenset[ModelIdentity] | None = None,
+                           selector_refusals: tuple[tuple[str, ModelIdentity, str, str], ...] = (),
                            mi_blocked: frozenset[ModelIdentity] | None = None,
                            mi_blocked_resources: tuple[tuple[str, ModelIdentity], ...] = (),
                            identity_refusals: tuple[tuple[str, ModelIdentity, str, str], ...] = (),
@@ -81,6 +82,8 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
         candidates = candidate_values
         candidate_keys = {key for candidate in all_selector_candidates
                           if (key := _model_key(candidate.get("identity"))) is not None}
+        candidate_keys.update((identity.provider, identity.model, identity.variant)
+                              for _resource_id, identity, _stage, _code in selector_refusals)
         candidate_keys.update((identity.provider, identity.model, identity.variant)
                               for _resource_id, identity, _stage, _code in identity_refusals)
         candidate_keys.update((identity.provider, identity.model, identity.variant)
@@ -203,6 +206,13 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
                         break
             if model is None:
                 break
+        if model is not None:
+            for resource_id, identity, stage, code in selector_refusals:
+                if (identity.to_dict() == model and resource_id not in visibility_resource_ids
+                        and (stage != reason.get("stage") or code != reason.get("code"))):
+                    model, reason = None, {"code": "no_eligible_target"}
+                    visibility_resource_ids.clear()
+                    break
     return projected_response()
 
 

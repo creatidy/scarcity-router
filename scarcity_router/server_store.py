@@ -1826,28 +1826,65 @@ class ServerStore:
                 raise
         return generation
 
+    def advance_observer_resource_epoch(self) -> int:
+        with self._lock:
+            try:
+                _ = self._connection.execute("BEGIN IMMEDIATE")
+                _ = self._connection.execute("UPDATE observer_resource_epoch SET generation = generation + 1 WHERE id = 1")
+                row = _fetch_row(self._connection,
+                    "SELECT generation FROM observer_resource_epoch WHERE id = 1")
+                if row is None:
+                    raise ServerStoreError("observer resource epoch was not initialized")
+                generation = cast(int, row["generation"])
+                _ = self._connection.execute("COMMIT")
+            except BaseException:
+                if self._connection.in_transaction:
+                    _ = self._connection.execute("ROLLBACK")
+                raise
+        return generation
+
+    def current_observer_resource_epoch(self) -> int:
+        with self._lock:
+            row = _fetch_row(self._connection,
+                "SELECT generation FROM observer_resource_epoch WHERE id = 1")
+        if row is None:
+            raise ServerStoreError("observer resource epoch is unavailable")
+        return cast(int, row["generation"])
+
+
     @staticmethod
     def _observer_route_digest(client_id: str, decision_id: str, payload: bytes) -> str:
         return hashlib.sha256(client_id.encode() + b"\0" + decision_id.encode() + b"\0" + payload).hexdigest()
 
-    def get_observer_route(self, observer_id: str, decision_id: str) -> tuple[str, bytes] | None:
+    def get_observer_route(self, observer_id: str, decision_id: str) -> tuple[str, bytes, int] | None:
         """Intersect current observer and source grants with one exact decision."""
         with self._lock:
-            row = _fetch_row(self._connection,
-                "SELECT d.client_id, d.payload, d.digest FROM client_keys AS observer "
-                + "JOIN client_keys AS source ON source.client_id = observer.observe_route_client_id "
-                + "JOIN observer_route_decisions AS d ON d.client_id = source.client_id AND d.decision_id = ? "
-                + "WHERE observer.client_id = ? AND observer.role = 'observer' AND observer.revoked_at IS NULL "
-                + "AND source.role = 'inference' AND source.revoked_at IS NULL",
-                (decision_id, observer_id),
-            )
+            try:
+                _ = self._connection.execute("BEGIN")
+                row = _fetch_row(self._connection,
+                    "SELECT d.client_id, d.payload, d.digest FROM client_keys AS observer "
+                    + "JOIN client_keys AS source ON source.client_id = observer.observe_route_client_id "
+                    + "JOIN observer_route_decisions AS d ON d.client_id = source.client_id AND d.decision_id = ? "
+                    + "WHERE observer.client_id = ? AND observer.role = 'observer' AND observer.revoked_at IS NULL "
+                    + "AND source.role = 'inference' AND source.revoked_at IS NULL",
+                    (decision_id, observer_id),
+                )
+                epoch = _fetch_row(self._connection,
+                    "SELECT generation FROM observer_resource_epoch WHERE id = 1")
+                _ = self._connection.execute("COMMIT")
+            except BaseException:
+                if self._connection.in_transaction:
+                    _ = self._connection.execute("ROLLBACK")
+                raise
         if row is None:
+            return None
+        if epoch is None:
             return None
         payload = cast(object, row["payload"])
         if (not isinstance(payload, bytes) or len(payload) > _OBSERVER_ROUTE_BYTES
                 or self._observer_route_digest(cast(str, row["client_id"]), decision_id, payload) != row["digest"]):
             return None
-        return cast(str, row["client_id"]), payload
+        return cast(str, row["client_id"]), payload, cast(int, epoch["generation"])
 
     # ── Provider credentials (the bounded D-044 exception) ────────────────
 

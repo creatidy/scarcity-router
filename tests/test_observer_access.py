@@ -106,7 +106,8 @@ class ObserverAccessTests(ServerHarness):
                 "POST", path, {"decision_id": missing_id}, headers=headers, with_session=False)[:2])
         store.retain_observer_route(self.client_id, decision_id, b"another receipt", equivalence=b"same cut",
                                     resource_generation=resource_generation)
-        self.assertEqual((self.client_id, payload), store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
+        self.assertEqual((self.client_id, payload, resource_generation),
+                         store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
         store.retain_observer_route(self.client_id, decision_id, b"different receipt", equivalence=b"different cut",
                                     resource_generation=resource_generation)
         store.retain_observer_route(self.client_id, decision_id, payload, equivalence=b"same cut",
@@ -601,6 +602,23 @@ class ObserverDecisionProjectionTests(TestCase):
             "selection": {"closest_candidates": [candidate(closest)], "excluded": [candidate(excluded)]},
             "target_exclusions": []}
         projected = project_route_decision(route)
+        self.assertIsNone(projected["model"])
+        self.assertEqual({"code": "no_eligible_target"}, projected["reason"])
+
+    def test_conflicting_same_identity_selector_stages_remain_generic(self) -> None:
+        identity = ModelIdentity("openai", "same-model", "unconfigured")
+        candidate = {"identity": identity.to_dict(), "reason_codes": ["hard_constraint_failed"],
+                     "exclusion_stage": "hard_constraint", "hard_constraint_failures": []}
+        route: dict[str, object] = {"decision_id": "rd-" + "d" * 32, "target": None,
+            "reason_codes": ["no_eligible_target"],
+            "selection": {"closest_candidates": [candidate], "excluded": []},
+            "target_exclusions": []}
+        projected = project_route_decision(route,
+            selector_resources=(("source-a", identity),),
+            selector_refusals=(
+                ("source-a", identity, "hard_constraint", "hard_constraint_failed"),
+                ("source-b", identity, "capacity", "quota_exhausted"),
+            ), include_provenance=True)
         self.assertIsNone(projected["model"])
         self.assertEqual({"code": "no_eligible_target"}, projected["reason"])
 

@@ -634,6 +634,8 @@ class DynamicResourceRoutingTests(unittest.TestCase):
         decision = route_request(route)
         self.assertIsNone(decision.target)
         self.assertEqual(((source.resource_id, identity),), decision.observer_selector_resources)
+        self.assertIn((sibling.resource_id, identity, "hard_constraint", "hard_constraint_failed"),
+                      decision.observer_selector_refusals)
         response = project_route_decision(public_route_document(decision, route),
             visible_resources=decision.observer_visible_resources,
             selector_resources=decision.observer_selector_resources, include_provenance=True)

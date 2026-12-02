@@ -2283,6 +2283,7 @@ class RouteDecision:
     observer_gate_token_refusals: tuple[tuple[str, ModelIdentity, str, str, int, int], ...] = field(default=(), compare=False, repr=False)
     observer_visible_resources: tuple[tuple[str, ModelIdentity], ...] = field(default=(), compare=False, repr=False)
     observer_selector_resources: tuple[tuple[str, ModelIdentity], ...] = field(default=(), compare=False, repr=False)
+    observer_selector_refusals: tuple[tuple[str, ModelIdentity, str, str], ...] = field(default=(), compare=False, repr=False)
 
     def __post_init__(self) -> None:
         _ = _v_int(
@@ -3452,6 +3453,7 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
     effort_exclusions: list[tuple[str, ModelIdentity]] = []
     scoped_evaluations: list[CandidateEvaluation] = []
     selector_sources: set[tuple[str, ModelIdentity]] = set()
+    selector_refusals: set[tuple[str, ModelIdentity, str, str]] = set()
     if request.catalog.catalog_version is None:
         entries_by_key = {_identity_key(entry.identity): entry for entry in request.catalog.entries}
         selected_entries: list[ModelCatalogEntry] = []
@@ -3482,6 +3484,12 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
                 fallback = entry if fallback is None else fallback
                 evaluated = _run_selection(request, local, requirement, profile_id,
                                            resource_snapshots=_resource_snapshots(gate, entry))
+                for refusal in evaluated.excluded:
+                    if (refusal.exclusion_stage is not None
+                            and relevant(gate.entry.identity, refusal.identity)):
+                        selector_refusals.update((gate.entry.identity.resource_id, refusal.identity,
+                                                  refusal.exclusion_stage, code)
+                                                 for code in refusal.reason_codes)
                 evaluation = evaluated.selected or (evaluated.excluded[0] if evaluated.excluded else None)
                 if evaluation is not None and checked_mi_limit(entry, evaluation, gate.entry):
                     mi_participated = True
@@ -3590,6 +3598,8 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
             observer_visible_resources=observer_visible_resources,
             observer_selector_resources=tuple(sorted(selector_sources,
                 key=lambda item: (item[0], item[1].provider, item[1].model, item[1].variant))),
+            observer_selector_refusals=tuple(sorted(selector_refusals,
+                key=lambda item: (item[0], item[1].provider, item[1].model, item[1].variant, item[2], item[3]))),
             observer_output_floor_from_cap=(request.request.maximum_output_tokens is not None
                 and request.request.maximum_output_tokens == hard.minimum_output_tokens),
             observer_candidate_identities=(frozenset(
@@ -3599,12 +3609,20 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
             observer_token_refusals=tuple(
              (gate.entry.identity.resource_id, code, constraint, required, actual)
              for gate in gates for code, constraint, required, actual in gate.token_refusals
-         ), observer_gate_exclusions=(*effort_exclusions, *(
-             (gate.entry.identity.resource_id, identity)
-             for gate in gates if not gate.qualified
-             for identity in gate.bound_identities
-             if gate.stage != "authorization" and relevant(gate.entry.identity, identity)
-         )))
+          ), observer_gate_exclusions=(*effort_exclusions, *(
+              (gate.entry.identity.resource_id, identity)
+              for gate in gates if not gate.qualified
+              for identity in gate.bound_identities
+              if gate.stage != "authorization" and relevant(gate.entry.identity, identity)
+          ), *(
+              (exclusion.resource_id, identity)
+              for exclusion in resource_exclusions
+              for gate in gates if gate.entry.identity.resource_id == exclusion.resource_id
+              and gate.stage != "authorization"
+              for identity in gate.bound_identities
+              if identity.provider == exclusion.provider and identity.model == exclusion.model
+              and relevant(gate.entry.identity, identity)
+          )))
 
     selected_identity = selection.selected.identity
     selected_gates = (
