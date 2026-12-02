@@ -804,6 +804,7 @@ class OllamaMIHTTPTests(ServerHarness):
             if alias_resource_added:
                 self.plane.service_remove_resource(resource_id)
             self.plane.service_remove_resource("unattested-sibling")
+            self.plane._rebuild_application()  # pyright: ignore[reportPrivateUsage]
         self.plane.service_revoke_client_key(observer["client_id"])
         self.assertEqual(401, lookup(accepted, observer["api_key"])[0])
         return replacement
@@ -861,7 +862,9 @@ class OllamaMIHTTPTests(ServerHarness):
         at_limit = select(4096)
         route = cast(dict[str, object], at_limit["route"])
         target = route["target"]
-        self.assertIsNotNone(target, at_limit)
+        active_application = self.plane.current_application()
+        self.assertIsNotNone(target, {"route": at_limit, "client_authorizations": active_application.client_authorizations,
+                                      "admin_constraints": active_application.admin_constraints})
         selected = cast(dict[str, object], target)
         selected_resource = selected["resource"]
         self.assertIsNotNone(selected_resource, at_limit)
