@@ -111,7 +111,7 @@ from .machine_api import (
 from .capacity import CapacityDiagnostic, CapacitySnapshot
 from .eligibility import ExecutionEligibility
 from .execution_assurance import ExecutionAssurance
-from .execution_sources import SourceRegistry, add_configured_resources
+from .execution_sources import PLAN_LANE_VARIANT, SourceRegistry, add_configured_resources
 from .model_inventory import AUTH_UNPROBEABLE_KINDS, ModelInventoryReport, is_source_resource_id
 from .observer_contract import is_route_decision_id, project_route_decision, project_snapshot
 from .resource_state import (
@@ -444,23 +444,31 @@ class ObserverVisibilitySnapshot:
     resource_epoch: int
 
 
-def _source_registration_incarnation(registration: ResourceRegistration) -> ResourceRegistration:
-    capabilities = replace(registration.capabilities, context_evidence_valid_until=None,
-                           context_evidence_verified_at=None)
-    return replace(registration, capabilities=capabilities)
+def _source_registration_incarnation_document(registration: ResourceRegistration) -> dict[str, object]:
+    capabilities = registration.capabilities.to_dict()
+    _ = capabilities.pop("context_evidence_valid_until", None)
+    _ = capabilities.pop("context_evidence_verified_at", None)
+    return {
+        "identity": registration.identity.to_dict(),
+        "freshness_ttl_seconds": registration.freshness_ttl_seconds,
+        "poll_interval_seconds": registration.poll_interval_seconds,
+        "capabilities": capabilities,
+        "cost": None if registration.cost is None else registration.cost.to_dict(),
+    }
 
 
 def _source_registration_incarnation_fingerprint(registration: ResourceRegistration) -> str:
-    normalized = _source_registration_incarnation(registration)
-    document: dict[str, object] = {
-        "identity": normalized.identity.to_dict(),
-        "freshness_ttl_seconds": normalized.freshness_ttl_seconds,
-        "poll_interval_seconds": normalized.poll_interval_seconds,
-        "capabilities": normalized.capabilities.to_dict(),
-        "cost": None if normalized.cost is None else normalized.cost.to_dict(),
-    }
+    document = _source_registration_incarnation_document(registration)
     rendered = json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+
+
+def _source_resource_model_variant(resource_id: str, source_id: str) -> tuple[str, str | None] | None:
+    prefix = f"{source_id}:"
+    if not resource_id.startswith(prefix):
+        return None
+    model, separator, variant = resource_id[len(prefix):].partition(":")
+    return model, variant if separator else None
 
 
 class ControlPlane:
@@ -720,9 +728,9 @@ class ControlPlane:
         current_registrations = {registration.identity.resource_id: registration
                                  for registration in self._source_registry.derived_registrations()}
         changed_derived = {resource_id for resource_id in (prior_registrations.keys() | current_registrations.keys())
-                           if (_source_registration_incarnation(prior_registrations[resource_id])
+                           if (_source_registration_incarnation_document(prior_registrations[resource_id])
                                if resource_id in prior_registrations else None)
-                           != (_source_registration_incarnation(current_registrations[resource_id])
+                           != (_source_registration_incarnation_document(current_registrations[resource_id])
                                if resource_id in current_registrations else None)}
         reported_source_ids = {source.source_id for source in inventory.sources}
         retained_incarnations = self._store.observer_source_resource_incarnations(
@@ -3197,16 +3205,72 @@ class ControlPlane:
             config, provider_secret_reader=self._store.get_provider_secret
         )
         previous_config = self._config
-        changed_sources = {
-            previous.source_id for previous in previous_config.sources
-            if (current := config.source_by_id(previous.source_id)) is None
-            or current.worker_id != previous.worker_id or current.kind != previous.kind
-        }
-        changed_source_incarnations = {
-            previous.source_id for previous in previous_config.sources
-            if config.source_by_id(previous.source_id) != previous
-        }
-        source_ids_to_invalidate = set(changed_source_incarnations)
+        source_wide_invalidations: set[str] = set()
+        allowed_model_changes: dict[str, set[str]] = {}
+        removed_model_changes: dict[str, set[str]] = {}
+        context_evidence_changes: dict[str, set[tuple[str, str]]] = {}
+        for previous in previous_config.sources:
+            current = config.source_by_id(previous.source_id)
+            if current is None:
+                source_wide_invalidations.add(previous.source_id)
+                continue
+            material_rebind = (
+                current.kind != previous.kind or current.worker_id != previous.worker_id
+                or current.entitlement != previous.entitlement
+                or current.quota_pool_id != previous.quota_pool_id
+                or current.auto_adopt != previous.auto_adopt
+                or current.allowed_tracks != previous.allowed_tracks
+                or current.capacity_scope_ids != previous.capacity_scope_ids
+            )
+            if material_rebind:
+                source_wide_invalidations.add(previous.source_id)
+                continue
+            changed_models = set(previous.allowed_models) ^ set(current.allowed_models)
+            if changed_models:
+                allowed_model_changes[previous.source_id] = changed_models
+            removed_models = set(previous.allowed_models) - set(current.allowed_models)
+            if removed_models:
+                removed_model_changes[previous.source_id] = removed_models
+            previous_evidence = {(item.model, item.variant): item for item in previous.context_evidence}
+            current_evidence = {(item.model, item.variant): item for item in current.context_evidence}
+            changed_evidence = {
+                key for key in previous_evidence.keys() | current_evidence.keys()
+                if previous_evidence.get(key) != current_evidence.get(key)
+            }
+            if changed_evidence:
+                context_evidence_changes[previous.source_id] = changed_evidence
+        policy_source_ids = set(allowed_model_changes) | set(context_evidence_changes)
+        retained_policy_bindings = self._store.observer_source_resource_incarnations(
+            tuple(sorted(policy_source_ids))
+        )
+        source_policy_resource_ids: set[str] = set()
+        source_policy_observation_clear_resource_ids: set[str] = set()
+        source_resource_ids = set(retained_policy_bindings)
+        source_resource_ids.update(
+            registration.identity.resource_id for registration in self._source_registry.derived_registrations()
+            if is_source_resource_id(registration.identity.resource_id)
+        )
+        source_resource_ids.update(
+            resource_id for resource_id in self._observations if is_source_resource_id(resource_id)
+        )
+        for resource_id in source_resource_ids:
+            source_id, separator, _suffix = resource_id.partition(":")
+            if not separator:
+                continue
+            model_variant = _source_resource_model_variant(resource_id, source_id)
+            if model_variant is None:
+                continue
+            model, variant = model_variant
+            if (model in allowed_model_changes.get(source_id, set())
+                    or (variant is not None
+                        and (model, variant) in context_evidence_changes.get(source_id, set()))
+                    or (variant is None
+                        and (model, PLAN_LANE_VARIANT) in context_evidence_changes.get(source_id, set()))):
+                source_policy_resource_ids.add(resource_id)
+            if model in removed_model_changes.get(source_id, set()):
+                source_policy_observation_clear_resource_ids.add(resource_id)
+        changed_sources = set(source_wide_invalidations)
+        source_ids_to_invalidate = set(source_wide_invalidations)
         source_ids_to_invalidate.update(
             source.source_id for source in config.sources
             if previous_config.source_by_id(source.source_id) is None
@@ -3231,13 +3295,14 @@ class ControlPlane:
             if previous.endpoint_id is not None
             and previous_config.provider_by_id(previous.endpoint_id) != config.provider_by_id(previous.endpoint_id)
         )
-        observer_resource_ids = set(resource_incarnations)
-        if changed_source_incarnations:
+        observer_resource_ids = set(resource_incarnations) | source_policy_resource_ids
+        if source_wide_invalidations:
             for registration in self._source_registry.derived_registrations():
                 resource_id = registration.identity.resource_id
                 if (is_source_resource_id(resource_id)
-                        and resource_id.partition(":")[0] in changed_source_incarnations):
+                        and resource_id.partition(":")[0] in source_wide_invalidations):
                     observer_resource_ids.add(resource_id)
+        changed_resources.update(source_policy_observation_clear_resource_ids)
 
         previous_source_registry = self._source_registry
         previous_observations = self._observations

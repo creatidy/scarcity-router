@@ -25,7 +25,7 @@ from scarcity_router.resource_state import QuotaFact, ResourceHealth, ResourceId
 from scarcity_router.routing_core import ClientAuthorization, RouteDecision
 from scarcity_router.selector import canonical_instant
 from scarcity_router.selection_types import ModelIdentity
-from scarcity_router.server_config import ResourceConfig, ServerConfiguration, SourceConfig
+from scarcity_router.server_config import ResourceConfig, ServerConfiguration, SourceConfig, SourceContextEvidence
 from scarcity_router.server_store import MIGRATIONS, STORE_FILE_NAME, ServerStore, ServerStoreError
 from scarcity_router.worker_identity_store import WorkerIdentityError
 from tests.server_fixtures import ServerHarness, T_NOW
@@ -444,6 +444,105 @@ class ObserverAccessTests(ServerHarness):
         status, response, _ = self.exchange("POST", "/observer/v1/decision", {"decision_id": decision_id},
             headers={"Authorization": f"Bearer {observer_key}"}, with_session=False)
         self.assertEqual(404, status, response)
+
+    def test_exact_runtime_context_evidence_survives_combined_report_and_restart(self) -> None:
+        source_id = "evidence-source"
+        slug = "synthetic-model"
+        source = SourceConfig(source_id, "codex_subscription", "Synthetic", "worker-1",
+            allowed_models=(slug,), context_evidence=(SourceContextEvidence(
+                model=slug, variant="high", runtime_version="1.0.0", input_tokens=4096,
+                evidence_ref="local:exact-runtime", verified_at="2026-09-16T11:00:00.000Z",
+                valid_until="2026-10-16T12:00:00.000Z",
+            ),))
+        inventory = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
+            source_id=source_id, adapter_id="codex:evidence-source", kind="codex_subscription",
+            observed_at=T_NOW, auth_state="authenticated", runtime_name="codex", runtime_version="1.0.0",
+            models=(DiscoveredModel(slug, ("high",)),), runtime_version_exact=True,
+        ),))
+        from scarcity_router.model_inventory import source_resource_id
+
+        identity = ResourceIdentity(resource_id=source_resource_id(source_id, slug, "high"),
+            channel="worker_bridged", provider=source.provider(), model=slug, variant="high",
+            entitlement=source.entitlement, quota_pool_ids=(source.pool_id(),))
+        report = WorkerStateReport(schema_version=1, worker_id="worker-1", reported_at=T_NOW,
+            resources=(ResourceStateSnapshot(schema_version=1, identity=identity, observed_at=T_NOW,
+                                              health=ResourceHealth(status="ok")),))
+        self.plane._registry_clock = lambda: T_NOW  # pyright: ignore[reportPrivateUsage]
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(ServerConfiguration(sources=(source,)))  # pyright: ignore[reportPrivateUsage]
+            _ = self.plane.apply_combined_worker_report(report, (inventory,))
+        entry = next(item for item in self.plane.current_application().registry.registry_snapshot(
+            now=T_NOW).entries if item.identity.resource_id == identity.resource_id)
+        self.assertEqual("local:exact-runtime", entry.capabilities.context_evidence_ref)
+        self.assertEqual("1.0.0", entry.capabilities.context_evidence_runtime_version)
+        self.assertIsNotNone(entry.observation)
+        observer_id, observer_key, decision_id = self.retain_selected_source_decision(
+            identity.resource_id, ModelIdentity("openai", slug, "high"), "e"
+        )
+
+        self.restart_plane()
+        self.plane._registry_clock = lambda: T_NOW  # pyright: ignore[reportPrivateUsage]
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(report, (inventory,))
+        restored = next(item for item in self.plane.current_application().registry.registry_snapshot(
+            now=T_NOW).entries if item.identity.resource_id == identity.resource_id)
+        self.assertEqual("local:exact-runtime", restored.capabilities.context_evidence_ref)
+        self.assertIsNotNone(restored.observation)
+        self.assertIsNotNone(self.plane.store.get_observer_route(observer_id, decision_id))
+        status, response, _ = self.exchange("POST", "/observer/v1/decision", {"decision_id": decision_id},
+            headers={"Authorization": f"Bearer {observer_key}"}, with_session=False)
+        self.assertEqual(200, status, response)
+        self.assertEqual({"provider": "openai", "model": slug, "variant": "high"},
+                         cast(dict[str, object], response)["model"])
+
+    def test_source_allowlist_changes_only_invalidate_affected_models(self) -> None:
+        source_id = "policy-source"
+        models = ("model-a", "model-b")
+        source = SourceConfig(source_id, "codex_subscription", "Synthetic", "worker-1",
+                              allowed_models=models)
+        inventory = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
+            source_id=source_id, adapter_id="codex:policy-source", kind="codex_subscription",
+            observed_at=T_NOW, auth_state="authenticated", runtime_name="codex", runtime_version="1.0.0",
+            models=tuple(DiscoveredModel(model, ("high",)) for model in models),
+        ),))
+        from scarcity_router.model_inventory import source_resource_id
+
+        identities = tuple(ResourceIdentity(resource_id=source_resource_id(source_id, model, "high"),
+            channel="worker_bridged", provider=source.provider(), model=model, variant="high",
+            entitlement=source.entitlement, quota_pool_ids=(source.pool_id(),)) for model in models)
+        report = WorkerStateReport(schema_version=1, worker_id="worker-1", reported_at=T_NOW,
+            resources=tuple(ResourceStateSnapshot(schema_version=1, identity=identity, observed_at=T_NOW,
+                health=ResourceHealth(status="ok")) for identity in identities))
+        self.plane._registry_clock = lambda: T_NOW  # pyright: ignore[reportPrivateUsage]
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(ServerConfiguration(sources=(source,)))  # pyright: ignore[reportPrivateUsage]
+            _ = self.plane.apply_combined_worker_report(report, (inventory,))
+        retained = tuple(self.retain_selected_source_decision(identity.resource_id,
+            ModelIdentity("openai", identity.model, "high"), suffix)
+            for identity, suffix in zip(identities, ("1", "2"), strict=True))
+
+        self.restart_plane()
+        expanded = replace(source, allowed_models=("model-a", "model-b", "model-c"))
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(replace(self.plane.configuration, sources=(expanded,)))  # pyright: ignore[reportPrivateUsage]
+        for observer_id, _observer_key, decision_id in retained:
+            self.assertIsNotNone(self.plane.store.get_observer_route(observer_id, decision_id))
+
+        reduced = replace(expanded, allowed_models=("model-b", "model-c"))
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(replace(self.plane.configuration, sources=(reduced,)))  # pyright: ignore[reportPrivateUsage]
+        first_observer, first_key, first_decision = retained[0]
+        second_observer, second_key, second_decision = retained[1]
+        self.assertIsNone(self.plane.store.get_observer_route(first_observer, first_decision))
+        self.assertIsNotNone(self.plane.store.get_observer_route(second_observer, second_decision))
+        status, response, _ = self.exchange("POST", "/observer/v1/decision", {"decision_id": first_decision},
+            headers={"Authorization": f"Bearer {first_key}"}, with_session=False)
+        self.assertEqual(404, status, response)
+        status, response, _ = self.exchange("POST", "/observer/v1/decision", {"decision_id": second_decision},
+            headers={"Authorization": f"Bearer {second_key}"}, with_session=False)
+        self.assertEqual(200, status, response)
+        self.assertEqual({"provider": "openai", "model": "model-b", "variant": "high"},
+                         cast(dict[str, object], response)["model"])
 
     def test_config_persistence_failure_rolls_back_all_observer_invalidations(self) -> None:
         resource_ids = ("config-one", "config-two")
