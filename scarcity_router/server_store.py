@@ -1351,11 +1351,13 @@ class ServerStore:
         at: str,
         *,
         observer_resource_ids: tuple[str, ...] = (),
+        observer_source_ids: tuple[str, ...] = (),
         advance_observer_epoch: bool = False,
     ) -> None:
         """Atomically persist configuration and its observer invalidations."""
         encoded = json.dumps(dict(document), sort_keys=True, allow_nan=False)
         resources = {v_safe_id(item, "store.resource_id") for item in observer_resource_ids}
+        sources = {v_safe_id(item, "store.source_id") for item in observer_source_ids}
         with self._lock:
             try:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
@@ -1370,8 +1372,8 @@ class ServerStore:
                     _ = self._connection.execute(
                         "UPDATE observer_resource_epoch SET generation = generation + 1 WHERE id = 1"
                     )
-                if resources:
-                    self._invalidate_observer_routes_in_transaction(resources)
+                if resources or sources:
+                    self._invalidate_observer_routes_in_transaction(resources, sources)
                 _ = self._connection.execute("COMMIT")
             except sqlite3.Error as exc:
                 if self._connection.in_transaction:
@@ -1788,12 +1790,100 @@ class ServerStore:
                     _ = self._connection.execute("ROLLBACK")
                 raise
 
-    def _invalidate_observer_routes_in_transaction(self, resources: set[str]) -> None:
+    def observer_source_resource_incarnations(
+        self, source_ids: tuple[str, ...],
+    ) -> dict[str, frozenset[str] | None]:
+        """Return retained route fingerprints for one bounded set of sources."""
+        sources = {v_safe_id(item, "store.source_id") for item in source_ids}
+        if not sources:
+            return {}
+        with self._lock:
+            rows = _fetch_rows(self._connection,
+                "SELECT client_id, decision_id, payload, digest FROM observer_route_decisions "
+                + "WHERE payload IS NOT NULL")
+            fingerprints: dict[str, set[str]] = {}
+            incomplete: set[str] = set()
+            for row in rows:
+                client_id = cast(object, row["client_id"])
+                decision_id = cast(object, row["decision_id"])
+                payload = cast(object, row["payload"])
+                digest = cast(object, row["digest"])
+                if (not isinstance(client_id, str) or not isinstance(decision_id, str)
+                        or not isinstance(payload, bytes) or not isinstance(digest, str)
+                        or self._observer_route_digest(client_id, decision_id, payload) != digest):
+                    continue
+                try:
+                    parsed_document = cast(object, json.loads(payload))
+                except (ValueError, TypeError, RecursionError):
+                    continue
+                if type(parsed_document) is not dict:
+                    continue
+                document = cast(dict[str, object], parsed_document)
+                disclosed = self._observer_route_resource_ids(document)
+                bound = self._observer_route_source_fingerprints(document)
+                for resource_id in disclosed:
+                    if resource_id.partition(":")[0] not in sources:
+                        continue
+                    fingerprint = bound.get(resource_id)
+                    if fingerprint is None:
+                        incomplete.add(resource_id)
+                    else:
+                        fingerprints.setdefault(resource_id, set()).add(fingerprint)
+            resource_ids = fingerprints.keys() | incomplete
+            return {
+                resource_id: None if resource_id in incomplete else frozenset(fingerprints[resource_id])
+                for resource_id in resource_ids
+            }
+
+    @staticmethod
+    def _observer_route_resource_ids(document: dict[str, object]) -> set[str]:
+        disclosed_ids: set[str] = set()
+        source_ids = document.get("_visibility_resource_ids")
+        mi_bindings = document.get("_mi_visibility_bindings")
+        source_incarnations = document.get("_source_resource_incarnations")
+        if isinstance(source_ids, list):
+            disclosed_ids.update(item for item in cast(list[object], source_ids) if isinstance(item, str))
+        if isinstance(mi_bindings, list):
+            for item in cast(list[object], mi_bindings):
+                if isinstance(item, dict):
+                    resource_id = cast(dict[str, object], item).get("resource_id")
+                    if isinstance(resource_id, str):
+                        disclosed_ids.add(resource_id)
+        if isinstance(source_incarnations, list):
+            for item in cast(list[object], source_incarnations):
+                if isinstance(item, dict):
+                    resource_id = cast(dict[str, object], item).get("resource_id")
+                    if isinstance(resource_id, str):
+                        disclosed_ids.add(resource_id)
+        return disclosed_ids
+
+    @staticmethod
+    def _observer_route_source_fingerprints(document: dict[str, object]) -> dict[str, str]:
+        value = document.get("_source_resource_incarnations")
+        if not isinstance(value, list):
+            return {}
+        fingerprints: dict[str, str] = {}
+        for item in cast(list[object], value):
+            if not isinstance(item, dict):
+                continue
+            binding = cast(dict[str, object], item)
+            resource_id = binding.get("resource_id")
+            fingerprint = binding.get("fingerprint")
+            if (isinstance(resource_id, str) and isinstance(fingerprint, str)
+                    and len(fingerprint) == 64
+                    and all(character in "0123456789abcdef" for character in fingerprint)):
+                fingerprints[resource_id] = fingerprint
+        return fingerprints
+
+    def _invalidate_observer_routes_in_transaction(
+        self, resources: set[str], sources: set[str] | None = None,
+    ) -> None:
         _ = self._connection.execute(
             "UPDATE observer_resource_epoch SET generation = generation + 1 WHERE id = 1"
         )
         rows = _fetch_rows(self._connection,
             "SELECT sequence, payload FROM observer_route_decisions WHERE payload IS NOT NULL")
+        source_ids: set[str] = sources if sources is not None else set()
         for row in rows:
             payload = cast(object, row["payload"])
             if not isinstance(payload, bytes):
@@ -1804,23 +1894,15 @@ class ServerStore:
                 continue
             if type(document) is not dict:
                 continue
-            source_ids = document.get("_visibility_resource_ids")
-            mi_bindings = document.get("_mi_visibility_bindings")
-            disclosed_ids: set[str] = set()
-            if isinstance(source_ids, list):
-                disclosed_ids.update(item for item in cast(list[object], source_ids) if isinstance(item, str))
-            if isinstance(mi_bindings, list):
-                for item in cast(list[object], mi_bindings):
-                    if isinstance(item, dict):
-                        binding = cast(dict[str, object], item)
-                        resource_id_value = binding.get("resource_id")
-                        if isinstance(resource_id_value, str):
-                            disclosed_ids.add(resource_id_value)
+            disclosed_ids = self._observer_route_resource_ids(document)
             legacy_candidate = ("_visibility_resource_ids" not in document
                                 and document.get("outcome") == "rejected"
                                 and document.get("model") is not None)
-            matching_source = bool(resources & disclosed_ids)
-            if legacy_candidate or matching_source:
+            matching_resource = bool(resources & disclosed_ids)
+            matching_source_config = any(
+                resource_id.partition(":")[0] in source_ids for resource_id in disclosed_ids
+            )
+            if legacy_candidate or matching_resource or matching_source_config:
                 _ = self._connection.execute(
                     "UPDATE observer_route_decisions SET payload = NULL, digest = NULL, equivalence = NULL "
                     + "WHERE sequence = ?",

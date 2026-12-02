@@ -450,6 +450,19 @@ def _source_registration_incarnation(registration: ResourceRegistration) -> Reso
     return replace(registration, capabilities=capabilities)
 
 
+def _source_registration_incarnation_fingerprint(registration: ResourceRegistration) -> str:
+    normalized = _source_registration_incarnation(registration)
+    document: dict[str, object] = {
+        "identity": normalized.identity.to_dict(),
+        "freshness_ttl_seconds": normalized.freshness_ttl_seconds,
+        "poll_interval_seconds": normalized.poll_interval_seconds,
+        "capabilities": normalized.capabilities.to_dict(),
+        "cost": None if normalized.cost is None else normalized.cost.to_dict(),
+    }
+    rendered = json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+
+
 class ControlPlane:
     """The administration and control surface of one server component."""
 
@@ -711,6 +724,23 @@ class ControlPlane:
                                if resource_id in prior_registrations else None)
                            != (_source_registration_incarnation(current_registrations[resource_id])
                                if resource_id in current_registrations else None)}
+        reported_source_ids = {source.source_id for source in inventory.sources}
+        retained_incarnations = self._store.observer_source_resource_incarnations(
+            tuple(sorted(reported_source_ids))
+        )
+        invalidated = set(changed_derived)
+        for resource_id, retained_fingerprints in retained_incarnations.items():
+            if resource_id.partition(":")[0] not in reported_source_ids:
+                continue
+            current = current_registrations.get(resource_id)
+            current_fingerprints: frozenset[str] = (
+                frozenset() if current is None
+                else frozenset({_source_registration_incarnation_fingerprint(current)})
+            )
+            if current is None or retained_fingerprints != current_fingerprints:
+                invalidated.add(resource_id)
+            elif resource_id not in prior_registrations:
+                invalidated.discard(resource_id)
         unauthenticated_sources = {
             source.source_id for source in inventory.sources
             if source.auth_state != "authenticated"
@@ -723,7 +753,6 @@ class ControlPlane:
                 source.kind in AUTH_UNPROBEABLE_KINDS and source.auth_state == "unverified"
             )
         }
-        invalidated = set(changed_derived)
         if unauthenticated_sources:
             observation_ids = {
                 rid
@@ -738,6 +767,10 @@ class ControlPlane:
             )
             invalidated.update(
                 rid for rid in prior_registrations
+                if rid.partition(":")[0] in history_invalidated_sources
+            )
+            invalidated.update(
+                rid for rid in retained_incarnations
                 if rid.partition(":")[0] in history_invalidated_sources
             )
         if invalidated:
@@ -1391,6 +1424,7 @@ class ControlPlane:
             raise ControlHTTPError.unauthenticated("invalid API key")
         return client_id
 
+    @_state_locked
     def retain_observer_route(
         self, client_id: str, result: Mapping[str, object], decision: RouteDecision,
         resource_generation: int | None,
@@ -1428,6 +1462,26 @@ class ControlPlane:
             if not all(isinstance(item, str) for item in source_items):
                 return
             resource_ids = tuple(item for item in source_items if isinstance(item, str))
+            bound_resource_ids = set(resource_ids)
+            mi_bindings = projection.get("_mi_visibility_bindings")
+            if isinstance(mi_bindings, list):
+                for item in cast(list[object], mi_bindings):
+                    if isinstance(item, dict):
+                        resource_id = cast(dict[str, object], item).get("resource_id")
+                        if isinstance(resource_id, str):
+                            bound_resource_ids.add(resource_id)
+            source_resource_ids = {
+                resource_id for resource_id in bound_resource_ids if is_source_resource_id(resource_id)
+            }
+            if source_resource_ids:
+                fingerprints = {
+                    registration.identity.resource_id: _source_registration_incarnation_fingerprint(registration)
+                    for registration in self._source_registry.derived_registrations()
+                }
+                projection["_source_resource_incarnations"] = [
+                    {"resource_id": resource_id, "fingerprint": fingerprints.get(resource_id)}
+                    for resource_id in sorted(source_resource_ids)
+                ]
             # Equal projections and cuts are equivalent even across receipt IDs.
             provenance = {"receipt": reference is not None, "cut": asdict(cut.reference) if cut is not None else None}
             equivalence = json.dumps([projection, provenance], sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
@@ -1477,6 +1531,7 @@ class ControlPlane:
             result = cast(dict[str, object], json.loads(payload))
             visibility_resource_ids = result.pop("_visibility_resource_ids", None)
             mi_visibility_bindings = result.pop("_mi_visibility_bindings", None)
+            _ = result.pop("_source_resource_incarnations", None)
             refused_identity: ModelIdentity | None = None
             refused_resources: tuple[str, ...] = ()
             if result.get("outcome") == "rejected" and result.get("model") is not None:
@@ -3151,6 +3206,11 @@ class ControlPlane:
             previous.source_id for previous in previous_config.sources
             if config.source_by_id(previous.source_id) != previous
         }
+        source_ids_to_invalidate = set(changed_source_incarnations)
+        source_ids_to_invalidate.update(
+            source.source_id for source in config.sources
+            if previous_config.source_by_id(source.source_id) is None
+        )
         changed_resources = {
             previous.registration.identity.resource_id for previous in previous_config.resources
             if (current := config.resource_by_id(previous.registration.identity.resource_id)) is None
@@ -3198,6 +3258,7 @@ class ControlPlane:
                 config.to_document(),
                 at=format_utc(self._clock()),
                 observer_resource_ids=tuple(sorted(observer_resource_ids)),
+                observer_source_ids=tuple(sorted(source_ids_to_invalidate)),
                 advance_observer_epoch=config != previous_config,
             )
             self._sink.update_retention(config.audit_retention)
