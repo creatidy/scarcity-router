@@ -68,14 +68,18 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
     else:
         reason = {"code": "no_solution"}
         selection = _object(document["selection"])
-        candidate_values = _list(selection["closest_candidates"])
-        if not candidate_values:
-            candidate_values = _list(selection["excluded"])
-        candidates = [_object(item) for item in candidate_values]
-        if candidate_identities is not None:
-            allowed = [identity.to_dict() for identity in candidate_identities]
-            candidates = [candidate for candidate in candidates if candidate["identity"] in allowed]
-        candidate_keys = {key for candidate in candidates
+        closest_values = [_object(item) for item in _list(selection["closest_candidates"])]
+        excluded_values = [_object(item) for item in _list(selection["excluded"])]
+        all_selector_candidates = (*closest_values, *excluded_values)
+        allowed = [identity.to_dict() for identity in candidate_identities] if candidate_identities is not None else None
+        if allowed is not None:
+            all_selector_candidates = tuple(candidate for candidate in all_selector_candidates
+                                            if candidate.get("identity") in allowed)
+            closest_values = [candidate for candidate in closest_values if candidate.get("identity") in allowed]
+            excluded_values = [candidate for candidate in excluded_values if candidate.get("identity") in allowed]
+        candidate_values = [_object(item) for item in closest_values] if closest_values else excluded_values
+        candidates = candidate_values
+        candidate_keys = {key for candidate in all_selector_candidates
                           if (key := _model_key(candidate.get("identity"))) is not None}
         candidate_keys.update((identity.provider, identity.model, identity.variant)
                               for _resource_id, identity, _stage, _code in identity_refusals)

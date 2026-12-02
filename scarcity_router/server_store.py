@@ -1714,18 +1714,17 @@ class ServerStore:
                 return
             try:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
-                if resource_ids and resource_generation is None:
+                if resource_generation is None:
+                    _ = self._connection.execute("ROLLBACK")
+                    return
+                epoch = _fetch_row(self._connection,
+                    "SELECT generation FROM observer_resource_epoch WHERE id = 1")
+                current_generation = cast(int, epoch["generation"]) if epoch is not None else -1
+                if type(resource_generation) is not int or current_generation != resource_generation:
                     _ = self._connection.execute("ROLLBACK")
                     return
                 for resource_id in resource_ids:
                     _ = v_safe_id(resource_id, "store.resource_id")
-                if resource_ids:
-                    epoch = _fetch_row(self._connection,
-                        "SELECT generation FROM observer_resource_epoch WHERE id = 1")
-                    current_generation = cast(int, epoch["generation"]) if epoch is not None else -1
-                    if type(resource_generation) is not int or current_generation != resource_generation:
-                        _ = self._connection.execute("ROLLBACK")
-                        return
                 # If an identical ID has conflicting provenance, it is ambiguous.
                 # Keep a tombstone until normal eviction rather than relabel it.
                 _ = self._connection.execute(

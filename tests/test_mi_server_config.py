@@ -21,6 +21,7 @@ from scarcity_router.gateway_contracts import GatewayError
 from scarcity_router.gateway_openai import parse_chat_completion_request
 from scarcity_router.mi_server_config import MIServer, load_mi_server_config, verify_route_publication
 from scarcity_router.mi_consumer import canonical, ollama_context_reference
+from scarcity_router.capacity import CapacityDiagnostic
 from scarcity_router.resource_state import ExecutionCapabilities, RegistrySnapshot, ResourceHealth, ResourceIdentity, ResourceRegistryEntry, ResourceStateSnapshot
 from scarcity_router.routing_core import ClientAuthorization, ClientRoutingProfile, PinnedTarget, RequestBinding, RouteDecision, RouteRequest, admit_pinned_target, route_request
 from scarcity_router.selection_types import CapabilityMinima, HardConstraints, TaskProfileCatalog, TaskProfileDefinition, TaskRequirement
@@ -487,6 +488,19 @@ class OllamaMIHTTPTests(ServerHarness):
         status, no_demand_projection = lookup(no_demand, observer["api_key"])
         self.assertEqual(200, status, no_demand_projection)
         self.assertEqual({"status": "not_used"}, cast(dict[str, object], no_demand_projection)["mi_evidence"])
+        _ = self.plane.service_add_resource({"endpoint_id": "local-ollama", "registration": {
+            "identity": {"resource_id": "unattested-sibling", "provider": "ollama",
+                         "model": "synthetic-model", "channel": "server_direct_http",
+                         "entitlement": "local_ungated"},
+            "freshness_ttl_seconds": 300,
+            "capabilities": {"tool_calls": True, "streaming": True, "context_limit_tokens": 4096,
+                             "output_limit_tokens": 256, "output_limit_control": True},
+        }})
+        sibling = self.plane.configuration.resource_by_id("unattested-sibling")
+        assert sibling is not None
+        self.plane.apply_resource_observation(ResourceStateSnapshot(schema_version=1,
+            identity=sibling.registration.identity, observed_at=canonical_instant(fixture.T),
+            health=ResourceHealth(status="unavailable", diagnostics=(CapacityDiagnostic("source_unavailable"),))))
         other_client = self.plane.service_issue_client_key({"label": "other inference"})
         other = self.plane.service_issue_client_key({"label": "other scope", "role": "observer",
                                                     "observe_route_client_id": other_client["client_id"]})
@@ -545,11 +559,13 @@ class OllamaMIHTTPTests(ServerHarness):
             restricted_authorizations[self.client_id] = ClientAuthorization(allowed_providers=("ollama",),
                 blocked_resource_ids=("matching", "observer-unbound"))
             current_application.client_authorizations = restricted_authorizations
-            status, restricted_evidence = lookup(accepted, observer["api_key"])
-            self.assertEqual(200, status, restricted_evidence)
-            restricted_route = cast(dict[str, object], restricted_evidence)
-            self.assertEqual({"status": "unverifiable"}, restricted_route["mi_evidence"])
-            self.assertNotIn("publication", cast(dict[str, object], restricted_route["mi_evidence"]))
+            with mock.patch.object(self.plane.store, "get_mi_receipt") as receipt_reader:
+                status, restricted_evidence = lookup(accepted, observer["api_key"])
+                self.assertEqual(200, status, restricted_evidence)
+                restricted_route = cast(dict[str, object], restricted_evidence)
+                self.assertEqual({"status": "unverifiable"}, restricted_route["mi_evidence"])
+                self.assertNotIn("publication", cast(dict[str, object], restricted_route["mi_evidence"]))
+                receipt_reader.assert_not_called()
             current_application.client_authorizations = previous_authorizations
             execute.assert_not_called()
 
@@ -615,7 +631,7 @@ class OllamaMIHTTPTests(ServerHarness):
             application.aliases = RoutingAliasTable({alias_id: ClientRoutingProfile(profile_id=profile_id)})
             grants = {} if application.client_authorizations is None else dict(application.client_authorizations)
             grants[self.client_id] = ClientAuthorization(allowed_providers=("ollama",),
-                                                         blocked_resource_ids=("matching", "observer-unbound"))
+                blocked_resource_ids=("matching", "observer-unbound", "unattested-sibling"))
             application.client_authorizations = grants
             resource = self.plane.configuration.resource_by_id(resource_id)
             assert resource is not None

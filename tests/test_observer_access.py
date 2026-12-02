@@ -79,6 +79,8 @@ class ObserverAccessTests(ServerHarness):
         scoped = self.plane.service_issue_client_key({
             "label": "scoped", "role": "observer", "observe_route_client_id": self.client_id,
         })
+        resource_generation = self.plane.store.capture_observer_resource_generation(self.client_id)
+        assert resource_generation is not None
         headers = {"Authorization": f"Bearer {scoped['api_key']}"}
         decision_id = "rd-" + "1" * 32
         query = {"decision_id": decision_id}
@@ -87,8 +89,10 @@ class ObserverAccessTests(ServerHarness):
         payload = json.dumps({**projected, "mi_participated": False, "mi_utilization": None}).encode()
         store = self.plane.store
         with patch("scarcity_router.server_store._OBSERVER_ROUTE_LIMIT", 1):
-            store.retain_observer_route(self.client_id, "rd-" + "0" * 32, b"older", equivalence=b"older")
-            store.retain_observer_route(self.client_id, decision_id, payload, equivalence=b"same cut")
+            store.retain_observer_route(self.client_id, "rd-" + "0" * 32, b"older", equivalence=b"older",
+                                        resource_generation=resource_generation)
+            store.retain_observer_route(self.client_id, decision_id, payload, equivalence=b"same cut",
+                                        resource_generation=resource_generation)
             self.assertIsNone(store.get_observer_route(cast(str, scoped["client_id"]), "rd-" + "0" * 32))
         self.assertEqual((200, {**projected, "mi_evidence": {"status": "not_used"}}),
                          self.exchange("POST", path, query, headers=headers, with_session=False)[:2])
@@ -96,20 +100,25 @@ class ObserverAccessTests(ServerHarness):
             missing_id = "rd-" + suffix * 32
             missing = {**projected, "decision_id": missing_id}
             payload_without_proof = json.dumps({**missing, **participation, "mi_utilization": None}).encode()
-            store.retain_observer_route(self.client_id, missing_id, payload_without_proof, equivalence=payload_without_proof)
+            store.retain_observer_route(self.client_id, missing_id, payload_without_proof,
+                equivalence=payload_without_proof, resource_generation=resource_generation)
             self.assertEqual((200, {**missing, "mi_evidence": {"status": "unverifiable"}}), self.exchange(
                 "POST", path, {"decision_id": missing_id}, headers=headers, with_session=False)[:2])
-        store.retain_observer_route(self.client_id, decision_id, b"another receipt", equivalence=b"same cut")
+        store.retain_observer_route(self.client_id, decision_id, b"another receipt", equivalence=b"same cut",
+                                    resource_generation=resource_generation)
         self.assertEqual((self.client_id, payload), store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
-        store.retain_observer_route(self.client_id, decision_id, b"different receipt", equivalence=b"different cut")
-        store.retain_observer_route(self.client_id, decision_id, payload, equivalence=b"same cut")
+        store.retain_observer_route(self.client_id, decision_id, b"different receipt", equivalence=b"different cut",
+                                    resource_generation=resource_generation)
+        store.retain_observer_route(self.client_id, decision_id, payload, equivalence=b"same cut",
+                                    resource_generation=resource_generation)
         self.assertEqual(404, self.exchange("POST", path, query, headers=headers, with_session=False)[0])
         for invalid in ({"decision_id": "rd-1"}, {**query, "extra": True}, {"decision_id": "0" * 257}):
             self.assertEqual(400, self.exchange("POST", path, invalid, headers=headers, with_session=False)[0])
         self.assertEqual(401, self.exchange("GET", "/v1/models", headers=headers, with_session=False)[0])
         readable_id = "rd-" + "4" * 32
         readable = json.dumps({**projected, "decision_id": readable_id, "mi_participated": False, "mi_utilization": None}).encode()
-        store.retain_observer_route(self.client_id, readable_id, readable, equivalence=readable)
+        store.retain_observer_route(self.client_id, readable_id, readable, equivalence=readable,
+                                    resource_generation=resource_generation)
         readable_query = {"decision_id": readable_id}
         self.assertEqual(200, self.exchange("POST", path, readable_query, headers=headers, with_session=False)[0])
         self.plane.service_revoke_client_key(self.client_id)
@@ -142,6 +151,19 @@ class ObserverAccessTests(ServerHarness):
         self.assertIsNotNone(store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
         store.invalidate_observer_routes_for_resource(resource_id)
         self.assertIsNone(store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
+
+        generic_id = "rd-" + "a" * 32
+        generic_payload = json.dumps({"schema_version": 1, "decision_id": generic_id, "outcome": "rejected",
+            "model": None, "reason": {"code": "no_eligible_target"}, "mi_participated": True,
+            "mi_utilization": {"source": "synthetic"}, "_visibility_resource_ids": [],
+            "_mi_visibility_bindings": [{"resource_id": resource_id,
+                "identity": {"provider": "ollama", "model": "synthetic-model", "variant": "unconfigured"}}]}).encode()
+        stale_epoch = store.capture_observer_resource_generation(self.client_id)
+        assert stale_epoch is not None
+        store.invalidate_observer_routes_for_resource(resource_id)
+        store.retain_observer_route(self.client_id, generic_id, generic_payload, equivalence=generic_payload,
+            resource_generation=stale_epoch)
+        self.assertIsNone(store.get_observer_route(cast(str, scoped["client_id"]), generic_id))
 
     def test_retired_source_refusal_stays_unavailable_after_same_id_readoption(self) -> None:
         from scarcity_router.model_inventory import source_resource_id
@@ -562,6 +584,21 @@ class ObserverDecisionProjectionTests(TestCase):
         route: dict[str, object] = {"decision_id": "rd-" + "a" * 32, "target": None,
             "reason_codes": ["no_eligible_target"],
             "selection": {"closest_candidates": candidates, "excluded": []},
+            "target_exclusions": []}
+        projected = project_route_decision(route)
+        self.assertIsNone(projected["model"])
+        self.assertEqual({"code": "no_eligible_target"}, projected["reason"])
+
+    def test_closest_selector_candidate_does_not_hide_other_excluded_identity(self) -> None:
+        closest = ModelIdentity("ollama", "closest", "unconfigured")
+        excluded = ModelIdentity("ollama", "excluded", "unconfigured")
+        def candidate(identity: ModelIdentity) -> dict[str, object]:
+            return {"identity": identity.to_dict(), "reason_codes": ["hard_constraint_failed"],
+                    "exclusion_stage": "hard_constraint", "hard_constraint_failures": []}
+
+        route: dict[str, object] = {"decision_id": "rd-" + "c" * 32, "target": None,
+            "reason_codes": ["no_eligible_target"],
+            "selection": {"closest_candidates": [candidate(closest)], "excluded": [candidate(excluded)]},
             "target_exclusions": []}
         projected = project_route_decision(route)
         self.assertIsNone(projected["model"])

@@ -3280,12 +3280,15 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
                      == (hard.required_model.provider, hard.required_model.model))
                 and (hard.required_variant is None or identity.variant == hard.required_variant))
 
-    def relevant(resource: ResourceIdentity, identity: ModelIdentity) -> bool:
-        return ((pin is None or (pin.resource_id == resource.resource_id and identity == pin.model))
+    def route_identity_matches(identity: ModelIdentity) -> bool:
+        return ((pin is None or identity == pin.model)
                 and (pin_model is None or (identity.provider, identity.model) == (pin_model.provider, pin_model.model))
                 and (pin_variant is None or identity.variant == pin_variant)
                 and matches_required_identity(identity)
                 and (request.candidate_identities is None or identity in request.candidate_identities))
+
+    def relevant(resource: ResourceIdentity, identity: ModelIdentity) -> bool:
+        return (pin is None or pin.resource_id == resource.resource_id) and route_identity_matches(identity)
 
     def observe_mi_check(resource: ResourceIdentity, identities: tuple[ModelIdentity, ...], blocked: bool) -> None:
         nonlocal mi_participated
@@ -3480,8 +3483,8 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
                 evaluated = _run_selection(request, local, requirement, profile_id,
                                            resource_snapshots=_resource_snapshots(gate, entry))
                 evaluation = evaluated.selected or (evaluated.excluded[0] if evaluated.excluded else None)
-                if not mi_participated and evaluation is not None:
-                    mi_participated = checked_mi_limit(entry, evaluation, gate.entry)
+                if evaluation is not None and checked_mi_limit(entry, evaluation, gate.entry):
+                    mi_participated = True
                 if evaluated.selected is not None:
                     evaluations_by_resource[gate.entry.identity.resource_id] = evaluated.selected
                     rank = candidate_ranking_key(evaluated.selected, request.policy.preference_order,
@@ -3537,7 +3540,9 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
             evaluations = (*selection.alternatives, *selection.excluded)
             if selection.selected is not None:
                 evaluations = (*evaluations, selection.selected)
-            mi_participated = any(checked_mi_limit(entries[item.identity], item) for item in evaluations)
+            for item in evaluations:
+                if checked_mi_limit(entries[item.identity], item):
+                    mi_participated = True
     target_exclusions = tuple(sorted(
         (*(_target_exclusion(gate) for gate in gates if not gate.qualified), *resource_exclusions),
         key=lambda item: (item.resource_id, item.model or "", item.variant or "", item.stage),
@@ -3587,10 +3592,11 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
                 key=lambda item: (item[0], item[1].provider, item[1].model, item[1].variant))),
             observer_output_floor_from_cap=(request.request.maximum_output_tokens is not None
                 and request.request.maximum_output_tokens == hard.minimum_output_tokens),
-            observer_candidate_identities=(
-            frozenset(entry.identity for entry in request.catalog.entries if matches_required_identity(entry.identity))
-            if has_required_identity else None
-         ), observer_token_refusals=tuple(
+            observer_candidate_identities=(frozenset(
+                entry.identity for entry in request.catalog.entries if route_identity_matches(entry.identity)
+            ) if (pin is not None or pin_model is not None or pin_variant is not None
+                  or has_required_identity or request.candidate_identities is not None) else None),
+            observer_token_refusals=tuple(
              (gate.entry.identity.resource_id, code, constraint, required, actual)
              for gate in gates for code, constraint, required, actual in gate.token_refusals
          ), observer_gate_exclusions=(*effort_exclusions, *(
