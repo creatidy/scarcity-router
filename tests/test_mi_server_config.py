@@ -860,7 +860,9 @@ class OllamaMIHTTPTests(ServerHarness):
         register("alias", attested_id="matching")
         at_limit = select(4096)
         route = cast(dict[str, object], at_limit["route"])
-        selected = cast(dict[str, object], route["target"])
+        target = route["target"]
+        self.assertIsNotNone(target, at_limit)
+        selected = cast(dict[str, object], target)
         selected_resource = selected["resource"]
         self.assertIsNotNone(selected_resource, at_limit)
         self.assertEqual("matching", cast(dict[str, object], selected_resource)["resource_id"])
