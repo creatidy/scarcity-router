@@ -47,6 +47,7 @@ from scarcity_router.resource_state import (
     ResourceStateSnapshot,
     RegistrySnapshot,
 )
+from scarcity_router.policy import ReservationRule, UserPolicy
 from scarcity_router.routing_core import (
     ROUTE_STATUS_NO_SOLUTION,
     ROUTE_STATUS_SELECTED,
@@ -66,7 +67,7 @@ from scarcity_router.routing_core import (
     route_request,
 )
 from scarcity_router.observer_contract import project_route_decision
-from scarcity_router.selector import neutral_selector_policy
+from scarcity_router.selector import SelectorPolicy, neutral_selector_policy
 from scarcity_router.server_config import SourceConfig, SourceContextEvidence
 from scarcity_router.selection_types import (
     CapabilityAssessment,
@@ -561,6 +562,65 @@ def _pin(
 
 
 class DynamicResourceRoutingTests(unittest.TestCase):
+    def test_same_model_resource_stage_conflicts_are_generic_unpinned(self) -> None:
+        sources = SourceRegistry()
+        sources.sync_configuration((
+            SourceConfig("a-source", "codex_subscription", "A", "worker-a",
+                         allowed_models=("synthetic-model",), capacity_scope_ids=("codex",)),
+            SourceConfig("b-source", "codex_subscription", "B", "worker-b",
+                         allowed_models=("synthetic-model",), capacity_scope_ids=("other",)),
+        ))
+        for source_id, worker_id in (("a-source", "worker-a"), ("b-source", "worker-b")):
+            _ = sources.apply_inventory(ModelInventoryReport(worker_id=worker_id, sources=(SourceInventory(
+                source_id=source_id, adapter_id=f"codex:{source_id}", kind="codex_subscription",
+                observed_at=T_OBS, auth_state="authenticated", runtime_name="codex", runtime_version="1",
+                models=(DiscoveredModel("synthetic-model", ("high",)),),
+            ),)))
+        registrations = sources.derived_registrations()
+        observations: dict[str, ResourceStateSnapshot] = {}
+        windows = _snap("openai", five=10, weekly=100, extra_scopes={"other": 0}).windows
+        for registration in registrations:
+            scope = "codex" if registration.identity.resource_id.startswith("a-source:") else "other"
+            observations[registration.identity.resource_id] = replace(
+                _observation(registration.identity),
+                quota_facts=tuple(QuotaFact("provider_telemetry", item) for item in windows if item.scope_id == scope),
+            )
+        policy = SelectorPolicy("balanced", UserPolicy(1, "degraded", "advisory", (
+            ReservationRule("protect-codex", CapacityScopeRef("openai", "codex"),
+                            "tokens", "five_hour", 50, "L2"),
+        ), ()))
+        request = RouteRequest(
+            catalog=sources.derived_catalog_entries(ModelCatalog(None, None, ())), profiles=TaskProfileCatalog(()),
+            registry_snapshot=_registry_snapshot(list(registrations), observations), policy=policy,
+            evaluated_at=EVAL_AT,
+            capacity_snapshots=(_snap("openai", five=10, weekly=100, extra_scopes={"other": 0}),),
+            request=RequestBinding(), task_requirement=TaskRequirement("L0", CapabilityMinima(), HardConstraints()),
+            client_authorization=ClientAuthorization(allowed_providers=("openai",)),
+        )
+        refusal = route_request(request)
+        self.assertIsNone(request.request.pinned_target)
+        self.assertIn(("a-source:synthetic-model:high", refusal.selection.excluded[0].identity,
+                       "reservation", "reservation_blocked"), refusal.observer_selector_refusals)
+        self.assertIn(("b-source:synthetic-model:high", refusal.selection.excluded[0].identity,
+                       "capacity", "capacity_unavailable"), refusal.observer_selector_refusals)
+        alias_projection = project_route_decision(public_route_document(refusal, request),
+            gate_exclusions=refusal.observer_gate_exclusions,
+            selector_refusals=refusal.observer_selector_refusals,
+            selector_resources=refusal.observer_selector_resources, include_provenance=True)
+        self.assertIsNone(alias_projection["model"])
+        self.assertEqual({"code": "no_eligible_target"}, alias_projection["reason"])
+
+        pinned = replace(request, request=RequestBinding(pinned_target=PinnedTarget(
+            "a-source:synthetic-model:high", refusal.selection.excluded[0].identity,
+        )))
+        pinned_refusal = route_request(pinned)
+        pinned_projection = project_route_decision(public_route_document(pinned_refusal, pinned),
+            gate_exclusions=pinned_refusal.observer_gate_exclusions,
+            selector_refusals=pinned_refusal.observer_selector_refusals,
+            selector_resources=pinned_refusal.observer_selector_resources, include_provenance=True)
+        self.assertEqual(refusal.selection.excluded[0].identity.to_dict(), pinned_projection["model"])
+        self.assertEqual({"code": "reservation_blocked", "stage": "reservation"}, pinned_projection["reason"])
+
     def test_alias_gate_ambiguity_is_route_scoped_and_exact_pin_is_not(self) -> None:
         first = ModelIdentity("openai", "first-model", "unconfigured")
         second = ModelIdentity("openai", "second-model", "unconfigured")
