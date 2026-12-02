@@ -1835,6 +1835,51 @@ class ServerStore:
                 for resource_id in resource_ids
             }
 
+    def observer_source_resource_models(
+        self, source_ids: tuple[str, ...],
+    ) -> dict[str, frozenset[tuple[str, str | None]] | None]:
+        """Return typed source model bindings for retained route resources."""
+        sources = {v_safe_id(item, "store.source_id") for item in source_ids}
+        if not sources:
+            return {}
+        with self._lock:
+            rows = _fetch_rows(self._connection,
+                "SELECT client_id, decision_id, payload, digest FROM observer_route_decisions "
+                + "WHERE payload IS NOT NULL")
+            models: dict[str, set[tuple[str, str | None]]] = {}
+            incomplete: set[str] = set()
+            for row in rows:
+                client_id = cast(object, row["client_id"])
+                decision_id = cast(object, row["decision_id"])
+                payload = cast(object, row["payload"])
+                digest = cast(object, row["digest"])
+                if (not isinstance(client_id, str) or not isinstance(decision_id, str)
+                        or not isinstance(payload, bytes) or not isinstance(digest, str)
+                        or self._observer_route_digest(client_id, decision_id, payload) != digest):
+                    continue
+                try:
+                    parsed_document = cast(object, json.loads(payload))
+                except (ValueError, TypeError, RecursionError):
+                    continue
+                if type(parsed_document) is not dict:
+                    continue
+                document = cast(dict[str, object], parsed_document)
+                disclosed = self._observer_route_resource_ids(document)
+                bound = self._observer_route_source_models(document)
+                for resource_id in disclosed:
+                    if resource_id.partition(":")[0] not in sources:
+                        continue
+                    binding = bound.get(resource_id)
+                    if binding is None:
+                        incomplete.add(resource_id)
+                    else:
+                        models.setdefault(resource_id, set()).add(binding)
+            resource_ids = models.keys() | incomplete
+            return {
+                resource_id: None if resource_id in incomplete else frozenset(models[resource_id])
+                for resource_id in resource_ids
+            }
+
     @staticmethod
     def _observer_route_resource_ids(document: dict[str, object]) -> set[str]:
         disclosed_ids: set[str] = set()
@@ -1874,6 +1919,26 @@ class ServerStore:
                     and all(character in "0123456789abcdef" for character in fingerprint)):
                 fingerprints[resource_id] = fingerprint
         return fingerprints
+
+    @staticmethod
+    def _observer_route_source_models(
+        document: dict[str, object],
+    ) -> dict[str, tuple[str, str | None]]:
+        value = document.get("_source_resource_incarnations")
+        if not isinstance(value, list):
+            return {}
+        models: dict[str, tuple[str, str | None]] = {}
+        for item in cast(list[object], value):
+            if not isinstance(item, dict):
+                continue
+            binding = cast(dict[str, object], item)
+            resource_id = binding.get("resource_id")
+            model = binding.get("model")
+            variant = binding.get("variant")
+            if (isinstance(resource_id, str) and isinstance(model, str)
+                    and (variant is None or isinstance(variant, str))):
+                models[resource_id] = (model, variant)
+        return models
 
     def _invalidate_observer_routes_in_transaction(
         self, resources: set[str], sources: set[str] | None = None,

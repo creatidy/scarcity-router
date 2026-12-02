@@ -463,14 +463,6 @@ def _source_registration_incarnation_fingerprint(registration: ResourceRegistrat
     return hashlib.sha256(rendered.encode("utf-8")).hexdigest()
 
 
-def _source_resource_model_variant(resource_id: str, source_id: str) -> tuple[str, str | None] | None:
-    prefix = f"{source_id}:"
-    if not resource_id.startswith(prefix):
-        return None
-    model, separator, variant = resource_id[len(prefix):].partition(":")
-    return model, variant if separator else None
-
-
 class ControlPlane:
     """The administration and control surface of one server component."""
 
@@ -1482,12 +1474,18 @@ class ControlPlane:
                 resource_id for resource_id in bound_resource_ids if is_source_resource_id(resource_id)
             }
             if source_resource_ids:
-                fingerprints = {
-                    registration.identity.resource_id: _source_registration_incarnation_fingerprint(registration)
+                source_registrations = {
+                    registration.identity.resource_id: registration
                     for registration in self._source_registry.derived_registrations()
                 }
                 projection["_source_resource_incarnations"] = [
-                    {"resource_id": resource_id, "fingerprint": fingerprints.get(resource_id)}
+                    {"resource_id": resource_id,
+                     "fingerprint": (_source_registration_incarnation_fingerprint(source_registrations[resource_id])
+                                     if resource_id in source_registrations else None),
+                     "model": (source_registrations[resource_id].identity.model
+                               if resource_id in source_registrations else None),
+                     "variant": (source_registrations[resource_id].identity.variant
+                                 if resource_id in source_registrations else None)}
                     for resource_id in sorted(source_resource_ids)
                 ]
             # Equal projections and cuts are equivalent even across receipt IDs.
@@ -3240,35 +3238,38 @@ class ControlPlane:
             if changed_evidence:
                 context_evidence_changes[previous.source_id] = changed_evidence
         policy_source_ids = set(allowed_model_changes) | set(context_evidence_changes)
-        retained_policy_bindings = self._store.observer_source_resource_incarnations(
+        retained_policy_models = self._store.observer_source_resource_models(
             tuple(sorted(policy_source_ids))
         )
         source_policy_resource_ids: set[str] = set()
         source_policy_observation_clear_resource_ids: set[str] = set()
-        source_resource_ids = set(retained_policy_bindings)
-        source_resource_ids.update(
-            registration.identity.resource_id for registration in self._source_registry.derived_registrations()
-            if is_source_resource_id(registration.identity.resource_id)
-        )
-        source_resource_ids.update(
-            resource_id for resource_id in self._observations if is_source_resource_id(resource_id)
-        )
-        for resource_id in source_resource_ids:
-            source_id, separator, _suffix = resource_id.partition(":")
-            if not separator:
-                continue
-            model_variant = _source_resource_model_variant(resource_id, source_id)
-            if model_variant is None:
-                continue
-            model, variant = model_variant
-            if (model in allowed_model_changes.get(source_id, set())
-                    or (variant is not None
-                        and (model, variant) in context_evidence_changes.get(source_id, set()))
-                    or (variant is None
-                        and (model, PLAN_LANE_VARIANT) in context_evidence_changes.get(source_id, set()))):
-                source_policy_resource_ids.add(resource_id)
-            if model in removed_model_changes.get(source_id, set()):
-                source_policy_observation_clear_resource_ids.add(resource_id)
+        models_by_resource: dict[str, set[tuple[str, str | None]]] = {}
+        for resource_id, model_variants in retained_policy_models.items():
+            if model_variants is None:
+                source_wide_invalidations.add(resource_id.partition(":")[0])
+            else:
+                models_by_resource.setdefault(resource_id, set()).update(model_variants)
+        for registration in self._source_registry.derived_registrations():
+            if is_source_resource_id(registration.identity.resource_id):
+                models_by_resource.setdefault(registration.identity.resource_id, set()).add(
+                    (registration.identity.model, registration.identity.variant)
+                )
+        for resource_id, observation in self._observations.items():
+            if is_source_resource_id(resource_id):
+                models_by_resource.setdefault(resource_id, set()).add(
+                    (observation.identity.model, observation.identity.variant)
+                )
+        for resource_id, model_variants in models_by_resource.items():
+            source_id = resource_id.partition(":")[0]
+            allowed_models = allowed_model_changes.get(source_id, set())
+            removed_models = removed_model_changes.get(source_id, set())
+            changed_evidence = context_evidence_changes.get(source_id, set())
+            for model, variant in model_variants:
+                evidence_variant = PLAN_LANE_VARIANT if variant is None else variant
+                if model in allowed_models or (model, evidence_variant) in changed_evidence:
+                    source_policy_resource_ids.add(resource_id)
+                if model in removed_models:
+                    source_policy_observation_clear_resource_ids.add(resource_id)
         changed_sources = set(source_wide_invalidations)
         source_ids_to_invalidate = set(source_wide_invalidations)
         source_ids_to_invalidate.update(

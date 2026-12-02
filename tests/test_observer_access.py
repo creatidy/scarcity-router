@@ -497,7 +497,7 @@ class ObserverAccessTests(ServerHarness):
 
     def test_source_allowlist_changes_only_invalidate_affected_models(self) -> None:
         source_id = "policy-source"
-        models = ("model-a", "model-b")
+        models = ("model-b", "model:tag")
         source = SourceConfig(source_id, "codex_subscription", "Synthetic", "worker-1",
                               allowed_models=models)
         inventory = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
@@ -517,22 +517,27 @@ class ObserverAccessTests(ServerHarness):
         with patch.object(self.plane, "_worker_id_exists", return_value=True):
             self.plane._save_config(ServerConfiguration(sources=(source,)))  # pyright: ignore[reportPrivateUsage]
             _ = self.plane.apply_combined_worker_report(report, (inventory,))
-        retained = tuple(self.retain_selected_source_decision(identity.resource_id,
-            ModelIdentity("openai", identity.model, "high"), suffix)
-            for identity, suffix in zip(identities, ("1", "2"), strict=True))
+        retained = {
+            identity.model: self.retain_selected_source_decision(identity.resource_id,
+                ModelIdentity("openai", identity.model, "high"), suffix)
+            for identity, suffix in zip(identities, ("1", "2"), strict=True)
+        }
 
         self.restart_plane()
-        expanded = replace(source, allowed_models=("model-a", "model-b", "model-c"))
+        expanded = replace(source, allowed_models=("model-b", "model-c", "model:tag"))
         with patch.object(self.plane, "_worker_id_exists", return_value=True):
             self.plane._save_config(replace(self.plane.configuration, sources=(expanded,)))  # pyright: ignore[reportPrivateUsage]
-        for observer_id, _observer_key, decision_id in retained:
+        for observer_id, _observer_key, decision_id in retained.values():
             self.assertIsNotNone(self.plane.store.get_observer_route(observer_id, decision_id))
 
         reduced = replace(expanded, allowed_models=("model-b", "model-c"))
         with patch.object(self.plane, "_worker_id_exists", return_value=True):
             self.plane._save_config(replace(self.plane.configuration, sources=(reduced,)))  # pyright: ignore[reportPrivateUsage]
-        first_observer, first_key, first_decision = retained[0]
-        second_observer, second_key, second_decision = retained[1]
+        readded = replace(reduced, allowed_models=("model-b", "model-c", "model:tag"))
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(replace(self.plane.configuration, sources=(readded,)))  # pyright: ignore[reportPrivateUsage]
+        first_observer, first_key, first_decision = retained["model:tag"]
+        second_observer, second_key, second_decision = retained["model-b"]
         self.assertIsNone(self.plane.store.get_observer_route(first_observer, first_decision))
         self.assertIsNotNone(self.plane.store.get_observer_route(second_observer, second_decision))
         status, response, _ = self.exchange("POST", "/observer/v1/decision", {"decision_id": first_decision},
