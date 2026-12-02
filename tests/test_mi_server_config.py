@@ -803,6 +803,7 @@ class OllamaMIHTTPTests(ServerHarness):
             application.mi_server = previous_mi_server
             if alias_resource_added:
                 self.plane.service_remove_resource(resource_id)
+            self.plane.service_remove_resource("unattested-sibling")
         self.plane.service_revoke_client_key(observer["client_id"])
         self.assertEqual(401, lookup(accepted, observer["api_key"])[0])
         return replacement
