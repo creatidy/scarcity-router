@@ -1748,7 +1748,13 @@ class ServerStore:
 
     def invalidate_observer_routes_for_resource(self, resource_id: str) -> None:
         """Tombstone retained decisions whose exact candidate used this resource."""
-        _ = v_safe_id(resource_id, "store.resource_id")
+        self.invalidate_observer_routes_for_resources((resource_id,))
+
+    def invalidate_observer_routes_for_resources(self, resource_ids: tuple[str, ...]) -> None:
+        """Bump the resource epoch and tombstone decisions tied to changed resources."""
+        resources = {v_safe_id(item, "store.resource_id") for item in resource_ids}
+        if not resources:
+            return
         with self._lock:
             try:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
@@ -1768,11 +1774,21 @@ class ServerStore:
                     if type(document) is not dict:
                         continue
                     source_ids = document.get("_visibility_resource_ids")
+                    mi_bindings = document.get("_mi_visibility_bindings")
+                    disclosed_ids: set[str] = set()
+                    if isinstance(source_ids, list):
+                        disclosed_ids.update(item for item in cast(list[object], source_ids) if isinstance(item, str))
+                    if isinstance(mi_bindings, list):
+                        for item in cast(list[object], mi_bindings):
+                            if isinstance(item, dict):
+                                binding = cast(dict[str, object], item)
+                                resource_id_value = binding.get("resource_id")
+                                if isinstance(resource_id_value, str):
+                                    disclosed_ids.add(resource_id_value)
                     legacy_candidate = ("_visibility_resource_ids" not in document
                                         and document.get("outcome") == "rejected"
                                         and document.get("model") is not None)
-                    matching_source = (isinstance(source_ids, list)
-                        and any(isinstance(item, str) and item == resource_id for item in cast(list[object], source_ids)))
+                    matching_source = bool(resources & disclosed_ids)
                     if legacy_candidate or matching_source:
                         _ = self._connection.execute(
                             "UPDATE observer_route_decisions SET payload = NULL, digest = NULL, equivalence = NULL "

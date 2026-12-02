@@ -2277,6 +2277,7 @@ class RouteDecision:
     observer_candidate_identities: frozenset[ModelIdentity] | None = field(default=None, compare=False, repr=False)
     observer_mi_blocked: frozenset[ModelIdentity] = field(default=frozenset(), compare=False, repr=False)
     observer_mi_blocked_resources: tuple[tuple[str, ModelIdentity], ...] = field(default=(), compare=False, repr=False)
+    observer_mi_resource_bindings: tuple[tuple[str, ModelIdentity], ...] = field(default=(), compare=False, repr=False)
     observer_output_floor_from_cap: bool = field(default=False, compare=False, repr=False)
     observer_identity_refusals: tuple[tuple[str, ModelIdentity, str, str], ...] = field(default=(), compare=False, repr=False)
     observer_gate_token_refusals: tuple[tuple[str, ModelIdentity, str, str, int, int], ...] = field(default=(), compare=False, repr=False)
@@ -3270,6 +3271,7 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
     mi_exclusions: set[tuple[str, ModelIdentity]] = set()
     mi_blocked: set[ModelIdentity] = set()
     mi_blocked_resources: set[tuple[str, ModelIdentity]] = set()
+    mi_participation_bindings: set[tuple[str, ModelIdentity]] = set()
     identity_refusals: set[tuple[str, ModelIdentity, str, str]] = set()
 
     def matches_required_identity(identity: ModelIdentity) -> bool:
@@ -3292,6 +3294,7 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
         previous = _mi_resource_blocks(before_mi_request, resource)
         matching = tuple(identity for identity in identities if identity not in previous and relevant(resource, identity))
         mi_exclusions.update((resource.resource_id, identity) for identity in matching)
+        mi_participation_bindings.update((resource.resource_id, identity) for identity in matching)
         # Called only after this resource passed the originating client's authorization gate.
         if blocked:
             mi_blocked.update(matching)
@@ -3312,6 +3315,17 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
         if (before is None or not matches_required_identity(entry.identity)
                 or evaluation.exclusion_stage in ("execution", "policy_blackout")):
             return False
+        if resource is not None:
+            source_ids = ((resource.identity.resource_id,)
+                          if relevant(resource.identity, entry.identity) else ())
+        else:
+            mapped_ids = {resource_id for identity, resources in request.mi_resources
+                          if identity == entry.identity for resource_id in resources}
+            source_ids = tuple(gate.entry.identity.resource_id for gate in gates
+                               if gate.entry.identity.resource_id in mapped_ids
+                               and relevant(gate.entry.identity, entry.identity))
+        if not source_ids:
+            return False
         local = resource.capabilities if resource is not None else None
         for demand, effective, original, ceiling in (
             (requirement.hard_constraints.minimum_input_context_tokens, entry.hard_properties.input_context_tokens,
@@ -3321,6 +3335,7 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
         ):
             if (demand is not None and effective is not None and original is not None
                     and effective < original and (ceiling is None or effective < ceiling)):
+                mi_participation_bindings.update((resource_id, entry.identity) for resource_id in source_ids)
                 return True
         return False
 
@@ -3564,6 +3579,8 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
             observer_identity_refusals=tuple(identity_refusals),
             observer_mi_blocked_resources=tuple(sorted(mi_blocked_resources,
                 key=lambda item: (item[0], item[1].provider, item[1].model, item[1].variant))),
+            observer_mi_resource_bindings=tuple(sorted(mi_participation_bindings,
+                key=lambda item: (item[0], item[1].provider, item[1].model, item[1].variant))),
             observer_gate_token_refusals=observer_gate_token_refusals,
             observer_visible_resources=observer_visible_resources,
             observer_selector_resources=tuple(sorted(selector_sources,
@@ -3647,6 +3664,8 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
         pinned=has_pin,
         reason_codes=("route_selected",),
         mi_participated=mi_participated,
+        observer_mi_resource_bindings=tuple(sorted(mi_participation_bindings,
+            key=lambda item: (item[0], item[1].provider, item[1].model, item[1].variant))),
     )
 
 

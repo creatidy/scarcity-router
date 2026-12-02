@@ -7,6 +7,7 @@ import http.client
 import os
 import sqlite3
 import tempfile
+from datetime import datetime, timedelta, timezone
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import cast, override
@@ -14,12 +15,14 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from scarcity_router.control_api import ControlPlane, ProducerEvent, ProducerEventSnapshot, ProducerReplay
+from scarcity_router.errors import CapacityValidationError
 from scarcity_router.gateway_contracts import hash_client_key
 from scarcity_router.capacity import CapacityWindow
 from scarcity_router.model_inventory import DiscoveredModel, ModelInventoryReport, SourceInventory
 from scarcity_router.observer_contract import project_route_decision, project_snapshot
-from scarcity_router.resource_state import QuotaFact, ResourceHealth, ResourceIdentity, ResourceRegistration, ResourceStateSnapshot
+from scarcity_router.resource_state import QuotaFact, ResourceHealth, ResourceIdentity, ResourceRegistration, ResourceStateSnapshot, WorkerStateReport
 from scarcity_router.routing_core import ClientAuthorization
+from scarcity_router.selector import canonical_instant
 from scarcity_router.selection_types import ModelIdentity
 from scarcity_router.server_config import ResourceConfig, ServerConfiguration, SourceConfig
 from scarcity_router.server_store import MIGRATIONS, STORE_FILE_NAME, ServerStore, ServerStoreError
@@ -172,6 +175,31 @@ class ObserverAccessTests(ServerHarness):
             resource_ids=(resource_id,), resource_generation=generation)
         self.assertIsNotNone(store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
 
+        now = datetime.now(timezone.utc)
+        prior_inventory = report.sources[0]
+        rebound = ModelInventoryReport(worker_id=report.worker_id, sources=(SourceInventory(
+            source_id=prior_inventory.source_id, adapter_id=prior_inventory.adapter_id, kind=prior_inventory.kind,
+            observed_at=canonical_instant(now + timedelta(seconds=5)), auth_state=prior_inventory.auth_state,
+            runtime_name=prior_inventory.runtime_name, runtime_version=prior_inventory.runtime_version,
+            models=(DiscoveredModel("restricted-model", ("high", "medium")),)),))
+        medium_resource_id = source_resource_id("owned", "restricted-model", "medium")
+        registry_snapshot = self.plane.current_application().registry.registry_snapshot()
+        source_registration = next(item for item in registry_snapshot.entries if item.identity.resource_id == resource_id)
+        future_observation = canonical_instant(now + timedelta(days=1))
+        worker_report = WorkerStateReport(schema_version=1, worker_id="worker-1",
+            reported_at=canonical_instant(now + timedelta(days=1, seconds=1)),
+            resources=(ResourceStateSnapshot(schema_version=1, identity=source_registration.identity,
+                observed_at=future_observation, health=ResourceHealth(status="ok")),))
+        epoch_before_rejected_report = store.capture_observer_resource_generation(self.client_id)
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            with patch.object(store, "invalidate_observer_routes_for_resources") as invalidate:
+                with self.assertRaises(CapacityValidationError):
+                    _ = self.plane.apply_combined_worker_report(worker_report, (rebound,))
+                invalidate.assert_not_called()
+        self.assertEqual(epoch_before_rejected_report, store.capture_observer_resource_generation(self.client_id))
+        self.assertFalse(self.plane.current_application().registry.is_registered(medium_resource_id))
+        self.assertIsNotNone(store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
+
         retired = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
             source_id="owned", adapter_id="codex:owned", kind="codex_subscription",
             observed_at="2026-09-16T12:01:00.000Z", auth_state="authenticated",
@@ -184,6 +212,49 @@ class ObserverAccessTests(ServerHarness):
             self.plane._apply_source_inventory(report)  # pyright: ignore[reportPrivateUsage]
         self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
         self.assertIsNone(store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
+
+    def test_unchanged_unverified_zcode_inventory_preserves_refusal_history(self) -> None:
+        from scarcity_router.model_inventory import source_resource_id
+
+        source = SourceConfig("zcode", "zcode_subscription", "ZCode", "worker-1",
+                              allowed_models=("plan-managed",))
+        inventory = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
+            source_id="zcode", adapter_id="zcode:zcode", kind="zcode_subscription",
+            observed_at="2026-09-16T12:00:00.000Z", auth_state="unverified",
+            runtime_name="zcode", runtime_version="1",
+            models=(DiscoveredModel("plan-managed", ()),),
+        ),))
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(ServerConfiguration(sources=(source,)))  # pyright: ignore[reportPrivateUsage]
+            self.plane._apply_source_inventory(inventory)  # pyright: ignore[reportPrivateUsage]
+        resource_id = source_resource_id("zcode", "plan-managed")
+        self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+        scoped = self.plane.service_issue_client_key({
+            "label": "zcode refusal", "role": "observer", "observe_route_client_id": self.client_id,
+        })
+        store = self.plane.store
+        generation = store.capture_observer_resource_generation(self.client_id)
+        assert generation is not None
+        decision_id = "rd-" + "f" * 32
+        payload = json.dumps({"schema_version": 1, "decision_id": decision_id, "outcome": "rejected",
+            "model": {"provider": "zcode", "model": "plan-managed", "variant": "unconfigured"},
+            "reason": {"code": "hard_constraint_failed"}, "mi_participated": False,
+            "mi_utilization": None, "_visibility_resource_ids": [resource_id]}).encode()
+        store.retain_observer_route(self.client_id, decision_id, payload, equivalence=payload,
+            resource_ids=(resource_id,), resource_generation=generation)
+        epoch = store.capture_observer_resource_generation(self.client_id)
+        self.assertEqual(generation, epoch)
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            repeated = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
+                source_id="zcode", adapter_id="zcode:zcode", kind="zcode_subscription",
+                observed_at="2026-09-16T12:00:05.000Z", auth_state="unverified",
+                runtime_name="zcode", runtime_version="1",
+                models=(DiscoveredModel("plan-managed", ()),),
+            ),))
+            self.plane._apply_source_inventory(repeated)  # pyright: ignore[reportPrivateUsage]
+        self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+        self.assertEqual(epoch, store.capture_observer_resource_generation(self.client_id))
+        self.assertIsNotNone(store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
 
     def test_roles_are_hash_only_isolated_and_individually_revocable(self) -> None:
         records = {record.client_id: record for record in self.plane.store.list_client_keys()}

@@ -431,6 +431,12 @@ class ProducerSnapshot:
     discoveries: tuple[ProducerDiscovery, ...]
 
 
+def _source_registration_incarnation(registration: ResourceRegistration) -> ResourceRegistration:
+    capabilities = replace(registration.capabilities, context_evidence_valid_until=None,
+                           context_evidence_verified_at=None)
+    return replace(registration, capabilities=capabilities)
+
+
 class ControlPlane:
     """The administration and control surface of one server component."""
 
@@ -667,7 +673,9 @@ class ControlPlane:
         return source is not None and source.worker_id == worker_id
 
     @_producer_write
-    def _apply_source_inventory(self, inventory: ModelInventoryReport) -> None:
+    def _apply_source_inventory(
+        self, inventory: ModelInventoryReport, *, pending_observer_invalidations: set[str] | None = None,
+    ) -> None:
         """The endpoint's validated inventory sink (D-053).
 
         Applies the discovery document to the source registry (adopt /
@@ -686,17 +694,19 @@ class ControlPlane:
         current_registrations = {registration.identity.resource_id: registration
                                  for registration in self._source_registry.derived_registrations()}
         changed_derived = {resource_id for resource_id in (prior_registrations.keys() | current_registrations.keys())
-                           if prior_registrations.get(resource_id) != current_registrations.get(resource_id)}
-        for resource_id in sorted(changed_derived):
-            self._store.invalidate_observer_routes_for_resource(resource_id)
-        # Daybreak finding 3 (second half): an inventory that is NOT
-        # authenticated contradicts every observation this source's
-        # resources still hold — a previously-healthy snapshot must not
-        # keep a closed source looking available. Purge them; the next
-        # authenticated report re-applies fresh observations.
-        if inventory_sources := {
-            s.source_id for s in inventory.sources if s.auth_state != "authenticated"
-        }:
+                           if (_source_registration_incarnation(prior_registrations[resource_id])
+                               if resource_id in prior_registrations else None)
+                           != (_source_registration_incarnation(current_registrations[resource_id])
+                               if resource_id in current_registrations else None)}
+        # A healthy-but-unverified source such as ZCode is not an auth loss.
+        inventory_sources = {
+            source.source_id for source in inventory.sources
+            if source.auth_state != "authenticated" and not (
+                source.kind in AUTH_UNPROBEABLE_KINDS and source.auth_state == "unverified"
+            )
+        }
+        invalidated = set(changed_derived)
+        if inventory_sources:
             retired_resource_ids = {
                 rid
                 for rid in self._observations
@@ -707,7 +717,12 @@ class ControlPlane:
             )
             for resource_id in sorted(retired_resource_ids):
                 _ = self._observations.pop(resource_id, None)
-                self._store.invalidate_observer_routes_for_resource(resource_id)
+            invalidated.update(retired_resource_ids)
+        if invalidated:
+            if pending_observer_invalidations is None:
+                self._store.invalidate_observer_routes_for_resources(tuple(sorted(invalidated)))
+            else:
+                pending_observer_invalidations.update(invalidated)
         self._rebuild_application()
 
     def apply_worker_report(self, report: WorkerStateReport) -> None:
@@ -745,6 +760,7 @@ class ControlPlane:
             self._source_registry = copy.deepcopy(old_sources) if inventories else old_sources
             self._observations = dict(old_observations)
             self._publication_depth += 1
+            pending_observer_invalidations: set[str] = set()
             try:
                 source_ids: set[str] = set()
                 for inventory in inventories:
@@ -763,7 +779,8 @@ class ControlPlane:
                 for inventory in inventories:
                     if inventory.worker_id != report.worker_id:
                         raise ValueError("inventory worker does not match report")
-                    self._apply_source_inventory(inventory)
+                    self._apply_source_inventory(inventory,
+                        pending_observer_invalidations=pending_observer_invalidations)
                 if not inventories:
                     assert old_application is not None
                     staged = copy.copy(old_application)
@@ -786,6 +803,10 @@ class ControlPlane:
                     reported_at=report.reported_at, resources=applied,
                 )
                 self._apply_worker_report(accepted)
+                if pending_observer_invalidations:
+                    self._store.invalidate_observer_routes_for_resources(
+                        tuple(sorted(pending_observer_invalidations))
+                    )
                 self._publish_producer_change()
                 return accepted
             except Exception:
@@ -1365,6 +1386,10 @@ class ControlPlane:
             reference = result.get("mi_utilization") if participated else None
             cut = decision.mi_use.cut if participated and decision.mi_use is not None else None
             projection["mi_participated"] = participated
+            projection["_mi_visibility_bindings"] = [
+                {"resource_id": resource_id, "identity": identity.to_dict()}
+                for resource_id, identity in decision.observer_mi_resource_bindings
+            ] if participated else []
             if decision.target is not None:
                 projection["_visibility_resource_ids"] = [decision.target.resource.resource_id]
             source_ids = projection.get("_visibility_resource_ids")
@@ -1417,6 +1442,7 @@ class ControlPlane:
             source_client_id, payload = retained
             result = cast(dict[str, object], json.loads(payload))
             visibility_resource_ids = result.pop("_visibility_resource_ids", None)
+            mi_visibility_bindings = result.pop("_mi_visibility_bindings", None)
             if result.get("outcome") == "rejected" and result.get("model") is not None:
                 try:
                     model = ModelIdentity.from_dict(result["model"])
@@ -1434,6 +1460,8 @@ class ControlPlane:
             if participated is False:
                 result["mi_evidence"] = {"status": "not_used"}
             elif participated is not True or reference is None:
+                result["mi_evidence"] = {"status": "unverifiable"}
+            elif not self._observer_mi_provenance_is_currently_visible(source_client_id, mi_visibility_bindings):
                 result["mi_evidence"] = {"status": "unverifiable"}
             else:
                 with self._observer_proof_lock:
@@ -1519,6 +1547,25 @@ class ControlPlane:
         except Exception:
             # A local visibility-check failure must suppress details, not leak them.
             return False
+
+    def _observer_mi_provenance_is_currently_visible(self, source_client_id: str, value: object) -> bool:
+        if not isinstance(value, list) or not value:
+            return False
+        for item in cast(list[object], value):
+            if type(item) is not dict:
+                return False
+            binding = cast(dict[str, object], item)
+            resource_id = binding.get("resource_id")
+            identity_document = binding.get("identity")
+            if not isinstance(resource_id, str):
+                return False
+            try:
+                identity = ModelIdentity.from_dict(identity_document)
+            except (ValueError, TypeError):
+                return False
+            if not self._observer_candidate_is_currently_visible(source_client_id, identity, (resource_id,)):
+                return False
+        return True
 
     # ── Machine-interface control endpoints (M08 parity) ─────────────────
 
@@ -3041,13 +3088,16 @@ class ControlPlane:
             or (previous.endpoint_id is not None and
                 self._config.provider_by_id(previous.endpoint_id) != config.provider_by_id(previous.endpoint_id))
         }
-        resource_incarnations = {
+        previous_resources = {item.registration.identity.resource_id: item for item in self._config.resources}
+        current_resources = {item.registration.identity.resource_id: item for item in config.resources}
+        resource_ids = previous_resources.keys() | current_resources.keys()
+        resource_incarnations = {resource_id for resource_id in resource_ids
+            if previous_resources.get(resource_id) != current_resources.get(resource_id)}
+        resource_incarnations.update(
             previous.registration.identity.resource_id for previous in self._config.resources
-            if (current := config.resource_by_id(previous.registration.identity.resource_id)) is None
-            or current != previous
-            or (previous.endpoint_id is not None and
-                self._config.provider_by_id(previous.endpoint_id) != config.provider_by_id(previous.endpoint_id))
-        }
+            if previous.endpoint_id is not None
+            and self._config.provider_by_id(previous.endpoint_id) != config.provider_by_id(previous.endpoint_id)
+        )
         for resource_id in sorted(resource_incarnations):
             self._store.invalidate_observer_routes_for_resource(resource_id)
         if changed_source_incarnations:

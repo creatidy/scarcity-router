@@ -195,7 +195,10 @@ token minimum or excluded a relevant candidate at an MI admission gate.
 Only then is `publication` returned (`format_version`,
 `payload_schema`, `sha256`). `not_used` reflects the recorded decision and
 does not require a proof slot. `unverifiable` indicates that use was not
-recorded or that the evidence needed to prove it is missing or invalid.
+recorded or that the evidence needed to prove it is missing or invalid. Before
+returning a verified publication, Router rechecks the source resource binding
+and current client/administrator authorization; restricted evidence is
+`unverifiable` without its publication reference, not `not_used`.
 Changing the active publication does not relabel past decisions.
 Receipt verification allows one concurrent proof per observer and two in total.
 If busy, lookup returns `503` (`observer_proof_busy`) without a verification claim.

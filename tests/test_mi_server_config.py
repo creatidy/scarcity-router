@@ -539,6 +539,18 @@ class OllamaMIHTTPTests(ServerHarness):
                     reason = cast(dict[str, object], decision["reason"])
                     self.assertEqual(("minimum_input_context_tokens", "insufficient", "993", "992"),
                                      tuple(reason[field] for field in ("constraint", "reason", "required_value", "actual_value")))
+            current_application = self.plane.current_application()
+            previous_authorizations = current_application.client_authorizations
+            restricted_authorizations = {} if previous_authorizations is None else dict(previous_authorizations)
+            restricted_authorizations[self.client_id] = ClientAuthorization(allowed_providers=("ollama",),
+                blocked_resource_ids=("matching", "observer-unbound"))
+            current_application.client_authorizations = restricted_authorizations
+            status, restricted_evidence = lookup(accepted, observer["api_key"])
+            self.assertEqual(200, status, restricted_evidence)
+            restricted_route = cast(dict[str, object], restricted_evidence)
+            self.assertEqual({"status": "unverifiable"}, restricted_route["mi_evidence"])
+            self.assertNotIn("publication", cast(dict[str, object], restricted_route["mi_evidence"]))
+            current_application.client_authorizations = previous_authorizations
             execute.assert_not_called()
 
         missing = lookup("rd-" + "0" * 32, observer["api_key"])
