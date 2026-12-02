@@ -861,7 +861,9 @@ class OllamaMIHTTPTests(ServerHarness):
         at_limit = select(4096)
         route = cast(dict[str, object], at_limit["route"])
         selected = cast(dict[str, object], route["target"])
-        self.assertEqual("matching", cast(dict[str, object], selected["resource"])["resource_id"])
+        selected_resource = selected["resource"]
+        self.assertIsNotNone(selected_resource, at_limit)
+        self.assertEqual("matching", cast(dict[str, object], selected_resource)["resource_id"])
         self.assertIsNone(selected.get("reasoning_effort"))
         above = select(4097)
         refused = cast(dict[str, object], above["decision"])
