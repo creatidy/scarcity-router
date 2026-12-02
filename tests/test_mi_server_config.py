@@ -101,7 +101,14 @@ class MIServerConfigTests(unittest.TestCase):
         self.assertIsNone(denied.target)
         self.assertNotIn(pin.resource_id, {item.resource_id for item in denied.target_exclusions})
         self.assertTrue(denied.mi_participated)
-        projected = project_route_decision(public_route_document(denied, active), mi_blocked=denied.observer_mi_blocked)
+        self.assertEqual(((pin.resource_id, maximum),), denied.observer_mi_blocked_resources)
+        projected = project_route_decision(public_route_document(denied, active),
+            gate_exclusions=denied.observer_gate_exclusions,
+            candidate_identities=denied.observer_candidate_identities,
+            selector_refusals=denied.observer_selector_refusals,
+            selector_resources=denied.observer_selector_resources,
+            mi_blocked=denied.observer_mi_blocked,
+            mi_blocked_resources=denied.observer_mi_blocked_resources)
         self.assertEqual(maximum.to_dict(), projected["model"])
         self.assertEqual({"code": "resource_blocked", "stage": "authorization"}, projected["reason"])
 
@@ -520,6 +527,17 @@ class OllamaMIHTTPTests(ServerHarness):
         status, no_demand_projection = lookup(no_demand, observer["api_key"])
         self.assertEqual(200, status, no_demand_projection)
         self.assertEqual({"status": "not_used"}, cast(dict[str, object], no_demand_projection)["mi_evidence"])
+        single_resource_refusal, single_resource_result = route(993)
+        self.assertIsNone(single_resource_result["execution"])
+        status, exact_refusal = lookup(single_resource_refusal, observer["api_key"])
+        self.assertEqual(200, status, exact_refusal)
+        exact_decision = cast(dict[str, object], exact_refusal)
+        self.assertEqual({"provider": "ollama", "model": "synthetic-model", "variant": "unconfigured"},
+                         exact_decision["model"])
+        self.assertEqual({"status": "verified", "publication": asdict(original)}, exact_decision["mi_evidence"])
+        self.assertEqual({"code": "hard_constraint_failed", "stage": "hard_constraint",
+                          "constraint": "minimum_input_context_tokens", "reason": "insufficient",
+                          "required_value": "993", "actual_value": "992"}, exact_decision["reason"])
         _ = self.plane.service_add_resource({"endpoint_id": "local-ollama", "registration": {
             "identity": {"resource_id": "unattested-sibling", "provider": "ollama",
                          "model": "synthetic-model", "channel": "server_direct_http",
@@ -579,12 +597,13 @@ class OllamaMIHTTPTests(ServerHarness):
                 decision = cast(dict[str, object], result)
                 self.assertEqual({"schema_version", "decision_id", "outcome", "model", "reason", "mi_evidence"}, set(decision))
                 self.assertEqual((decision_id, outcome), (decision["decision_id"], decision["outcome"]))
-                self.assertEqual({"provider": "ollama", "model": "synthetic-model", "variant": "unconfigured"}, decision["model"])
                 self.assertEqual({"status": "verified", "publication": asdict(original)}, decision["mi_evidence"])
                 if outcome == "rejected":
-                    reason = cast(dict[str, object], decision["reason"])
-                    self.assertEqual(("minimum_input_context_tokens", "insufficient", "993", "992"),
-                                     tuple(reason[field] for field in ("constraint", "reason", "required_value", "actual_value")))
+                    self.assertIsNone(decision["model"])
+                    self.assertEqual({"code": "no_eligible_target"}, decision["reason"])
+                else:
+                    self.assertEqual({"provider": "ollama", "model": "synthetic-model", "variant": "unconfigured"},
+                                     decision["model"])
             current_application = self.plane.current_application()
             previous_authorizations = current_application.client_authorizations
             restricted_authorizations = {} if previous_authorizations is None else dict(previous_authorizations)

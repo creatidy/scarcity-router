@@ -166,6 +166,72 @@ class ObserverAccessTests(ServerHarness):
             resource_generation=stale_epoch)
         self.assertIsNone(store.get_observer_route(cast(str, scoped["client_id"]), generic_id))
 
+    def test_combined_report_publication_failure_keeps_observer_invalidation_atomic(self) -> None:
+        from scarcity_router.model_inventory import source_resource_id
+
+        now = datetime.now(timezone.utc)
+        observed_at = canonical_instant(now)
+        source = SourceConfig("owned", "codex_subscription", "Synthetic", "worker-1",
+                              allowed_models=("retired-model",))
+        inventory = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
+            source_id="owned", adapter_id="codex:owned", kind="codex_subscription", observed_at=observed_at,
+            auth_state="authenticated", runtime_name="codex", runtime_version="1",
+            models=(DiscoveredModel("retired-model", ("high",)),),
+        ),))
+        resource_id = source_resource_id("owned", "retired-model", "high")
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(ServerConfiguration(sources=(source,)))  # pyright: ignore[reportPrivateUsage]
+            self.plane._apply_source_inventory(inventory)  # pyright: ignore[reportPrivateUsage]
+
+        scoped = self.plane.service_issue_client_key({
+            "label": "atomicity observer", "role": "observer", "observe_route_client_id": self.client_id,
+        })
+        observer_id = cast(str, scoped["client_id"])
+        store = self.plane.store
+        generation = store.capture_observer_resource_generation(self.client_id)
+        assert generation is not None
+        decision_id = "rd-" + "7" * 32
+        payload = json.dumps({"schema_version": 1, "decision_id": decision_id, "outcome": "rejected",
+            "model": {"provider": "openai", "model": "retired-model", "variant": "high"},
+            "reason": {"code": "hard_constraint_failed"}, "mi_participated": False,
+            "mi_utilization": None, "_visibility_resource_ids": [resource_id]}).encode()
+        store.retain_observer_route(self.client_id, decision_id, payload, equivalence=payload,
+            resource_ids=(resource_id,), resource_generation=generation)
+        before = self.plane.producer_event_snapshot()
+        self.assertIsNotNone(store.get_observer_route(observer_id, decision_id))
+
+        original_invalidate = store._invalidate_observer_routes_in_transaction  # pyright: ignore[reportPrivateUsage]
+
+        def invalidate_then_fail(resources: set[str]) -> None:
+            original_invalidate(resources)
+            raise sqlite3.OperationalError("synthetic publication failure")
+
+        with patch.object(store, "_invalidate_observer_routes_in_transaction", side_effect=invalidate_then_fail):
+            with self.assertRaises(ServerStoreError):
+                _ = store.append_producer_event(before.cursor.epoch, '{"changed":true}',
+                    observer_resource_ids=(resource_id,))
+        self.assertEqual(generation, store.current_observer_resource_epoch())
+        self.assertIsNotNone(store.get_observer_route(observer_id, decision_id))
+        self.assertEqual((before.cursor.sequence, (), None),
+            store.read_producer_events(before.cursor.epoch, before.cursor.sequence))
+
+        retired = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
+            source_id="owned", adapter_id="codex:owned", kind="codex_subscription",
+            observed_at=canonical_instant(now + timedelta(seconds=5)), auth_state="authenticated",
+            runtime_name="codex", runtime_version="1", models=(),
+        ),))
+        report = WorkerStateReport(schema_version=1, worker_id="worker-1",
+            reported_at=canonical_instant(now + timedelta(seconds=10)), resources=())
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            with patch.object(store, "append_producer_event", side_effect=ServerStoreError("synthetic")):
+                with self.assertRaises(ServerStoreError):
+                    _ = self.plane.apply_combined_worker_report(report, (retired,))
+        self.assertEqual(generation, store.current_observer_resource_epoch())
+        self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+        self.assertIsNotNone(store.get_observer_route(observer_id, decision_id))
+        self.assertEqual((before.cursor.sequence, (), None),
+            store.read_producer_events(before.cursor.epoch, before.cursor.sequence))
+
     def test_retired_source_refusal_stays_unavailable_after_same_id_readoption(self) -> None:
         from scarcity_router.model_inventory import source_resource_id
 
@@ -621,6 +687,41 @@ class ObserverDecisionProjectionTests(TestCase):
             ), include_provenance=True)
         self.assertIsNone(projected["model"])
         self.assertEqual({"code": "no_eligible_target"}, projected["reason"])
+
+    def test_mi_block_and_selector_token_refusal_remain_generic(self) -> None:
+        identity = ModelIdentity("openai", "same-model", "unconfigured")
+        candidate = {"identity": identity.to_dict(), "reason_codes": ["hard_constraint_failed"],
+                     "exclusion_stage": "hard_constraint",
+                     "hard_constraint_failures": [{"constraint": "minimum_input_context_tokens",
+                                                    "reason": "context_limit_insufficient"}]}
+        route: dict[str, object] = {"decision_id": "rd-" + "e" * 32, "target": None,
+            "reason_codes": ["no_eligible_target"],
+            "selection": {"closest_candidates": [candidate], "excluded": []}, "target_exclusions": []}
+        projected = project_route_decision(route,
+            selector_resources=(("selector-resource", identity),),
+            selector_refusals=(("selector-resource", identity, "hard_constraint", "hard_constraint_failed"),),
+            mi_blocked=frozenset({identity}),
+            mi_blocked_resources=(("mi-resource", identity),), include_provenance=True)
+        self.assertIsNone(projected["model"])
+        self.assertEqual({"code": "no_eligible_target"}, projected["reason"])
+
+    def test_reservation_and_policy_refusal_stages_are_equivalent(self) -> None:
+        identity = ModelIdentity("openai", "reserved-model", "unconfigured")
+        candidate = {"identity": identity.to_dict(), "reason_codes": ["reservation_blocked"],
+                     "exclusion_stage": "policy", "hard_constraint_failures": []}
+        route: dict[str, object] = {"decision_id": "rd-" + "f" * 32, "target": None,
+            "reason_codes": ["no_eligible_target"],
+            "selection": {"closest_candidates": [candidate], "excluded": []},
+            "target_exclusions": [{"resource_id": "reservation-resource", "provider": "openai",
+                                   "model": "reserved-model", "stage": "policy",
+                                   "reason_codes": ["reservation_blocked"]}]}
+        projected = project_route_decision(route,
+            gate_exclusions=(("reservation-resource", identity),),
+            selector_resources=(),
+            selector_refusals=(("reservation-resource", identity, "reservation", "reservation_blocked"),),
+            include_provenance=True)
+        self.assertEqual(identity.to_dict(), projected["model"])
+        self.assertEqual({"code": "reservation_blocked", "stage": "policy"}, projected["reason"])
 
     def test_ambiguous_gate_token_refusals_do_not_name_a_candidate(self) -> None:
         first = ModelIdentity("ollama", "one", "unconfigured")

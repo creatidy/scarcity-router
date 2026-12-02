@@ -816,11 +816,9 @@ class ControlPlane:
                     reported_at=report.reported_at, resources=applied,
                 )
                 self._apply_worker_report(accepted)
-                if pending_observer_invalidations:
-                    self._store.invalidate_observer_routes_for_resources(
-                        tuple(sorted(pending_observer_invalidations))
-                    )
-                self._publish_producer_change()
+                self._publish_producer_change(
+                    observer_resource_ids=tuple(sorted(pending_observer_invalidations))
+                )
                 return accepted
             except Exception:
                 self._source_registry = old_sources
@@ -933,16 +931,24 @@ class ControlPlane:
     def _producer_cursor(self, sequence: int, payload: str) -> ProducerCursor:
         return ProducerCursor(self._producer_epoch, sequence, hashlib.sha256(payload.encode("utf-8")).hexdigest())
 
-    def _publish_producer_change(self) -> None:
+    def _publish_producer_change(self, *, observer_resource_ids: tuple[str, ...] = ()) -> None:
         if self._producer_faulted:
             raise ServerStoreError("producer requires restart after publication failure")
         try:
             self._store.check_producer_position(self._producer_epoch, self._producer_sequence)
             payload, semantic = self._producer_document()
             if semantic != self._producer_semantic:
-                self._producer_sequence = self._store.append_producer_event(self._producer_epoch, payload)
+                if observer_resource_ids:
+                    sequence = self._store.append_producer_event(
+                        self._producer_epoch, payload, observer_resource_ids=observer_resource_ids,
+                    )
+                else:
+                    sequence = self._store.append_producer_event(self._producer_epoch, payload)
+                self._producer_sequence = sequence
                 self._producer_semantic = semantic
                 self._producer_condition.notify_all()
+            elif observer_resource_ids:
+                self._store.invalidate_observer_routes_for_resources(observer_resource_ids)
             self._producer_payload = payload
         except Exception:
             self._producer_faulted = True

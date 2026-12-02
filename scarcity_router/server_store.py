@@ -1251,10 +1251,13 @@ class ServerStore:
                     _ = self._connection.execute("ROLLBACK")
                 raise ServerStoreError("producer epoch storage unavailable") from None
 
-    def append_producer_event(self, epoch: str, payload: str) -> int:
-        """Atomically append one bounded event and trim retained history."""
+    def append_producer_event(
+        self, epoch: str, payload: str, *, observer_resource_ids: tuple[str, ...] = (),
+    ) -> int:
+        """Atomically append a bounded event and invalidate changed observer resources."""
         if type(payload) is not str or len(payload.encode("utf-8")) > _PRODUCER_RECORD_BYTES:
             raise ServerStoreError("producer event exceeds storage bound")
+        changed_resources = {v_safe_id(item, "store.resource_id") for item in observer_resource_ids}
         with self._lock:
             try:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
@@ -1277,6 +1280,8 @@ class ServerStore:
                     discarded = cast(int, oldest["sequence"])
                     _ = self._connection.execute("DELETE FROM producer_events WHERE sequence = ?", (discarded,))
                     _ = self._connection.execute("UPDATE producer_stream SET retention_floor = ? WHERE id = 1", (discarded,))
+                if changed_resources:
+                    self._invalidate_observer_routes_in_transaction(changed_resources)
                 _ = self._connection.execute("COMMIT")
                 return sequence
             except sqlite3.Error:
@@ -1757,48 +1762,51 @@ class ServerStore:
         with self._lock:
             try:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
-                _ = self._connection.execute(
-                    "UPDATE observer_resource_epoch SET generation = generation + 1 WHERE id = 1"
-                )
-                rows = _fetch_rows(self._connection,
-                    "SELECT sequence, payload FROM observer_route_decisions WHERE payload IS NOT NULL")
-                for row in rows:
-                    payload = cast(object, row["payload"])
-                    if not isinstance(payload, bytes):
-                        continue
-                    try:
-                        document = cast(dict[str, object], json.loads(payload))
-                    except (ValueError, TypeError, RecursionError):
-                        continue
-                    if type(document) is not dict:
-                        continue
-                    source_ids = document.get("_visibility_resource_ids")
-                    mi_bindings = document.get("_mi_visibility_bindings")
-                    disclosed_ids: set[str] = set()
-                    if isinstance(source_ids, list):
-                        disclosed_ids.update(item for item in cast(list[object], source_ids) if isinstance(item, str))
-                    if isinstance(mi_bindings, list):
-                        for item in cast(list[object], mi_bindings):
-                            if isinstance(item, dict):
-                                binding = cast(dict[str, object], item)
-                                resource_id_value = binding.get("resource_id")
-                                if isinstance(resource_id_value, str):
-                                    disclosed_ids.add(resource_id_value)
-                    legacy_candidate = ("_visibility_resource_ids" not in document
-                                        and document.get("outcome") == "rejected"
-                                        and document.get("model") is not None)
-                    matching_source = bool(resources & disclosed_ids)
-                    if legacy_candidate or matching_source:
-                        _ = self._connection.execute(
-                            "UPDATE observer_route_decisions SET payload = NULL, digest = NULL, equivalence = NULL "
-                            + "WHERE sequence = ?",
-                            (row["sequence"],),
-                        )
+                self._invalidate_observer_routes_in_transaction(resources)
                 _ = self._connection.execute("COMMIT")
             except BaseException:
                 if self._connection.in_transaction:
                     _ = self._connection.execute("ROLLBACK")
                 raise
+
+    def _invalidate_observer_routes_in_transaction(self, resources: set[str]) -> None:
+        _ = self._connection.execute(
+            "UPDATE observer_resource_epoch SET generation = generation + 1 WHERE id = 1"
+        )
+        rows = _fetch_rows(self._connection,
+            "SELECT sequence, payload FROM observer_route_decisions WHERE payload IS NOT NULL")
+        for row in rows:
+            payload = cast(object, row["payload"])
+            if not isinstance(payload, bytes):
+                continue
+            try:
+                document = cast(dict[str, object], json.loads(payload))
+            except (ValueError, TypeError, RecursionError):
+                continue
+            if type(document) is not dict:
+                continue
+            source_ids = document.get("_visibility_resource_ids")
+            mi_bindings = document.get("_mi_visibility_bindings")
+            disclosed_ids: set[str] = set()
+            if isinstance(source_ids, list):
+                disclosed_ids.update(item for item in cast(list[object], source_ids) if isinstance(item, str))
+            if isinstance(mi_bindings, list):
+                for item in cast(list[object], mi_bindings):
+                    if isinstance(item, dict):
+                        binding = cast(dict[str, object], item)
+                        resource_id_value = binding.get("resource_id")
+                        if isinstance(resource_id_value, str):
+                            disclosed_ids.add(resource_id_value)
+            legacy_candidate = ("_visibility_resource_ids" not in document
+                                and document.get("outcome") == "rejected"
+                                and document.get("model") is not None)
+            matching_source = bool(resources & disclosed_ids)
+            if legacy_candidate or matching_source:
+                _ = self._connection.execute(
+                    "UPDATE observer_route_decisions SET payload = NULL, digest = NULL, equivalence = NULL "
+                    + "WHERE sequence = ?",
+                    (row["sequence"],),
+                )
 
     def capture_observer_resource_generation(self, source_client_id: str) -> int | None:
         """Capture the resource-configuration epoch for one observer-enabled route."""

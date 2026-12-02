@@ -190,6 +190,9 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
                         reason.update({"constraint": constraint, "reason": "insufficient",
                                        "required_value": str(required), "actual_value": str(actual)})
     if target is None and include_provenance and model is not None:
+        def normalized_stage(value: object) -> object:
+            return "policy" if value in ("reservation", "policy_blackout") else value
+
         exclusions = [_object(item) for item in _list(document.get("target_exclusions", []))]
         for resource_id, identity in gate_exclusions:
             if identity.to_dict() != model or resource_id in visibility_resource_ids:
@@ -200,16 +203,38 @@ def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, M
                         and exclusion.get("model") == identity.model):
                     stage = exclusion.get("stage")
                     codes = _list(exclusion.get("reason_codes", []))
-                    if stage != reason.get("stage") or reason.get("code") not in codes:
+                    if (normalized_stage(stage) != normalized_stage(reason.get("stage"))
+                            or reason.get("code") not in codes):
                         model, reason = None, {"code": "no_eligible_target"}
                         visibility_resource_ids.clear()
                         break
             if model is None:
                 break
         if model is not None:
+            mi_conflict = False
+            for resource_id, identity in mi_blocked_resources:
+                if identity.to_dict() != model:
+                    continue
+                resource_diagnoses = [(stage, code) for refused_resource, refused_identity, stage, code
+                                      in selector_refusals
+                                      if refused_resource == resource_id and refused_identity == identity]
+                if resource_diagnoses:
+                    if not any(normalized_stage(stage) == normalized_stage(reason.get("stage"))
+                               and code == reason.get("code") for stage, code in resource_diagnoses):
+                        mi_conflict = True
+                        break
+                elif (reason.get("code") != "resource_blocked"
+                      or reason.get("stage") != "authorization"):
+                    mi_conflict = True
+                    break
+            if mi_conflict:
+                model, reason = None, {"code": "no_eligible_target"}
+                visibility_resource_ids.clear()
+        if model is not None:
             for resource_id, identity, stage, code in selector_refusals:
                 if (identity.to_dict() == model and resource_id not in visibility_resource_ids
-                        and (stage != reason.get("stage") or code != reason.get("code"))):
+                        and (normalized_stage(stage) != normalized_stage(reason.get("stage"))
+                             or code != reason.get("code"))):
                     model, reason = None, {"code": "no_eligible_target"}
                     visibility_resource_ids.clear()
                     break
