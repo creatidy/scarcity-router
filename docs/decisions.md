@@ -6586,17 +6586,27 @@ adapter is removed merely to eliminate orchestration. See the actual Git source/
 
 ### U-015 - Claude subscription automation terms and source freshness
 
-- **Status:** Open, bounded offline investigation under #214 (2026-10-24).
-- **Source conflict:** The official Claude-plan Agent SDK support article allows
-  Pro/Max subscription usage and describes shared limits, while the official
-  Claude Code legal/compliance page restricts third-party OAuth use unless
-  expressly permitted. SDK availability is not an exemption or legal ruling.
-  The dated source URLs/package pins are in `poc-evidence.md`; do not silently
-  choose the permissive reading.
-- **Freshness gap:** Statusline quota fields have no original observation time
-  and may be delivered again by timers. Hook/file-read time is not a provider
-  refresh. Auth status/percentages do not prove model applicability, complete-path
-  no-PAYG, cancellation or settlement.
+- **Status:** Open after a bounded public-source refresh under #214 (2026-12-02).
+  The current URLs, source wording and npm metadata snapshot are recorded in
+  `poc-evidence.md#current-official-source-refresh-2026-12-02`; no package was
+  installed or executed.
+- **Source boundary:** The Claude-plan Agent SDK article, displayed as updated
+  2026-10-30, says Agent SDK and `claude -p` use can draw on subscription limits
+  under Claude-plan sign-in; its API-credit update describes a separate API-key/
+  Console path. Current Claude Code legal/compliance guidance
+  prohibits a developer from offering Claude.ai login or routing subscription
+  credentials on users' behalf, while describing a narrower hosted-unmodified-CLI
+  case where each user authenticates and is billed directly. These statements do
+  not establish which Router deployment/auth boundary is permitted. SDK
+  availability is not permission or a legal ruling. The EEA/Swiss individual
+  consumer terms have an additional scope-specific restriction on credential
+  sharing and automated use; they are not generalized to other audiences or
+  jurisdictions.
+- **Freshness gap:** Current status-line docs say rate-limit data appears only
+  after a first API response and can be replayed by event/timer script runs. They
+  still provide no original quota-observation timestamp. CLI auth-method output,
+  credential precedence and an estimated budget do not prove model applicability,
+  complete-path no-PAYG or actual billing/settlement.
 - **Containment:** Only a pure, unregistered partial parser with synthetic tests;
   no acquisition, OAuth extraction, subscription execution, new tool/workspace
   permission, provider/public-enum activation or claimed healthy quota. Accepted

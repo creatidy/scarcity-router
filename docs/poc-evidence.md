@@ -480,6 +480,28 @@ auth expiry, moving resets, original freshness/latency, billing/overflow/control
 enforced caps, hidden tools/calls, stream/interrupt/cleanup and serving identity
 need separately authorized evidence. None is inferred from offline fixtures.
 
+#### Current Official-Source Refresh (2026-12-02)
+
+Public documentation and npm `latest` metadata only; no package was downloaded,
+installed or executed, and no account, credential, prompt or inference was used.
+The refreshed findings do not activate the partial parser or resolve U-015.
+
+| Official source | Current evidence | Boundary |
+| --- | --- | --- |
+| [Claude-plan Agent SDK support](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan), displayed as updated 2026-10-30 | Says Agent SDK and `claude -p` use can draw subscription limits when run under Claude-plan sign-in; its 2026-10-07 update describes monthly API credits separately for API-key use through a linked Console organization. | Does not establish that a third-party Router may intermediate subscription OAuth or that an API-key path is subscription-backed. |
+| [Claude Code legal/compliance](https://code.claude.com/docs/en/legal-and-compliance) | Says a product hosting Claude Code must use the unmodified binary and, absent a separate agreement, commercial terms; end users authenticate with their own credentials and usage is billed directly to them. It also says developers may not offer Claude.ai login or route requests through subscription credentials on users' behalf, or collect/store/intermediate those credentials. It expressly preserves an end user's direct sign-in to the unmodified CLI, including when a platform hosts it. | The text distinguishes user-authenticated unmodified CLI hosting from third-party SDK/API mediation, but does not determine whether any specific Router deployment/auth boundary qualifies. No permissive legal conclusion is inferred. |
+| [Consumer Terms](https://www.anthropic.com/legal/consumer-terms), effective 2025-10-08 | For individual consumers resident in the EEA or Switzerland, prohibits sharing account credentials and automated/non-human access except through an API key or where explicitly permitted. | Jurisdiction- and audience-limited terms; not a global interpretation or Router-specific permission. |
+| [Claude Code status line](https://code.claude.com/docs/en/statusline.md) | The `rate_limits` object may be absent until the first API response; statusline scripts may also rerun on events/timers. | A timer rerun is not a new provider observation. The JSON still has no original quota-observation timestamp, so source freshness remains unproved. |
+| [CLI reference](https://code.claude.com/docs/en/cli-reference.md) and [authentication](https://code.claude.com/docs/en/authentication.md) | `claude auth status` JSON exposes `authMethod` (`none`, `claude.ai`, `oauth_token`, `api_key`, `api_key_helper`, or `third_party`) and may expose login expiry; credential precedence can select an API key above subscription OAuth. `--max-budget-usd` is an estimate that can overshoot. | Configuration or CLI auth status alone does not establish actual entitlement, complete-path no-PAYG, or billing settlement. No command was run. |
+| [Claude Code npm `latest`](https://registry.npmjs.org/%40anthropic-ai%2Fclaude-code/latest) | `2.1.334`, `sha512-yMCkuvXBNicF9La9cXZyo2J1Szz1tbiihk5Bu9bGf5+QkC+xvd7ECx5UEuHVFY/f8w+pVN90HRKyWYtyMZuHRw==`. | Registry metadata snapshot only; `latest` is mutable, package ABI/runtime behavior is not established, and the package is not adopted. |
+| [Agent SDK npm `latest`](https://registry.npmjs.org/%40anthropic-ai%2Fclaude-agent-sdk/latest) | `0.3.334`, `sha512-UfSIpsNBCW4f0/Fs4ibHrPGXEtV3IBjBlovWixYglr2I6l6VT3dl/5Dhz4Kb2xcslLTuSfgmoZf8tkV3UzC34Q==`. | Registry metadata snapshot only; `latest` is mutable, package ABI/runtime behavior is not established, and the package is not adopted. |
+
+The support article's subscription-usage description and the legal page's limits
+on third-party OAuth/intermediation leave the applicable boundary unresolved. The
+unmodified CLI/user-auth carve-out is not evidence that Router may collect or
+proxy credentials, and does not change the separate account, model, freshness,
+billing, tool, cancellation or live-acceptance gates above.
+
 ### Responses Subset Source Proof (2026-10-25, #181)
 
 This is source-shaped/synthetic protocol evidence, not an installed SDK/harness,
