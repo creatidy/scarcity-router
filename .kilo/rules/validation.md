@@ -75,6 +75,20 @@ it never authorizes a hidden model call.
   session/result capability is genuinely unavailable after bounded recovery, report
   the exact gate rather than bypassing it or declaring the repository has no eligible
   work.
+- `REQUEST_CHANGES` requires a concrete binding-requirement violation or material risk
+  in a supported scenario. Each blocker names the requirement/behavior, trigger,
+  evidence, practical consequence and minimal remediation; severity alone never makes
+  a P2 blocking. `findings` contains blockers only. Nonbinding suggestions are separate
+  and do not prevent APPROVE with empty blocking findings or require remediation/review.
+  `COMMENT` is a completed review with an exact material uncertainty/limitation. A
+  session failure without final JSON is an orchestrator `NO_RESULT`, never approval or
+  a code finding.
+- Bound each reviewer session to 60 minutes or 60 read-only source/Git/Forgejo calls,
+  whichever comes first. The orchestrator uses one deadline wakeup and stops a still-
+  busy session at expiry; no repeated short polls or automatic retries. Count every
+  dispatch, including `NO_RESULT`. Reviewers read the complete diff once and track
+  changed-path/hunk coverage; do not repeat successful reads without a new material
+  question or truncation.
 - Preserve source integrity, scoped permissions, no credentials/unapproved context,
   actual model/execution identity, terminal/native-session provenance and exact
   currentness. Do not infer backend identity from self-report/UI labels. Tests,

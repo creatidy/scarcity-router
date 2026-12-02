@@ -9,7 +9,10 @@ was separately accepted, and merge121ee3f/#212 closure are verified. No #20 reus
 
 D-081: independent correctness review includes applicable security assessment;
 security-critical PRs require rigorous review by a sufficiently capable model.
-P0/P1, unresolved material security findings and data-integrity risks block merge.
+Only confirmed binding-requirement violations or material supported-scenario risks
+block: each finding names the requirement/behavior, trigger, evidence, practical
+consequence and minimal remediation; severity alone never makes a P2 blocking.
+P0/P1 security and data-integrity defects remain blocking.
 Daybreak is not a PR merge gate; its final frozen-candidate project audit is a
 production-release gate, not an implementation/develop integration prerequisite.
 Under the authorized `/loop`, ordinary-accepted current PRs integrate without
@@ -89,6 +92,11 @@ outcomes or owner pauses; PR #209's unresolved SQLite risk remains paused.
   HTTP inference or a local receipt hierarchy. If the native session/result capability
   itself is genuinely unsupported, use bounded recovery and report that exact gate;
   never skip acceptance or call it repository-wide QUEUE_EMPTY.
+  Each review session is bounded to 60 minutes or 60 read-only source/Git/Forgejo calls,
+  whichever comes first. The orchestrator uses one deadline wakeup; at expiry it checks
+  once and stops a still-busy reviewer. Do not chain short busy polls, prompt repeatedly
+  for progress or automatically restart. A stopped/failed session without final JSON is
+  `NO_RESULT`, consumes its ordinal and is not approval or a code finding.
   Default to at most 10 whole-PR review invocations per issue delivery, including
   initial, COMMENT and retries. The completed #212/PR #213 maximum20 exception and
   all #1-20 consumed outcomes remain history under D-077, not pending authority.
@@ -97,11 +105,14 @@ outcomes or owner pauses; PR #209's unresolved SQLite risk remains paused.
   confirm D-069A is already integrated in freshly fetched `develop`. A branch cannot
   use its own unintegrated rule. Otherwise the effective ceiling remains 10. Persist
   minimal ordinals/outcomes/refs canonically before imminent authorized visible
-  review/handoff; no local directory/progress file is a prerequisite. Finish
-  reentry, internal phase, new reviewer process/model/session cannot
-  reset the counter.
-  Current APPROVE yields READY_TO_MERGE, never a standalone merge; only `/loop`
-  may continue through its separate merge/completion gates.
+  review/handoff; no local directory/progress file is a prerequisite. Finish reentry,
+  internal phase, new reviewer process/model/session cannot reset the counter.
+  `findings` contains blocking issues; optional suggestions are separate and do not
+  require remediation or another review. The author validates findings, groups common
+  causes and applies the smallest sufficient fix; suggestions are not auto-implemented.
+  Current APPROVE with empty blocking findings/limitations yields READY_TO_MERGE,
+  never a standalone merge; only `/loop` may continue through its separate
+  merge/completion gates.
   At the bound return STOP_REVISE with new defects versus incomplete fixes and
   recurring architectural/semantic patterns. Material scope/architecture decisions
   yield OWNER_DECISION_NEEDED only after recording the recovery rule's decision

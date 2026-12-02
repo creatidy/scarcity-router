@@ -1094,8 +1094,11 @@ class ReviewerPacketTests(unittest.TestCase):
                     "reviewed_head": head, "reviewed_base": base, "reviewed_merge_base": base,
                     "verdict": "REQUEST_CHANGES", "checks_run": [], "limitations": [], "ux_impact": "none",
                     "findings": [{"severity": "P2", "file": "deleted.py", "line_start": 2, "line_end": 2,
+                                  "requirement": "Preserve deleted source behavior",
+                                  "trigger": "The reviewed change removes this file",
                                   "evidence": "base-side source", "consequence": "deleted behavior",
                                   "required_remediation": "restore necessary behavior"}],
+                    "suggestions": [],
                 }
                 if empty:
                     with self.assertRaises(PacketError):
@@ -2216,6 +2219,7 @@ class ReviewerPacketTests(unittest.TestCase):
                 "reviewed_merge_base": runtime.inspection.merge_base,
                 "verdict": "APPROVE",
                 "findings": [],
+                "suggestions": [],
                 "limitations": [],
                 "checks_run": [],
                 "ux_impact": "none",
@@ -2803,6 +2807,8 @@ class ReviewerPacketTests(unittest.TestCase):
                 "file": "tests/example.py",
                 "line_start": 1,
                 "line_end": 1,
+                "requirement": "Preserve the accepted authorization boundary",
+                "trigger": "The changed code returns protected data without a scoped grant",
                 "evidence": "synthetic evidence",
                 "consequence": "synthetic consequence",
                 "required_remediation": "synthetic remediation",
@@ -2848,16 +2854,34 @@ class ReviewerPacketTests(unittest.TestCase):
                     "file": "tests/example.py",
                     "line_start": 2,
                     "line_end": 3,
+                    "requirement": "Preserve the accepted decision lookup contract",
+                    "trigger": "An authorized lookup reaches the changed branch",
                     "evidence": "Synthetic evidence for frozen source lines.",
                     "consequence": "Synthetic consequence.",
                     "required_remediation": "Synthetic remediation.",
                 }],
+                "suggestions": [],
                 "limitations": [],
                 "checks_run": [],
                 "ux_impact": "none",
             }
             _ = validate_review_result(json.dumps(response), inspection)
             finding = cast(dict[str, object], cast(list[object], response["findings"])[0])
+            finding["severity"] = "P3"
+            with self.assertRaisesRegex(PacketError, "findings must be material"):
+                _ = validate_review_result(json.dumps(response), inspection)
+            finding["severity"] = "P2"
+            response["verdict"] = "APPROVE"
+            response["findings"] = []
+            response["suggestions"] = ["Keep the user-facing error more actionable."]
+            _ = validate_review_result(json.dumps(response), inspection)
+            response["verdict"] = "REQUEST_CHANGES"
+            response["findings"] = [finding]
+            response["suggestions"] = []
+            requirement = finding.pop("requirement")
+            with self.assertRaisesRegex(PacketError, "finding has missing or unexpected fields"):
+                _ = validate_review_result(json.dumps(response), inspection)
+            finding["requirement"] = requirement
             finding["line_end"] = 4
             with self.assertRaisesRegex(PacketError, "exceeds its frozen HEAD source"):
                 _ = validate_review_result(json.dumps(response), inspection)

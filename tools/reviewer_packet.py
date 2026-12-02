@@ -2314,7 +2314,7 @@ def validate_review_result(text: str, inspection: PacketInspection) -> dict[str,
         raise PacketError("standalone reviewer result is not a single strict JSON object") from err
     required = {
         "reviewed_head", "reviewed_base", "reviewed_merge_base", "verdict", "findings",
-        "limitations", "checks_run", "ux_impact",
+        "suggestions", "limitations", "checks_run", "ux_impact",
     }
     if set(result) != required:
         raise PacketError("standalone reviewer result has missing or unexpected fields")
@@ -2326,17 +2326,20 @@ def validate_review_result(text: str, inspection: PacketInspection) -> dict[str,
     if verdict not in {"APPROVE", "REQUEST_CHANGES", "COMMENT"}:
         raise PacketError("standalone reviewer result has an invalid verdict")
     findings = _array(result.get("findings"), "reviewer findings")
+    suggestions = _array(result.get("suggestions"), "reviewer suggestions")
+    if any(not isinstance(item, str) or not item.strip() for item in suggestions):
+        raise PacketError("reviewer suggestion must be a nonempty string")
     changed_paths = set(inspection.changed_paths)
     finding_fields = {
-        "severity", "file", "line_start", "line_end", "evidence", "consequence",
-        "required_remediation",
+        "severity", "file", "line_start", "line_end", "requirement", "trigger",
+        "evidence", "consequence", "required_remediation",
     }
     for raw_finding in findings:
         finding = _object(raw_finding, "reviewer finding")
         if set(finding) != finding_fields:
             raise PacketError("standalone reviewer finding has missing or unexpected fields")
-        if finding.get("severity") not in {"P0", "P1", "P2", "P3"}:
-            raise PacketError("standalone reviewer finding has an invalid severity")
+        if finding.get("severity") not in {"P0", "P1", "P2"}:
+            raise PacketError("reviewer findings must be material P0/P1/P2 blockers; use suggestions for non-blockers")
         finding_path = _string(finding.get("file"), "reviewer finding file")
         if finding_path not in changed_paths:
             raise PacketError("standalone reviewer finding is not bound to a changed PR path")
@@ -2348,7 +2351,7 @@ def validate_review_result(text: str, inspection: PacketInspection) -> dict[str,
         source_line_count = inspection.source_line_counts.get(finding_path)
         if source_line_count is None or end > source_line_count:
             raise PacketError("standalone reviewer finding line range exceeds its frozen HEAD source")
-        for field in ("evidence", "consequence", "required_remediation"):
+        for field in ("requirement", "trigger", "evidence", "consequence", "required_remediation"):
             if not isinstance(finding.get(field), str) or not finding[field].strip():
                 raise PacketError(f"standalone reviewer finding has no {field}")
     limitations = _array(result.get("limitations"), "reviewer limitations")
@@ -2360,9 +2363,11 @@ def validate_review_result(text: str, inspection: PacketInspection) -> dict[str,
     if not isinstance(ux_impact, str) or not ux_impact.strip():
         raise PacketError("standalone reviewer result omits the required UX assessment")
     if verdict == "APPROVE" and (findings or limitations):
-        raise PacketError("APPROVE requires empty findings and limitations")
+        raise PacketError("APPROVE requires empty blocking findings and limitations; suggestions are nonblocking")
     if verdict == "REQUEST_CHANGES" and not findings:
         raise PacketError("REQUEST_CHANGES requires an actionable finding")
+    if verdict == "COMMENT" and (findings or not limitations):
+        raise PacketError("COMMENT requires a material limitation and no blocking finding")
     return result
 
 

@@ -28,6 +28,15 @@ No automatic Daybreak, hidden launcher, skipped review or generic identity weake
   session through native Agent Manager; it is user-visible and does not require the
   owner to start it or relay results. Model identity follows applicable policy and
   must not be silently substituted.
+- Block only confirmed requirement violations or material risks in supported
+  scenarios; each blocker names its trigger, evidence and practical consequence. P2
+  labels alone do not block. Blocking `findings` and nonbinding `suggestions` are
+  separate; suggestions do not prevent APPROVE or require remediation/review.
+- Bound each reviewer session to 60 minutes or 60 read-only source/Git/Forgejo calls,
+  whichever comes first. The orchestrator uses one deadline wakeup and stops a still-
+  busy session at expiry. No repeated short busy polls, duplicate successful reads or
+  automatic retry. A session with no final JSON is `NO_RESULT`, consumes its ordinal,
+  and is neither approval nor a code finding.
 - No scripts/subprocesses, Task/subagent dispatch, background/HTTP inference or
   generated model-launch wrapper. The final project-level Daybreak audit remains a
   separate future release gate and is never started automatically by this workflow.

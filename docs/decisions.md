@@ -5923,6 +5923,22 @@ neither is a new live check of the current deployment.
   The restricted independent security-critical gate remains additional, not
   replaceable by ordinary review. Offline text contract tests are consistency
   evidence, not proof of live loop execution or dynamic native-agent discovery.
+- **Review-governance amendment (2026-12-02, issue #278):** The owner-directed
+  consequence-based verdict, separate nonblocking-suggestion, finite-session-budget
+  and no-progress rules apply to native whole-PR reviews in this repository. A review
+  session is limited to 60 minutes or 60 read-only source/Git/Forgejo calls, whichever
+  comes first; this does not change review ordinals, security gates or `/loop`-only
+  merge authority. The orchestrator uses one deadline wakeup, stops a still-busy
+  session and records `NO_RESULT` rather than chaining short polls, retrying an
+  unchanged review or inferring approval. The #25 session for #277/PR #277 was stopped
+  with no JSON result; that ordinal and all earlier outcomes remain consumed under
+  the exact #25 authorization, not extended by this amendment. See issue #278 and
+  its linked review-runaway record for implementation scope. A blocker names the
+  binding requirement/behavior, trigger, evidence, practical consequence and minimal
+  fix; severity alone is not dispositive for P2. `findings` contains blockers only;
+  suggestions are separate and do not require remediation or another review. The
+  author verifies and groups findings before the smallest fix; unchanged-source repeat
+  reviews are not used to seek a preferred verdict.
 
 ### D-069A - Canonical owner-authorized finite review exceptions
 

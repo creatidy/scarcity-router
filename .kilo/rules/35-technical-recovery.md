@@ -89,6 +89,24 @@ dispatch beyond the effective ceiling or patch without capacity for fresh review
 Budget exhaustion is a finite stop, not permission to weaken a gate or invent an owner
 decision.
 
+Each native whole-PR reviewer session also has a smaller per-dispatch ceiling of 60
+minutes or 60 read-only source/Git/Forgejo calls, whichever comes first, inside the
+overall issue-delivery recovery budget. The reviewer tracks changed-path coverage;
+identical successful reads do not count as progress and may not be repeated without a
+new material question or truncation. The authorized orchestrator schedules one
+deadline wakeup, checks once at expiry and stops a still-busy reviewer. Do not chain
+short busy polls, prompt repeatedly for progress, or automatically restart/substitute.
+A session stopped or failed without valid final JSON is `NO_RESULT`, consumes its
+ordinal, and is not a code finding or approval. Any session-budget exception must be a
+direct owner decision recorded before dispatch for that exact issue/PR and remain
+finite; it does not change the separate whole-PR review-count cap.
+
+Reviewer `findings` are material blockers only; nonbinding suggestions are a separate
+list and never require remediation or another review. The author verifies each finding
+against frozen source and acceptance, groups common causes and chooses the smallest
+sufficient fix. Severity alone never blocks a P2; optional tests/evidence do not become
+gates unless the accepted contract requires them.
+
 No blind retries means never repeat a failed operation with the same relevant
 inputs and environment. It does not mean stop after one failed approach. A corrected
 configuration already within authority, clean environment/container, exact source
@@ -155,6 +173,12 @@ no script, subprocess, Task/subagent, background inference, HTTP call or wrapper
 launch a model. If the native session/result capability itself is unsupported, apply
 bounded technical recovery and report the exact pending gate without skipping review
 or claiming QUEUE_EMPTY.
+
+The reviewer uses the fixed 60-minute/60-call session budget above, whichever comes
+first. The orchestrator owns the one deadline wakeup and stop. A native session that
+never returns a valid JSON is recorded `NO_RESULT`; never chain waits until the session
+eventually stops or dispatch a same-source replacement without new diagnosis, remaining
+ordinal authority and a changed strategy.
 
 Use native harness records and minimal canonical ordinals/outcomes/provenance, not
 persistent local receipts, copied source/transcripts or reconstructed evidence trees.
