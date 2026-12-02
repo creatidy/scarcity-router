@@ -6,6 +6,7 @@ import base64
 import copy
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from collections.abc import Mapping
@@ -414,6 +415,37 @@ class MIServerConfigTests(unittest.TestCase):
 
 
 class OllamaMIHTTPTests(ServerHarness):
+    _saved_environment: dict[str, str]
+
+    @override
+    def __init__(self, method_name: str = "runTest") -> None:
+        super().__init__(method_name)
+        self._saved_environment = {}
+
+    @override
+    def setUp(self) -> None:
+        home = tempfile.TemporaryDirectory(prefix="scarcity-router-ollama-home-")
+        self.addCleanup(home.cleanup)
+        self._saved_environment = dict(os.environ)
+        os.environ.clear()
+        os.environ.update({
+            "HOME": home.name,
+            "XDG_CONFIG_HOME": str(Path(home.name) / "config"),
+            "XDG_CACHE_HOME": str(Path(home.name) / "cache"),
+            "TMPDIR": home.name,
+            "TEMP": home.name,
+            "TMP": home.name,
+            "PATH": os.defpath,
+            "OLLAMA_HOST": "127.0.0.1:11434",
+            "OLLAMA_API_KEY": "synthetic-test-key",
+        })
+        self.addCleanup(self._restore_test_environment)
+        super().setUp()
+
+    def _restore_test_environment(self) -> None:
+        os.environ.clear()
+        os.environ.update(self._saved_environment)
+
     @override
     def make_plane(self, data_dir: Path, *, collectors: StatusCollectors | None = None,
                    generation_tester: GenerationTester | None = None) -> ControlPlane:
@@ -858,6 +890,8 @@ class OllamaMIHTTPTests(ServerHarness):
         register("observer-unbound", model="observer-unbound-model")
         active_cut = self._check_observer_route_lookup()
         self.plane.service_remove_resource("observer-unbound")
+        self.plane.service_remove_resource("matching")
+        register("matching")
         register("alias", attested_id="matching")
         at_limit = select(4096)
         route = cast(dict[str, object], at_limit["route"])
