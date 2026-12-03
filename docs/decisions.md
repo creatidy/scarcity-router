@@ -6586,9 +6586,9 @@ adapter is removed merely to eliminate orchestration. See the actual Git source/
 
 ### U-015 - Claude subscription automation terms and source freshness
 
-- **Status:** Open after a bounded public-source refresh under #214 (2026-12-02).
+- **Status:** Open after a bounded public-source refresh under #214 (2026-12-03).
   The current URLs, source wording and npm metadata snapshot are recorded in
-  `poc-evidence.md#current-official-source-refresh-2026-12-02`; no package was
+  `poc-evidence.md#current-official-source-refresh-2026-12-03`; no package was
   installed or executed.
 - **Source boundary:** The Claude-plan Agent SDK article, displayed as updated
   2026-10-30, says Agent SDK and `claude -p` use can draw on subscription limits
@@ -6605,7 +6605,7 @@ adapter is removed merely to eliminate orchestration. See the actual Git source/
 - **Freshness gap:** Current status-line docs say rate-limit data appears only
   after a first API response and can be replayed by event/timer script runs. They
   still provide no original quota-observation timestamp. CLI auth-method output,
-  credential precedence and an estimated budget do not prove model applicability,
+  credential precedence and configuration alone do not prove model applicability,
   complete-path no-PAYG or actual billing/settlement.
 - **Containment:** Only a pure, unregistered partial parser with synthetic tests;
   no acquisition, OAuth extraction, subscription execution, new tool/workspace
