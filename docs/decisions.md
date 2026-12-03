@@ -6610,7 +6610,9 @@ adapter is removed merely to eliminate orchestration. See the actual Git source/
 - **Containment:** Only a pure, unregistered partial parser with synthetic tests;
   no acquisition, OAuth extraction, subscription execution, new tool/workspace
   permission, provider/public-enum activation or claimed healthy quota. Accepted
-  D-078 and the manual security-review gate are unchanged.
+  D-078 conversational independence and D-081's ordinary independent review,
+  including applicable security assessment, remain in force. No per-PR manual
+  Daybreak gate applies; the final project audit is a production-release gate only.
 - **Evidence needed:** Clarify the exact official permission scope and validate
   an allowed read-only source with original observation/freshness, auth/plan/reset/
   model and whole-call tool/billing/limits/cancellation evidence. Until then those
