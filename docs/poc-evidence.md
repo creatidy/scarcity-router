@@ -480,6 +480,67 @@ auth expiry, moving resets, original freshness/latency, billing/overflow/control
 enforced caps, hidden tools/calls, stream/interrupt/cleanup and serving identity
 need separately authorized evidence. None is inferred from offline fixtures.
 
+#### Current Official-Source Refresh (2026-12-03)
+
+Public documentation and npm `latest` metadata only; no package was downloaded,
+installed or executed, and no account, credential, prompt or inference was used.
+The refreshed findings do not activate the partial parser or resolve U-015.
+
+| Official source | Current evidence | Boundary |
+| --- | --- | --- |
+| [Claude-plan Agent SDK support](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan), displayed as updated 2026-10-30 | The June 15 update says Agent SDK, `claude -p` and third-party app usage still draw subscription limits. Its October 7 update says monthly API credits apply separately to API-key use through a linked Console organization. | Usage-limit descriptions do not establish third-party authorization or make an API-key path subscription-backed. |
+| [Claude Code legal/compliance](https://code.claude.com/docs/en/legal-and-compliance) | Says a product hosting Claude Code must use the unmodified binary and, absent a separate agreement, commercial terms; end users authenticate with their own credentials and usage is billed directly to them. It also says developers may not offer Claude.ai login or route requests through subscription credentials on users' behalf, or collect/store/intermediate those credentials. It expressly preserves an end user's direct sign-in to the unmodified CLI, including when a platform hosts it. | The text distinguishes user-authenticated unmodified CLI hosting from third-party SDK/API mediation, but does not determine whether any specific Router deployment/auth boundary qualifies. No permissive legal conclusion is inferred. |
+| [Consumer Terms](https://www.anthropic.com/legal/consumer-terms), effective 2025-10-08 | For individual consumers resident in the EEA or Switzerland, prohibits sharing account credentials and automated/non-human access except through an API key or where explicitly permitted. | Jurisdiction- and audience-limited terms; not a global interpretation or Router-specific permission. |
+| [Claude Code status line](https://code.claude.com/docs/en/statusline.md) | The `rate_limits` object may be absent until the first API response; statusline scripts may also rerun on events/timers. | A timer rerun is not a new provider observation. The JSON still has no original quota-observation timestamp, so source freshness remains unproved. |
+| [Claude Code authentication](https://code.claude.com/docs/en/authentication.md) | The docs describe API-key precedence over subscription OAuth, `/status` identification of the active credential, and `claude auth status --text` for sign-in expiry. | Configuration or CLI status alone does not establish actual entitlement, complete-path no-PAYG, or billing settlement. No command was run. |
+| [Claude Code npm `latest`](https://registry.npmjs.org/%40anthropic-ai%2Fclaude-code/latest) | `2.1.334`, `sha512-yMCkuvXBNicF9La9cXZyo2J1Szz1tbiihk5Bu9bGf5+QkC+xvd7ECx5UEuHVFY/f8w+pVN90HRKyWYtyMZuHRw==`. | Registry metadata snapshot only; `latest` is mutable, package ABI/runtime behavior is not established, and the package is not adopted. |
+| [Agent SDK npm `latest`](https://registry.npmjs.org/%40anthropic-ai%2Fclaude-agent-sdk/latest) | `0.3.334`, `sha512-UfSIpsNBCW4f0/Fs4ibHrPGXEtV3IBjBlovWixYglr2I6l6VT3dl/5Dhz4Kb2xcslLTuSfgmoZf8tkV3UzC34Q==`. | Registry metadata snapshot only; `latest` is mutable, package ABI/runtime behavior is not established, and the package is not adopted. |
+
+The support article's subscription-usage description and the legal page's limits
+on third-party OAuth/intermediation leave the applicable boundary unresolved. The
+unmodified CLI/user-auth carve-out is not evidence that Router may collect or
+proxy credentials, and does not change the separate account, model, freshness,
+billing, tool, cancellation or live-acceptance gates above.
+
+**Verbatim source excerpts captured 2026-12-03:**
+
+- Support article page date: "October 30, 2026." June 15 update: "Claude Agent SDK, claude -p, and third-party app usage still draw from your subscription limits."
+- Support article, October 7 update: "Claude Max, Ultra, and Team plans now include monthly API credits." They cover the SDK and `claude -p` when run with an API key "from your linked Claude Console organization." For plan sign-in, "the Claude Agent SDK and claude -p still draw from your subscription limits."
+- [Legal/compliance](https://code.claude.com/docs/en/legal-and-compliance): "Customers may not pay for, resell, or intermediate Claude usage on their end users' behalf." Product hosting "requires agreeing to our Commercial Terms of Service." "Each end user must authenticate with their own Anthropic API key, Claude subscription plan credentials, or 3P inference provider credential" and "That usage is billed directly to the end user." The same page requires the binary remain unmodified and says end-user sign-in to that binary may use their own subscription, including on a hosted platform.
+- [Consumer Terms](https://www.anthropic.com/legal/consumer-terms): page metadata says "Effective Oct 8, 2025." The applicability sentence is "These Terms apply to you if you are a consumer who is resident in the European Economic Area or Switzerland." It says "You may not share your Account login information, Anthropic API key, or Account credentials with anyone else" and prohibits access by automated or non-human means except via API key or where explicitly permitted.
+- Status line: "The `rate_limits` object is only present for claude.ai Pro, Max, and Ultra subscribers, or behind a Claude apps gateway with spend limits, and only after the first API response." Timer updates may run when a window in the data "your script last received reaches its `resets_at` time"; that trigger does not itself fetch a new provider observation.
+- Authentication: "In non-interactive mode (`-p`), the key is always used when present." The docs also say `/status` marks which credential is in use and `claude auth status --text` reports the claude.ai sign-in end range.
+
+Legal/compliance, status-line and authentication pages exposed no publication or
+effective date in the retrieved content; 2026-12-03 is their retrieval date, not
+an inferred update date. The status-line schema exposes usage percentage and
+reset time but no original observation timestamp.
+
+The following minimal fields were transcribed from the public npm registry's
+`latest` responses on 2026-12-03. No tarball was downloaded:
+
+```json
+{
+  "name": "@anthropic-ai/claude-code",
+  "version": "2.1.334",
+  "dist": {
+    "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-2.1.334.tgz",
+    "integrity": "sha512-yMCkuvXBNicF9La9cXZyo2J1Szz1tbiihk5Bu9bGf5+QkC+xvd7ECx5UEuHVFY/f8w+pVN90HRKyWYtyMZuHRw=="
+  }
+}
+```
+
+```json
+{
+  "name": "@anthropic-ai/claude-agent-sdk",
+  "version": "0.3.334",
+  "dist": {
+    "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-0.3.334.tgz",
+    "integrity": "sha512-UfSIpsNBCW4f0/Fs4ibHrPGXEtV3IBjBlovWixYglr2I6l6VT3dl/5Dhz4Kb2xcslLTuSfgmoZf8tkV3UzC34Q=="
+  }
+}
+```
+
 ### Responses Subset Source Proof (2026-10-25, #181)
 
 This is source-shaped/synthetic protocol evidence, not an installed SDK/harness,
