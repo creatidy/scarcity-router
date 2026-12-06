@@ -1726,14 +1726,18 @@ class ServerStore:
             )
             return int(cursor.rowcount) > 0
 
-    def active_client_key_hashes(self, *, role: str = "inference") -> dict[str, str]:
+    def active_client_key_hashes(
+        self, *, role: str = "inference", exclude_execution_only: bool = False,
+    ) -> dict[str, str]:
         """Active client id -> SHA-256 key hash for exactly one role."""
         if role not in ("inference", "observer"):
             raise ServerStoreError("invalid client key role")
         with self._lock:
             rows = _fetch_rows(self._connection,
                 "SELECT client_id, key_hash FROM client_keys "
-                + "WHERE revoked_at IS NULL AND role = ? ORDER BY client_id", (role,)
+                + "WHERE revoked_at IS NULL AND role = ? "
+                + ("AND observe_execution_client_id IS NULL " if exclude_execution_only else "")
+                + "ORDER BY client_id", (role,)
             )
         return {cast(str, row["client_id"]): cast(str, row["key_hash"]) for row in rows}
 

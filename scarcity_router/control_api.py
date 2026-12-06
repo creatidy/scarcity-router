@@ -1511,7 +1511,9 @@ class ControlPlane:
         key = key.strip()
         if scheme.lower() != "bearer" or not key or len(key) > _MAX_KEY_LENGTH:
             raise ControlHTTPError.unauthenticated("invalid observer key")
-        directory = ClientKeyDirectory(self._store.active_client_key_hashes(role="observer"))
+        directory = ClientKeyDirectory(self._store.active_client_key_hashes(
+            role="observer", exclude_execution_only=path != "/observer/v1/execution",
+        ))
         observer_id = directory.authenticate(key)
         if observer_id is None:
             raise ControlHTTPError.unauthenticated("invalid observer key")
@@ -2542,10 +2544,10 @@ class ControlPlane:
             raise ControlHTTPError.invalid_request("route observation requires an active inference client ID and observer role")
         execution_client = document.get("observe_execution_client_id")
         if "observe_execution_client_id" in document and (
-            role != "observer" or not isinstance(execution_client, str)
+            role != "observer" or "observe_route_client_id" in document or not isinstance(execution_client, str)
             or execution_client not in self._store.active_client_key_hashes()
         ):
-            raise ControlHTTPError.invalid_request("execution observation requires an active inference client ID and observer role")
+            raise ControlHTTPError.invalid_request("execution-only observation requires an active inference client ID and no route grant")
         label = document.get("label")
         if not isinstance(label, str) or not label.strip():
             raise ControlHTTPError.invalid_request("label is required")

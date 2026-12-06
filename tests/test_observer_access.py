@@ -113,6 +113,7 @@ class ObserverAccessTests(ServerHarness):
         }}), lookup(scoped["api_key"]))
         self.assertEqual(404, lookup(scoped["api_key"], "chatcmpl-" + "0" * 32)[0])
         self.assertEqual(400, lookup(scoped["api_key"], "rd-" + "0" * 32)[0])
+        self.assertEqual(400, lookup(scoped["api_key"], "resp-" + "0" * 32)[0])
         self.assertEqual(401, lookup(self.client_key)[0])
         for key in (self.observer_key, route_only["api_key"], unrelated["api_key"]):
             self.assertEqual(404, lookup(key)[0])
@@ -120,6 +121,21 @@ class ObserverAccessTests(ServerHarness):
         self.assertEqual(404, lookup(scoped["api_key"])[0])
         self.plane.service_revoke_client_key(cast(str, scoped["client_id"]))
         self.assertEqual(401, lookup(scoped["api_key"])[0])
+
+    def test_execution_only_observer_cannot_use_legacy_observer_endpoints(self) -> None:
+        grant = {"label": "execution observer", "role": "observer", "observe_execution_client_id": self.client_id}
+        self.assertEqual(400, self.admin_post("/control/clients", {**grant, "observe_route_client_id": self.client_id})[0])
+        key = self.plane.service_issue_client_key(grant)["api_key"]
+        for method, endpoint, payload in (
+            ("GET", "snapshot", None),
+            ("POST", "replay", {}),
+            ("POST", "decision", {"decision_id": "rd-" + "0" * 32}),
+        ):
+            with self.subTest(endpoint=endpoint):
+                status, _, _ = self.exchange(method, f"/observer/v1/{endpoint}", payload,
+                    headers={"Authorization": f"Bearer {key}"}, with_session=False)
+                self.assertEqual(401, status)
+        self.assertEqual(200, self.observer("GET", "/observer/v1/snapshot")[0])
 
     def retain_selected_source_decision(
         self, resource_id: str, identity: ModelIdentity, decision_suffix: str,
