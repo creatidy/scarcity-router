@@ -7,23 +7,28 @@ import http.client
 import os
 import sqlite3
 import tempfile
+from datetime import datetime, timedelta, timezone
 from dataclasses import asdict, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast, override
 from unittest import TestCase
 from unittest.mock import patch
 
 from scarcity_router.control_api import ControlPlane, ProducerEvent, ProducerEventSnapshot, ProducerReplay
+from scarcity_router.errors import CapacityValidationError
 from scarcity_router.gateway_contracts import hash_client_key
 from scarcity_router.capacity import CapacityWindow
 from scarcity_router.model_inventory import DiscoveredModel, ModelInventoryReport, SourceInventory
-from scarcity_router.observer_contract import project_snapshot
-from scarcity_router.resource_state import QuotaFact, ResourceHealth, ResourceIdentity, ResourceRegistration, ResourceStateSnapshot
-from scarcity_router.routing_core import ClientAuthorization
-from scarcity_router.server_config import ResourceConfig, ServerConfiguration, SourceConfig
+from scarcity_router.observer_contract import project_route_decision, project_snapshot
+from scarcity_router.resource_state import QuotaFact, ResourceHealth, ResourceIdentity, ResourceRegistration, ResourceStateSnapshot, WorkerStateReport
+from scarcity_router.routing_core import ClientAuthorization, RouteDecision
+from scarcity_router.selector import canonical_instant
+from scarcity_router.selection_types import ModelIdentity
+from scarcity_router.server_config import ResourceConfig, ServerConfiguration, SourceConfig, SourceContextEvidence
 from scarcity_router.server_store import MIGRATIONS, STORE_FILE_NAME, ServerStore, ServerStoreError
 from scarcity_router.worker_identity_store import WorkerIdentityError
-from tests.server_fixtures import ServerHarness
+from tests.server_fixtures import ServerHarness, T_NOW
 
 
 class ObserverAccessTests(ServerHarness):
@@ -42,6 +47,559 @@ class ObserverAccessTests(ServerHarness):
     def observer(self, method: str, path: str, payload: object | None = None) -> tuple[int, object]:
         status, body, _ = self.exchange(method, path, payload, headers={"Authorization": f"Bearer {self.observer_key}"}, with_session=False)
         return status, body
+
+    def retain_selected_source_decision(
+        self, resource_id: str, identity: ModelIdentity, decision_suffix: str,
+    ) -> tuple[str, str, str]:
+        scoped = self.plane.service_issue_client_key({
+            "label": "source decision observer", "role": "observer", "observe_route_client_id": self.client_id,
+        })
+        registration = next(item for item in self.plane.current_application().registry.registry_snapshot().entries
+                            if item.identity.resource_id == resource_id)
+        decision_id = "rd-" + decision_suffix * 32
+        route = {"decision_id": decision_id, "target": {"model": identity.to_dict()}}
+        decision = cast(RouteDecision, cast(object, SimpleNamespace(
+            target=SimpleNamespace(resource=registration.identity),
+            mi_participated=False, mi_use=None, observer_gate_exclusions=(),
+            observer_candidate_identities=None, observer_selector_refusals=(),
+            observer_mi_blocked=frozenset(), observer_mi_blocked_resources=(),
+            observer_identity_refusals=(), observer_gate_token_refusals=(),
+            observer_visible_resources=(), observer_selector_resources=(),
+            observer_output_floor_from_cap=False, observer_token_refusals=(),
+            observer_mi_resource_bindings=(),
+        )))
+        generation = self.plane.store.capture_observer_resource_generation(self.client_id)
+        assert generation is not None
+        self.plane.retain_observer_route(self.client_id, {"route": route, "mi_utilization": None},
+                                         decision, generation)
+        return cast(str, scoped["client_id"]), cast(str, scoped["api_key"]), decision_id
+
+    def prepare_unverified_zcode_source(self) -> tuple[SourceConfig, ModelInventoryReport, ResourceIdentity]:
+        from scarcity_router.model_inventory import source_resource_id
+
+        source = SourceConfig("zcode", "zcode_subscription", "ZCode", "worker-1",
+                              allowed_models=("plan-managed",))
+        inventory = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
+            source_id="zcode", adapter_id="zcode:zcode", kind="zcode_subscription",
+            observed_at=T_NOW, auth_state="unverified", runtime_name="zcode", runtime_version="1",
+            models=(DiscoveredModel("plan-managed", ()),),
+        ),))
+        self.plane._registry_clock = lambda: T_NOW  # pyright: ignore[reportPrivateUsage]
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(ServerConfiguration(sources=(source,)))  # pyright: ignore[reportPrivateUsage]
+            self.plane._apply_source_inventory(inventory)  # pyright: ignore[reportPrivateUsage]
+        resource_id = source_resource_id("zcode", "plan-managed")
+        entry = next(item for item in self.plane.current_application().registry.registry_snapshot().entries
+                     if item.identity.resource_id == resource_id)
+        healthy = ResourceStateSnapshot(schema_version=1, identity=entry.identity,
+            observed_at=T_NOW, health=ResourceHealth(status="ok"))
+        self.plane.apply_worker_report(WorkerStateReport(schema_version=1, worker_id="worker-1",
+            reported_at=T_NOW, resources=(healthy,)))
+        return source, inventory, entry.identity
+
+    def restart_plane(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        _ = self.thread.join(timeout=10)
+        self.plane.store.close()
+        self.plane = self.make_plane(self.data_dir)
+        self._start_server()
+
+    def test_only_admin_can_audit_observer_grants(self) -> None:
+        path = "/control/clients"
+        status, response = self.admin_post(path, {"label": "scoped", "role": "observer",
+                                                  "observe_route_client_id": self.client_id})
+        self.assertEqual(200, status)
+        scoped = cast(dict[str, str], response)
+        self.assertEqual(self.client_id, scoped["observe_route_client_id"])
+        status, response = self.admin_get(path)
+        self.assertEqual(200, status)
+        clients = cast(list[dict[str, object]], cast(dict[str, object], response)["clients"])
+        by_id = {client["client_id"]: client for client in clients}
+        self.assertEqual(self.client_id, by_id[scoped["client_id"]]["observe_route_client_id"])
+        self.assertIsNone(by_id[self.observer_id]["observe_route_client_id"])
+        self.assertNotIn("observe_route_client_id", by_id[self.client_id])
+        for client in clients:
+            self.assertNotIn("api_key", client)
+            self.assertNotIn("key_hash", client)
+        for key in (scoped["api_key"], self.client_key):
+            status, response, _ = self.exchange("GET", path, headers={"Authorization": f"Bearer {key}"}, with_session=False)
+            self.assertIn(status, (401, 403))
+            self.assertNotIn("observe_route_client_id", repr(response))
+
+    def test_scoped_lookup_without_mi_is_bounded_and_revocable(self) -> None:
+        path = "/observer/v1/decision"
+        for role, client in (("inference", self.client_id), ("observer", self.observer_id), ("observer", "unknown")):
+            status, _ = self.admin_post("/control/clients", {
+                "label": "invalid grant", "role": role, "observe_route_client_id": client,
+            })
+            self.assertEqual(400, status)
+        scoped = self.plane.service_issue_client_key({
+            "label": "scoped", "role": "observer", "observe_route_client_id": self.client_id,
+        })
+        resource_generation = self.plane.store.capture_observer_resource_generation(self.client_id)
+        assert resource_generation is not None
+        headers = {"Authorization": f"Bearer {scoped['api_key']}"}
+        decision_id = "rd-" + "1" * 32
+        query = {"decision_id": decision_id}
+        projected = {"schema_version": 1, **query, "outcome": "rejected", "model": None,
+                     "reason": {"code": "no_solution"}}
+        payload = json.dumps({**projected, "mi_participated": False, "mi_utilization": None}).encode()
+        store = self.plane.store
+        with patch("scarcity_router.server_store._OBSERVER_ROUTE_LIMIT", 1):
+            store.retain_observer_route(self.client_id, "rd-" + "0" * 32, b"older", equivalence=b"older",
+                                        resource_generation=resource_generation)
+            store.retain_observer_route(self.client_id, decision_id, payload, equivalence=b"same cut",
+                                        resource_generation=resource_generation)
+            self.assertIsNone(store.get_observer_route(cast(str, scoped["client_id"]), "rd-" + "0" * 32))
+        self.assertEqual((200, {**projected, "mi_evidence": {"status": "not_used"}}),
+                         self.exchange("POST", path, query, headers=headers, with_session=False)[:2])
+        for suffix, participation in (("6", {"mi_participated": True}), ("7", {})):
+            missing_id = "rd-" + suffix * 32
+            missing = {**projected, "decision_id": missing_id}
+            payload_without_proof = json.dumps({**missing, **participation, "mi_utilization": None}).encode()
+            store.retain_observer_route(self.client_id, missing_id, payload_without_proof,
+                equivalence=payload_without_proof, resource_generation=resource_generation)
+            self.assertEqual((200, {**missing, "mi_evidence": {"status": "unverifiable"}}), self.exchange(
+                "POST", path, {"decision_id": missing_id}, headers=headers, with_session=False)[:2])
+        store.retain_observer_route(self.client_id, decision_id, b"another receipt", equivalence=b"same cut",
+                                    resource_generation=resource_generation)
+        self.assertEqual((self.client_id, payload, resource_generation),
+                         store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
+        store.retain_observer_route(self.client_id, decision_id, b"different receipt", equivalence=b"different cut",
+                                    resource_generation=resource_generation)
+        store.retain_observer_route(self.client_id, decision_id, payload, equivalence=b"same cut",
+                                    resource_generation=resource_generation)
+        self.assertEqual(404, self.exchange("POST", path, query, headers=headers, with_session=False)[0])
+        for invalid in ({"decision_id": "rd-1"}, {**query, "extra": True}, {"decision_id": "0" * 257}):
+            self.assertEqual(400, self.exchange("POST", path, invalid, headers=headers, with_session=False)[0])
+        self.assertEqual(401, self.exchange("GET", "/v1/models", headers=headers, with_session=False)[0])
+        readable_id = "rd-" + "4" * 32
+        readable = json.dumps({**projected, "decision_id": readable_id, "mi_participated": False, "mi_utilization": None}).encode()
+        store.retain_observer_route(self.client_id, readable_id, readable, equivalence=readable,
+                                    resource_generation=resource_generation)
+        readable_query = {"decision_id": readable_id}
+        self.assertEqual(200, self.exchange("POST", path, readable_query, headers=headers, with_session=False)[0])
+        self.plane.service_revoke_client_key(self.client_id)
+        self.assertEqual(404, self.exchange("POST", path, readable_query, headers=headers, with_session=False)[0])
+
+    def test_inflight_route_cannot_retain_after_resource_replacement(self) -> None:
+        store = self.plane.store
+        resource_id = "generation-test-resource"
+        self.assertIsNone(store.capture_observer_resource_generation(self.client_id))
+        scoped = self.plane.service_issue_client_key({
+            "label": "generation scoped", "role": "observer", "observe_route_client_id": self.client_id,
+        })
+        decision_id = "rd-" + "d" * 32
+        payload = json.dumps({"schema_version": 1, "decision_id": decision_id, "outcome": "rejected",
+            "model": {"provider": "ollama", "model": "synthetic-model", "variant": "unconfigured"},
+            "reason": {"code": "context_limit_insufficient"}, "mi_participated": False,
+            "mi_utilization": None, "_visibility_resource_ids": [resource_id]}).encode()
+
+        in_flight = store.capture_observer_resource_generation(self.client_id)
+        assert in_flight is not None
+        store.invalidate_observer_routes_for_resource(resource_id)
+        store.retain_observer_route(self.client_id, decision_id, payload, equivalence=payload,
+            resource_ids=(resource_id,), resource_generation=in_flight)
+        self.assertIsNone(store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
+
+        replacement = store.capture_observer_resource_generation(self.client_id)
+        assert replacement is not None
+        store.retain_observer_route(self.client_id, decision_id, payload, equivalence=payload,
+            resource_ids=(resource_id,), resource_generation=replacement)
+        self.assertIsNotNone(store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
+        store.invalidate_observer_routes_for_resource(resource_id)
+        self.assertIsNone(store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
+
+        generic_id = "rd-" + "a" * 32
+        generic_payload = json.dumps({"schema_version": 1, "decision_id": generic_id, "outcome": "rejected",
+            "model": None, "reason": {"code": "no_eligible_target"}, "mi_participated": True,
+            "mi_utilization": {"source": "synthetic"}, "_visibility_resource_ids": [],
+            "_mi_visibility_bindings": [{"resource_id": resource_id,
+                "identity": {"provider": "ollama", "model": "synthetic-model", "variant": "unconfigured"}}]}).encode()
+        stale_epoch = store.capture_observer_resource_generation(self.client_id)
+        assert stale_epoch is not None
+        store.invalidate_observer_routes_for_resource(resource_id)
+        store.retain_observer_route(self.client_id, generic_id, generic_payload, equivalence=generic_payload,
+            resource_generation=stale_epoch)
+        self.assertIsNone(store.get_observer_route(cast(str, scoped["client_id"]), generic_id))
+
+    def test_combined_report_publication_failure_keeps_observer_invalidation_atomic(self) -> None:
+        from scarcity_router.model_inventory import source_resource_id
+
+        now = datetime.now(timezone.utc)
+        observed_at = canonical_instant(now)
+        source = SourceConfig("owned", "codex_subscription", "Synthetic", "worker-1",
+                              allowed_models=("retired-model",))
+        inventory = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
+            source_id="owned", adapter_id="codex:owned", kind="codex_subscription", observed_at=observed_at,
+            auth_state="authenticated", runtime_name="codex", runtime_version="1",
+            models=(DiscoveredModel("retired-model", ("high",)),),
+        ),))
+        resource_id = source_resource_id("owned", "retired-model", "high")
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(ServerConfiguration(sources=(source,)))  # pyright: ignore[reportPrivateUsage]
+            self.plane._apply_source_inventory(inventory)  # pyright: ignore[reportPrivateUsage]
+
+        scoped = self.plane.service_issue_client_key({
+            "label": "atomicity observer", "role": "observer", "observe_route_client_id": self.client_id,
+        })
+        observer_id = cast(str, scoped["client_id"])
+        store = self.plane.store
+        generation = store.capture_observer_resource_generation(self.client_id)
+        assert generation is not None
+        decision_id = "rd-" + "7" * 32
+        payload = json.dumps({"schema_version": 1, "decision_id": decision_id, "outcome": "rejected",
+            "model": {"provider": "openai", "model": "retired-model", "variant": "high"},
+            "reason": {"code": "hard_constraint_failed"}, "mi_participated": False,
+            "mi_utilization": None, "_visibility_resource_ids": [resource_id]}).encode()
+        store.retain_observer_route(self.client_id, decision_id, payload, equivalence=payload,
+            resource_ids=(resource_id,), resource_generation=generation)
+        before = self.plane.producer_event_snapshot()
+        self.assertIsNotNone(store.get_observer_route(observer_id, decision_id))
+
+        original_invalidate = store._invalidate_observer_routes_in_transaction  # pyright: ignore[reportPrivateUsage]
+
+        def invalidate_then_fail(resources: set[str]) -> None:
+            original_invalidate(resources)
+            raise sqlite3.OperationalError("synthetic publication failure")
+
+        with patch.object(store, "_invalidate_observer_routes_in_transaction", side_effect=invalidate_then_fail):
+            with self.assertRaises(ServerStoreError):
+                _ = store.append_producer_event(before.cursor.epoch, '{"changed":true}',
+                    observer_resource_ids=(resource_id,))
+        self.assertEqual(generation, store.current_observer_resource_epoch())
+        self.assertIsNotNone(store.get_observer_route(observer_id, decision_id))
+        self.assertEqual((before.cursor.sequence, (), None),
+            store.read_producer_events(before.cursor.epoch, before.cursor.sequence))
+
+        retired = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
+            source_id="owned", adapter_id="codex:owned", kind="codex_subscription",
+            observed_at=canonical_instant(now + timedelta(seconds=5)), auth_state="authenticated",
+            runtime_name="codex", runtime_version="1", models=(),
+        ),))
+        report = WorkerStateReport(schema_version=1, worker_id="worker-1",
+            reported_at=canonical_instant(now + timedelta(seconds=10)), resources=())
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            with patch.object(store, "append_producer_event", side_effect=ServerStoreError("synthetic")):
+                with self.assertRaises(ServerStoreError):
+                    _ = self.plane.apply_combined_worker_report(report, (retired,))
+        self.assertEqual(generation, store.current_observer_resource_epoch())
+        self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+        self.assertIsNotNone(store.get_observer_route(observer_id, decision_id))
+        self.assertEqual((before.cursor.sequence, (), None),
+            store.read_producer_events(before.cursor.epoch, before.cursor.sequence))
+
+    def test_retired_source_refusal_stays_unavailable_after_same_id_readoption(self) -> None:
+        from scarcity_router.model_inventory import source_resource_id
+
+        source = SourceConfig("owned", "codex_subscription", "Synthetic", "worker-1")
+        report = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
+            source_id="owned", adapter_id="codex:owned", kind="codex_subscription",
+            observed_at="2026-09-16T12:00:00.000Z", auth_state="authenticated",
+            runtime_name="codex", runtime_version="1",
+            models=(DiscoveredModel("restricted-model", ("high",)),),
+        ),))
+        resource_id = source_resource_id("owned", "restricted-model", "high")
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(ServerConfiguration(sources=(source,)))  # pyright: ignore[reportPrivateUsage]
+            self.plane._apply_source_inventory(report)  # pyright: ignore[reportPrivateUsage]
+            self.plane.service_set_source_model_policy("owned", {"allowed_models": ["restricted-model"]})
+            self.plane._apply_source_inventory(report)  # pyright: ignore[reportPrivateUsage]
+        self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+        scoped = self.plane.service_issue_client_key({
+            "label": "source refusal", "role": "observer", "observe_route_client_id": self.client_id,
+        })
+        store = self.plane.store
+        decision_id = "rd-" + "e" * 32
+        payload = json.dumps({"schema_version": 1, "decision_id": decision_id, "outcome": "rejected",
+            "model": {"provider": "openai", "model": "restricted-model", "variant": "high"},
+            "reason": {"code": "hard_constraint_failed"}, "mi_participated": False,
+            "mi_utilization": None, "_visibility_resource_ids": [resource_id]}).encode()
+        generation = store.capture_observer_resource_generation(self.client_id)
+        assert generation is not None
+        store.retain_observer_route(self.client_id, decision_id, payload, equivalence=payload,
+            resource_ids=(resource_id,), resource_generation=generation)
+        self.assertIsNotNone(store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
+
+        now = datetime.now(timezone.utc)
+        prior_inventory = report.sources[0]
+        rebound = ModelInventoryReport(worker_id=report.worker_id, sources=(SourceInventory(
+            source_id=prior_inventory.source_id, adapter_id=prior_inventory.adapter_id, kind=prior_inventory.kind,
+            observed_at=canonical_instant(now + timedelta(seconds=5)), auth_state=prior_inventory.auth_state,
+            runtime_name=prior_inventory.runtime_name, runtime_version=prior_inventory.runtime_version,
+            models=(DiscoveredModel("restricted-model", ("high", "medium")),)),))
+        medium_resource_id = source_resource_id("owned", "restricted-model", "medium")
+        registry_snapshot = self.plane.current_application().registry.registry_snapshot()
+        source_registration = next(item for item in registry_snapshot.entries if item.identity.resource_id == resource_id)
+        future_observation = canonical_instant(now + timedelta(days=1))
+        worker_report = WorkerStateReport(schema_version=1, worker_id="worker-1",
+            reported_at=canonical_instant(now + timedelta(days=1, seconds=1)),
+            resources=(ResourceStateSnapshot(schema_version=1, identity=source_registration.identity,
+                observed_at=future_observation, health=ResourceHealth(status="ok")),))
+        epoch_before_rejected_report = store.capture_observer_resource_generation(self.client_id)
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            with patch.object(store, "invalidate_observer_routes_for_resources") as invalidate:
+                with self.assertRaises(CapacityValidationError):
+                    _ = self.plane.apply_combined_worker_report(worker_report, (rebound,))
+                invalidate.assert_not_called()
+        self.assertEqual(epoch_before_rejected_report, store.capture_observer_resource_generation(self.client_id))
+        self.assertFalse(self.plane.current_application().registry.is_registered(medium_resource_id))
+        self.assertIsNotNone(store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
+
+        retired = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
+            source_id="owned", adapter_id="codex:owned", kind="codex_subscription",
+            observed_at="2026-09-16T12:01:00.000Z", auth_state="authenticated",
+            runtime_name="codex", runtime_version="1", models=(),
+        ),))
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            for _ in range(3):
+                self.plane._apply_source_inventory(retired)  # pyright: ignore[reportPrivateUsage]
+            self.assertFalse(self.plane.current_application().registry.is_registered(resource_id))
+            self.plane._apply_source_inventory(report)  # pyright: ignore[reportPrivateUsage]
+        self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+        self.assertIsNone(store.get_observer_route(cast(str, scoped["client_id"]), decision_id))
+
+    def test_unchanged_unverified_zcode_inventory_clears_health_not_history(self) -> None:
+        _source, inventory, identity = self.prepare_unverified_zcode_source()
+        resource_id = identity.resource_id
+        self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+        observed_entry = next(item for item in self.plane.current_application().registry.registry_snapshot(
+            now=T_NOW).entries if item.identity.resource_id == resource_id)
+        assert observed_entry.observation is not None
+        self.assertEqual("ok", observed_entry.observation.health.status)
+        observer_id, observer_key, decision_id = self.retain_selected_source_decision(
+            resource_id, ModelIdentity("zai", "plan-managed", "plan"), "f"
+        )
+        store = self.plane.store
+        epoch = store.capture_observer_resource_generation(self.client_id)
+        assert epoch is not None
+        self.assertIsNotNone(store.get_observer_route(observer_id, decision_id))
+        lookup_status, lookup, _ = self.exchange("POST", "/observer/v1/decision", {"decision_id": decision_id},
+            headers={"Authorization": f"Bearer {observer_key}"}, with_session=False)
+        self.assertEqual(200, lookup_status, lookup)
+        self.assertEqual("selected", cast(dict[str, object], lookup)["outcome"])
+        empty_report = WorkerStateReport(schema_version=1, worker_id="worker-1",
+            reported_at=T_NOW, resources=())
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(empty_report, (inventory,))
+        self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+        self.assertEqual(epoch, store.capture_observer_resource_generation(self.client_id))
+        self.assertIsNotNone(store.get_observer_route(observer_id, decision_id))
+        cleared_entry = next(item for item in self.plane.current_application().registry.registry_snapshot(
+            now=T_NOW).entries
+            if item.identity.resource_id == resource_id)
+        self.assertIsNone(cleared_entry.observation)
+
+    def test_same_source_incarnation_after_restart_preserves_observer_decision(self) -> None:
+        _source, inventory, identity = self.prepare_unverified_zcode_source()
+        observer_id, observer_key, decision_id = self.retain_selected_source_decision(
+            identity.resource_id, ModelIdentity("zai", "plan-managed", "plan"), "a"
+        )
+        generation = self.plane.store.current_observer_resource_epoch()
+        self.restart_plane()
+        self.assertFalse(self.plane.current_application().registry.is_registered(identity.resource_id))
+
+        report = WorkerStateReport(schema_version=1, worker_id="worker-1", reported_at=T_NOW,
+            resources=(ResourceStateSnapshot(schema_version=1, identity=identity, observed_at=T_NOW,
+                                              health=ResourceHealth(status="ok")),))
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(report, (inventory,))
+
+        self.assertTrue(self.plane.current_application().registry.is_registered(identity.resource_id))
+        self.assertEqual(generation, self.plane.store.current_observer_resource_epoch())
+        self.assertIsNotNone(self.plane.store.get_observer_route(observer_id, decision_id))
+        status, response, _ = self.exchange("POST", "/observer/v1/decision", {"decision_id": decision_id},
+            headers={"Authorization": f"Bearer {observer_key}"}, with_session=False)
+        self.assertEqual(200, status, response)
+        result = cast(dict[str, object], response)
+        self.assertEqual({"provider": "zai", "model": "plan-managed", "variant": "plan"}, result["model"])
+        self.assertNotIn("_source_resource_incarnations", result)
+
+    def test_source_removal_after_restart_tombstones_before_inventory(self) -> None:
+        _source, _inventory, identity = self.prepare_unverified_zcode_source()
+        observer_id, observer_key, decision_id = self.retain_selected_source_decision(
+            identity.resource_id, ModelIdentity("zai", "plan-managed", "plan"), "b"
+        )
+        self.restart_plane()
+        self.assertFalse(self.plane.current_application().registry.is_registered(identity.resource_id))
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(replace(self.plane.configuration, sources=()))  # pyright: ignore[reportPrivateUsage]
+        self.assertIsNone(self.plane.store.get_observer_route(observer_id, decision_id))
+        status, response, _ = self.exchange("POST", "/observer/v1/decision", {"decision_id": decision_id},
+            headers={"Authorization": f"Bearer {observer_key}"}, with_session=False)
+        self.assertEqual(404, status, response)
+
+    def test_source_rebind_after_restart_tombstones_before_inventory(self) -> None:
+        source, _inventory, identity = self.prepare_unverified_zcode_source()
+        observer_id, observer_key, decision_id = self.retain_selected_source_decision(
+            identity.resource_id, ModelIdentity("zai", "plan-managed", "plan"), "c"
+        )
+        self.restart_plane()
+        self.assertFalse(self.plane.current_application().registry.is_registered(identity.resource_id))
+        rebound = replace(source, worker_id="worker-2")
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(replace(self.plane.configuration, sources=(rebound,)))  # pyright: ignore[reportPrivateUsage]
+        self.assertIsNone(self.plane.store.get_observer_route(observer_id, decision_id))
+        status, response, _ = self.exchange("POST", "/observer/v1/decision", {"decision_id": decision_id},
+            headers={"Authorization": f"Bearer {observer_key}"}, with_session=False)
+        self.assertEqual(404, status, response)
+
+    def test_exact_runtime_context_evidence_survives_combined_report_and_restart(self) -> None:
+        source_id = "evidence-source"
+        slug = "synthetic-model"
+        source = SourceConfig(source_id, "codex_subscription", "Synthetic", "worker-1",
+            allowed_models=(slug,), context_evidence=(SourceContextEvidence(
+                model=slug, variant="high", runtime_version="1.0.0", input_tokens=4096,
+                evidence_ref="local:exact-runtime", verified_at="2026-09-16T11:00:00.000Z",
+                valid_until="2026-10-16T12:00:00.000Z",
+            ),))
+        inventory = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
+            source_id=source_id, adapter_id="codex:evidence-source", kind="codex_subscription",
+            observed_at=T_NOW, auth_state="authenticated", runtime_name="codex", runtime_version="1.0.0",
+            models=(DiscoveredModel(slug, ("high",)),), runtime_version_exact=True,
+        ),))
+        from scarcity_router.model_inventory import source_resource_id
+
+        identity = ResourceIdentity(resource_id=source_resource_id(source_id, slug, "high"),
+            channel="worker_bridged", provider=source.provider(), model=slug, variant="high",
+            entitlement=source.entitlement, quota_pool_ids=(source.pool_id(),))
+        report = WorkerStateReport(schema_version=1, worker_id="worker-1", reported_at=T_NOW,
+            resources=(ResourceStateSnapshot(schema_version=1, identity=identity, observed_at=T_NOW,
+                                              health=ResourceHealth(status="ok")),))
+        self.plane._registry_clock = lambda: T_NOW  # pyright: ignore[reportPrivateUsage]
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(ServerConfiguration(sources=(source,)))  # pyright: ignore[reportPrivateUsage]
+            _ = self.plane.apply_combined_worker_report(report, (inventory,))
+        entry = next(item for item in self.plane.current_application().registry.registry_snapshot(
+            now=T_NOW).entries if item.identity.resource_id == identity.resource_id)
+        self.assertEqual("local:exact-runtime", entry.capabilities.context_evidence_ref)
+        self.assertEqual("1.0.0", entry.capabilities.context_evidence_runtime_version)
+        self.assertIsNotNone(entry.observation)
+        observer_id, observer_key, decision_id = self.retain_selected_source_decision(
+            identity.resource_id, ModelIdentity("openai", slug, "high"), "e"
+        )
+
+        self.restart_plane()
+        self.plane._registry_clock = lambda: T_NOW  # pyright: ignore[reportPrivateUsage]
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(report, (inventory,))
+        restored = next(item for item in self.plane.current_application().registry.registry_snapshot(
+            now=T_NOW).entries if item.identity.resource_id == identity.resource_id)
+        self.assertEqual("local:exact-runtime", restored.capabilities.context_evidence_ref)
+        self.assertIsNotNone(restored.observation)
+        self.assertIsNotNone(self.plane.store.get_observer_route(observer_id, decision_id))
+        status, response, _ = self.exchange("POST", "/observer/v1/decision", {"decision_id": decision_id},
+            headers={"Authorization": f"Bearer {observer_key}"}, with_session=False)
+        self.assertEqual(200, status, response)
+        self.assertEqual({"provider": "openai", "model": slug, "variant": "high"},
+                         cast(dict[str, object], response)["model"])
+
+    def test_source_allowlist_changes_only_invalidate_affected_models(self) -> None:
+        source_id = "policy-source"
+        models = ("model-b", "model:tag")
+        source = SourceConfig(source_id, "codex_subscription", "Synthetic", "worker-1",
+                              allowed_models=models)
+        inventory = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
+            source_id=source_id, adapter_id="codex:policy-source", kind="codex_subscription",
+            observed_at=T_NOW, auth_state="authenticated", runtime_name="codex", runtime_version="1.0.0",
+            models=tuple(DiscoveredModel(model, ("high",)) for model in models),
+        ),))
+        from scarcity_router.model_inventory import source_resource_id
+
+        identities = tuple(ResourceIdentity(resource_id=source_resource_id(source_id, model, "high"),
+            channel="worker_bridged", provider=source.provider(), model=model, variant="high",
+            entitlement=source.entitlement, quota_pool_ids=(source.pool_id(),)) for model in models)
+        report = WorkerStateReport(schema_version=1, worker_id="worker-1", reported_at=T_NOW,
+            resources=tuple(ResourceStateSnapshot(schema_version=1, identity=identity, observed_at=T_NOW,
+                health=ResourceHealth(status="ok")) for identity in identities))
+        self.plane._registry_clock = lambda: T_NOW  # pyright: ignore[reportPrivateUsage]
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(ServerConfiguration(sources=(source,)))  # pyright: ignore[reportPrivateUsage]
+            _ = self.plane.apply_combined_worker_report(report, (inventory,))
+        retained = {
+            identity.model: self.retain_selected_source_decision(identity.resource_id,
+                ModelIdentity("openai", identity.model, "high"), suffix)
+            for identity, suffix in zip(identities, ("1", "2"), strict=True)
+        }
+
+        self.restart_plane()
+        expanded = replace(source, allowed_models=("model-b", "model-c", "model:tag"))
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(replace(self.plane.configuration, sources=(expanded,)))  # pyright: ignore[reportPrivateUsage]
+        for observer_id, _observer_key, decision_id in retained.values():
+            self.assertIsNotNone(self.plane.store.get_observer_route(observer_id, decision_id))
+
+        reduced = replace(expanded, allowed_models=("model-b", "model-c"))
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(replace(self.plane.configuration, sources=(reduced,)))  # pyright: ignore[reportPrivateUsage]
+        readded = replace(reduced, allowed_models=("model-b", "model-c", "model:tag"))
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(replace(self.plane.configuration, sources=(readded,)))  # pyright: ignore[reportPrivateUsage]
+        first_observer, first_key, first_decision = retained["model:tag"]
+        second_observer, second_key, second_decision = retained["model-b"]
+        self.assertIsNone(self.plane.store.get_observer_route(first_observer, first_decision))
+        self.assertIsNotNone(self.plane.store.get_observer_route(second_observer, second_decision))
+        status, response, _ = self.exchange("POST", "/observer/v1/decision", {"decision_id": first_decision},
+            headers={"Authorization": f"Bearer {first_key}"}, with_session=False)
+        self.assertEqual(404, status, response)
+        status, response, _ = self.exchange("POST", "/observer/v1/decision", {"decision_id": second_decision},
+            headers={"Authorization": f"Bearer {second_key}"}, with_session=False)
+        self.assertEqual(200, status, response)
+        self.assertEqual({"provider": "openai", "model": "model-b", "variant": "high"},
+                         cast(dict[str, object], response)["model"])
+
+    def test_config_persistence_failure_rolls_back_all_observer_invalidations(self) -> None:
+        resource_ids = ("config-one", "config-two")
+        resources = tuple(ResourceConfig(ResourceRegistration(
+            ResourceIdentity(resource_id, "local_app_adapter", "ollama", "local", "local_ungated"),
+            freshness_ttl_seconds=60,
+        )) for resource_id in resource_ids)
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(ServerConfiguration(resources=resources))  # pyright: ignore[reportPrivateUsage]
+        scoped = self.plane.service_issue_client_key({
+            "label": "atomic config observer", "role": "observer", "observe_route_client_id": self.client_id,
+        })
+        observer_id = cast(str, scoped["client_id"])
+        store = self.plane.store
+        generation = store.capture_observer_resource_generation(self.client_id)
+        assert generation is not None
+        decision_ids: list[str] = []
+        for index, resource_id in enumerate(resource_ids):
+            decision_id = "rd-" + str(index + 8) * 32
+            decision_ids.append(decision_id)
+            payload = json.dumps({"schema_version": 1, "decision_id": decision_id, "outcome": "rejected",
+                "model": {"provider": "openai", "model": f"model-{index}", "variant": "unconfigured"},
+                "reason": {"code": "no_eligible_target"}, "mi_participated": False,
+                "mi_utilization": None, "_visibility_resource_ids": [resource_id]}).encode()
+            store.retain_observer_route(self.client_id, decision_id, payload, equivalence=payload,
+                resource_ids=(resource_id,), resource_generation=generation)
+        previous_config = self.plane.configuration
+        previous_application = self.plane.current_application()
+        previous_document = store.load_configuration_document()
+        previous_epoch = store.current_observer_resource_epoch()
+        disabled = replace(previous_config, resources=tuple(replace(item, enabled=False) for item in resources))
+        original_invalidate = store._invalidate_observer_routes_in_transaction  # pyright: ignore[reportPrivateUsage]
+        calls = 0
+
+        def invalidate_then_fail(resource_set: set[str], source_set: set[str] | None = None) -> None:
+            nonlocal calls
+            calls += 1
+            original_invalidate(resource_set, source_set)
+            if len(resource_set) > 1 or calls == 2:
+                raise sqlite3.OperationalError("synthetic configuration persistence failure")
+
+        with patch.object(store, "_invalidate_observer_routes_in_transaction", side_effect=invalidate_then_fail):
+            with self.assertRaises(ServerStoreError):
+                self.plane._save_config(disabled)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(1, calls)
+        self.assertEqual(previous_config, self.plane.configuration)
+        self.assertIs(previous_application, self.plane.current_application())
+        self.assertEqual(previous_document, store.load_configuration_document())
+        self.assertEqual(previous_epoch, store.current_observer_resource_epoch())
+        for resource_id, decision_id in zip(resource_ids, decision_ids, strict=True):
+            self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+            self.assertIsNotNone(store.get_observer_route(observer_id, decision_id))
 
     def test_roles_are_hash_only_isolated_and_individually_revocable(self) -> None:
         records = {record.client_id: record for record in self.plane.store.list_client_keys()}
@@ -300,6 +858,212 @@ class ObserverAccessTests(ServerHarness):
         record = next(item for item in self.plane.clients_view() if item["client_id"] == "reserved-observer")
         self.assertEqual("observer", record["role"])
         self.assertIsNone(record["authorization"])
+
+
+class ObserverDecisionProjectionTests(TestCase):
+    def test_alias_considers_authorized_gate_failures_but_exact_pin_excludes_siblings(self) -> None:
+        pinned = ModelIdentity("ollama", "pinned-model", "unconfigured")
+        alternative = ModelIdentity("ollama", "alternative-model", "unconfigured")
+        route: dict[str, object] = {"decision_id": "rd-" + "c" * 32, "target": None,
+            "reason_codes": ["no_eligible_target"],
+            "selection": {"closest_candidates": [], "excluded": []},
+            "target_exclusions": [{"resource_id": "alternative-resource", "provider": alternative.provider,
+                "model": alternative.model, "variant": alternative.variant, "stage": "availability",
+                "reason_codes": ["resource_unavailable"]}]}
+        token_refusal = (("token-resource", pinned, "context_limit_insufficient",
+                          "minimum_input_context_tokens", 993, 992),)
+        alias = project_route_decision(route, gate_token_refusals=token_refusal,
+            gate_exclusions=(("alternative-resource", alternative),))
+        self.assertIsNone(alias["model"])
+        self.assertEqual({"code": "no_eligible_target"}, alias["reason"])
+
+        exact_pin = project_route_decision(route, gate_token_refusals=token_refusal)
+        self.assertEqual(pinned.to_dict(), exact_pin["model"])
+        self.assertEqual({"code": "context_limit_insufficient", "stage": "compatibility",
+            "constraint": "minimum_input_context_tokens", "reason": "insufficient",
+            "required_value": "993", "actual_value": "992"}, exact_pin["reason"])
+
+    def test_distinct_selector_and_gate_candidates_remain_generic(self) -> None:
+        first = ModelIdentity("ollama", "one", "unconfigured")
+        second = ModelIdentity("ollama", "two", "unconfigured")
+        first_candidate = {"identity": first.to_dict(), "reason_codes": ["hard_constraint_failed"],
+                           "exclusion_stage": "hard_constraint", "hard_constraint_failures": []}
+        route: dict[str, object] = {"decision_id": "rd-" + "9" * 32, "target": None,
+            "reason_codes": ["no_eligible_target"],
+            "selection": {"closest_candidates": [first_candidate], "excluded": []},
+            "target_exclusions": []}
+        projected = project_route_decision(route, gate_token_refusals=(
+            ("visible-resource", second, "context_limit_insufficient", "minimum_input_context_tokens", 993, 992),
+        ))
+        self.assertIsNone(projected["model"])
+        self.assertEqual({"code": "no_eligible_target"}, projected["reason"])
+
+    def test_selector_ties_do_not_pick_stable_identity_arbitrarily(self) -> None:
+        identities = (ModelIdentity("ollama", "one", "unconfigured"),
+                      ModelIdentity("ollama", "two", "unconfigured"))
+        candidates = [{"identity": identity.to_dict(), "reason_codes": ["hard_constraint_failed"],
+                       "exclusion_stage": "hard_constraint", "hard_constraint_failures": []}
+                      for identity in identities]
+        route: dict[str, object] = {"decision_id": "rd-" + "a" * 32, "target": None,
+            "reason_codes": ["no_eligible_target"],
+            "selection": {"closest_candidates": candidates, "excluded": []},
+            "target_exclusions": []}
+        projected = project_route_decision(route)
+        self.assertIsNone(projected["model"])
+        self.assertEqual({"code": "no_eligible_target"}, projected["reason"])
+
+    def test_closest_selector_candidate_does_not_hide_other_excluded_identity(self) -> None:
+        closest = ModelIdentity("ollama", "closest", "unconfigured")
+        excluded = ModelIdentity("ollama", "excluded", "unconfigured")
+        def candidate(identity: ModelIdentity) -> dict[str, object]:
+            return {"identity": identity.to_dict(), "reason_codes": ["hard_constraint_failed"],
+                    "exclusion_stage": "hard_constraint", "hard_constraint_failures": []}
+
+        route: dict[str, object] = {"decision_id": "rd-" + "c" * 32, "target": None,
+            "reason_codes": ["no_eligible_target"],
+            "selection": {"closest_candidates": [candidate(closest)], "excluded": [candidate(excluded)]},
+            "target_exclusions": []}
+        projected = project_route_decision(route)
+        self.assertIsNone(projected["model"])
+        self.assertEqual({"code": "no_eligible_target"}, projected["reason"])
+
+    def test_conflicting_same_identity_selector_stages_remain_generic(self) -> None:
+        identity = ModelIdentity("openai", "same-model", "unconfigured")
+        candidate = {"identity": identity.to_dict(), "reason_codes": ["hard_constraint_failed"],
+                     "exclusion_stage": "hard_constraint", "hard_constraint_failures": []}
+        route: dict[str, object] = {"decision_id": "rd-" + "d" * 32, "target": None,
+            "reason_codes": ["no_eligible_target"],
+            "selection": {"closest_candidates": [candidate], "excluded": []},
+            "target_exclusions": []}
+        projected = project_route_decision(route,
+            selector_resources=(("source-a", identity),),
+            selector_refusals=(
+                ("source-a", identity, "hard_constraint", "hard_constraint_failed"),
+                ("source-b", identity, "capacity", "quota_exhausted"),
+            ), include_provenance=True)
+        self.assertIsNone(projected["model"])
+        self.assertEqual({"code": "no_eligible_target"}, projected["reason"])
+
+    def test_mi_block_and_selector_token_refusal_remain_generic(self) -> None:
+        identity = ModelIdentity("openai", "same-model", "unconfigured")
+        candidate = {"identity": identity.to_dict(), "reason_codes": ["hard_constraint_failed"],
+                     "exclusion_stage": "hard_constraint",
+                     "hard_constraint_failures": [{"constraint": "minimum_input_context_tokens",
+                                                    "reason": "context_limit_insufficient"}]}
+        route: dict[str, object] = {"decision_id": "rd-" + "e" * 32, "target": None,
+            "reason_codes": ["no_eligible_target"],
+            "selection": {"closest_candidates": [candidate], "excluded": []}, "target_exclusions": []}
+        projected = project_route_decision(route,
+            selector_resources=(("selector-resource", identity),),
+            selector_refusals=(("selector-resource", identity, "hard_constraint", "hard_constraint_failed"),),
+            mi_blocked=frozenset({identity}),
+            mi_blocked_resources=(("mi-resource", identity),), include_provenance=True)
+        self.assertIsNone(projected["model"])
+        self.assertEqual({"code": "no_eligible_target"}, projected["reason"])
+
+    def test_reservation_and_policy_refusal_stages_are_equivalent(self) -> None:
+        identity = ModelIdentity("openai", "reserved-model", "unconfigured")
+        candidate = {"identity": identity.to_dict(), "reason_codes": ["reservation_blocked"],
+                     "exclusion_stage": "policy", "hard_constraint_failures": []}
+        route: dict[str, object] = {"decision_id": "rd-" + "f" * 32, "target": None,
+            "reason_codes": ["no_eligible_target"],
+            "selection": {"closest_candidates": [candidate], "excluded": []},
+            "target_exclusions": [{"resource_id": "reservation-resource", "provider": "openai",
+                                   "model": "reserved-model", "stage": "policy",
+                                   "reason_codes": ["reservation_blocked"]}]}
+        projected = project_route_decision(route,
+            gate_exclusions=(("reservation-resource", identity),),
+            selector_resources=(),
+            selector_refusals=(("reservation-resource", identity, "reservation", "reservation_blocked"),),
+            include_provenance=True)
+        self.assertEqual(identity.to_dict(), projected["model"])
+        self.assertEqual({"code": "reservation_blocked", "stage": "policy"}, projected["reason"])
+
+    def test_ambiguous_gate_token_refusals_do_not_name_a_candidate(self) -> None:
+        first = ModelIdentity("ollama", "one", "unconfigured")
+        second = ModelIdentity("ollama", "two", "unconfigured")
+        route: dict[str, object] = {"decision_id": "rd-" + "8" * 32, "target": None,
+                                    "reason_codes": ["no_eligible_target"],
+                                    "selection": {"closest_candidates": [], "excluded": []}}
+        refusals = (("r1", first, "context_limit_insufficient", "minimum_input_context_tokens", 993, 992),
+                    ("r2", second, "context_limit_insufficient", "minimum_input_context_tokens", 993, 992))
+        projected = project_route_decision(route, gate_token_refusals=refusals)
+        self.assertIsNone(projected["model"])
+        self.assertEqual({"code": "no_eligible_target"}, projected["reason"])
+        projected = project_route_decision(route)
+        self.assertIsNone(projected["model"])
+        self.assertEqual({"code": "no_eligible_target"}, projected["reason"])
+
+    def test_conflicting_resource_limits_for_one_identity_remain_generic(self) -> None:
+        identity = ModelIdentity("ollama", "one", "unconfigured")
+        route: dict[str, object] = {"decision_id": "rd-" + "b" * 32, "target": None,
+            "reason_codes": ["no_eligible_target"],
+            "selection": {"closest_candidates": [], "excluded": []}, "target_exclusions": []}
+        projected = project_route_decision(route, gate_token_refusals=(
+            ("resource-a", identity, "context_limit_insufficient", "minimum_input_context_tokens", 993, 992),
+            ("resource-b", identity, "context_limit_insufficient", "minimum_input_context_tokens", 993, 900),
+        ))
+        self.assertIsNone(projected["model"])
+        self.assertEqual({"code": "no_eligible_target"}, projected["reason"])
+
+    def test_required_variant_gate_refusal_precedes_ineligible_sibling(self) -> None:
+        required = ModelIdentity("openai", "example", "medium")
+        sibling = ModelIdentity("openai", "example", "high")
+        candidate = {"identity": sibling.to_dict(), "reason_codes": ["hard_constraint_failed"],
+                     "exclusion_stage": "hard_constraint"}
+        decision = {"decision_id": "rd-" + "5" * 32, "target": None,
+                    "reason_codes": ["no_eligible_target"],
+                    "selection": {"closest_candidates": [candidate], "excluded": [candidate]},
+                    "target_exclusions": [{"resource_id": "known", "provider": required.provider,
+                                           "model": required.model, "stage": "authorization",
+                                           "reason_codes": ["resource_blocked"]}]}
+        result = project_route_decision(decision, candidate_identities=frozenset({required}),
+                                        gate_exclusions=(("known", required),))
+        self.assertEqual(required.to_dict(), result["model"])
+        self.assertEqual({"code": "resource_blocked", "stage": "authorization"}, result["reason"])
+        result = project_route_decision(decision, candidate_identities=frozenset({required}))
+        self.assertIsNone(result["model"])
+        self.assertEqual({"code": "no_eligible_target"}, result["reason"])
+
+    def test_exact_pin_exclusion_requires_visibility_and_identity(self) -> None:
+        model = ModelIdentity("ollama", "example", "unconfigured")
+        scoped = (("known", model),)
+        exclusion = {"resource_id": "known", "provider": model.provider, "model": model.model,
+                     "stage": "availability", "reason_codes": ["adapter_unavailable"]}
+        decision: dict[str, object] = {"decision_id": "rd-" + "3" * 32, "target": None,
+                    "reason_codes": ["pinned_request_failed"], "selection": {"closest_candidates": [], "excluded": []}}
+        actual = project_route_decision({**decision, "target_exclusions": [exclusion]}, gate_exclusions=scoped)
+        self.assertEqual(model.to_dict(), actual["model"])
+        self.assertEqual({"code": "adapter_unavailable", "stage": "availability"}, actual["reason"])
+        restricted = {"resource_id": "restricted", "stage": "availability", "reason_codes": ["adapter_unavailable"]}
+        actual = project_route_decision({**decision, "target_exclusions": [restricted]}, gate_exclusions=scoped)
+        self.assertIsNone(actual["model"])
+        self.assertEqual({"code": "pinned_request_failed"}, actual["reason"])
+
+    def test_only_token_constraints_expose_values(self) -> None:
+        candidate = {
+            "identity": {"provider": "ollama", "model": "model", "variant": "unconfigured"},
+            "reason_codes": ["hard_constraint_failed"], "exclusion_stage": "hard_constraint",
+            "hard_constraint_failures": [{"constraint": "privacy_constraint", "reason": "privacy_unsatisfied",
+                                          "required_value": "123", "actual_value": "456"}],
+        }
+        projected = project_route_decision({"decision_id": "rd-" + "1" * 32, "target": None,
+            "selection": {"closest_candidates": [candidate], "excluded": []}})
+        self.assertEqual({"code": "hard_constraint_failed", "stage": "hard_constraint",
+                          "constraint": "privacy_constraint", "reason": "privacy_unsatisfied"}, projected["reason"])
+
+    def test_registry_exclusions_do_not_explain_unrelated_refusals(self) -> None:
+        for codes, expected in (
+            (["no_eligible_target", "pinned_request_failed", "pin_target_not_found"], "pin_target_not_found"),
+            (["no_eligible_target"], "no_eligible_target"),
+        ):
+            with self.subTest(reason=expected):
+                projected = project_route_decision({"decision_id": "rd-" + "2" * 32, "target": None,
+                    "reason_codes": codes, "selection": {"closest_candidates": [], "excluded": []},
+                    "target_exclusions": [{"provider": "ollama", "model": "unrelated", "variant": "unconfigured",
+                                           "stage": "binding", "reason_codes": ["capability_unassessed"]}]})
+                self.assertIsNone(projected["model"])
+                self.assertEqual({"code": expected}, projected["reason"])
 
 
 class ObserverMigrationTests(TestCase):

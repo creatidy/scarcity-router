@@ -50,6 +50,7 @@ import hmac
 import json
 import math
 import secrets
+import sqlite3
 import threading
 import time
 from dataclasses import asdict, dataclass, replace
@@ -109,9 +110,10 @@ from .machine_api import (
 )
 from .capacity import CapacityDiagnostic, CapacitySnapshot
 from .eligibility import ExecutionEligibility
-from .execution_sources import SourceRegistry, add_configured_resources
+from .execution_assurance import ExecutionAssurance
+from .execution_sources import PLAN_LANE_VARIANT, SourceRegistry, add_configured_resources
 from .model_inventory import AUTH_UNPROBEABLE_KINDS, ModelInventoryReport, is_source_resource_id
-from .observer_contract import project_snapshot
+from .observer_contract import is_route_decision_id, project_route_decision, project_snapshot
 from .resource_state import (
     RESOURCE_STATE_SCHEMA_VERSION,
     QuotaFact,
@@ -124,6 +126,7 @@ from .resource_state import (
     WorkerStateReport,
 )
 from .routing_core import (
+    RouteDecision,
     AdministratorConstraints,
     ClientAuthorization,
     ClientRoutingProfile,
@@ -131,7 +134,9 @@ from .routing_core import (
     RouteRequest,
     public_route_document,
     route_request,
+    observer_candidate_is_visible,
 )
+from .selection_types import ModelCatalog, ModelIdentity
 from .config import resolve_default_selector_policy
 from .selector import SelectorPolicy, neutral_selector_policy
 from .simulation import CapacityPercentageOverride, SimulationResult
@@ -427,6 +432,37 @@ class ProducerSnapshot:
     discoveries: tuple[ProducerDiscovery, ...]
 
 
+@dataclass(frozen=True)
+class ObserverVisibilitySnapshot:
+    source_client_active: bool
+    catalog: ModelCatalog
+    registry_snapshot: RegistrySnapshot
+    admin_constraints: AdministratorConstraints
+    client_authorization: ClientAuthorization
+    execution_assurances: tuple[ExecutionAssurance, ...]
+    assessed_at: datetime
+    resource_epoch: int
+
+
+def _source_registration_incarnation_document(registration: ResourceRegistration) -> dict[str, object]:
+    capabilities = registration.capabilities.to_dict()
+    _ = capabilities.pop("context_evidence_valid_until", None)
+    _ = capabilities.pop("context_evidence_verified_at", None)
+    return {
+        "identity": registration.identity.to_dict(),
+        "freshness_ttl_seconds": registration.freshness_ttl_seconds,
+        "poll_interval_seconds": registration.poll_interval_seconds,
+        "capabilities": capabilities,
+        "cost": None if registration.cost is None else registration.cost.to_dict(),
+    }
+
+
+def _source_registration_incarnation_fingerprint(registration: ResourceRegistration) -> str:
+    document = _source_registration_incarnation_document(registration)
+    rendered = json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+
+
 class ControlPlane:
     """The administration and control surface of one server component."""
 
@@ -483,6 +519,8 @@ class ControlPlane:
         mi_config_path: Path | None = None,
     ) -> None:
         self._state_lock = threading.RLock()
+        self._observer_proof_lock: threading.Lock = threading.Lock()
+        self._observer_proofs: set[str] = set()
         self._producer_condition = threading.Condition(self._state_lock)
         self._application_generation = 0
         self._producer_ready = False
@@ -586,6 +624,19 @@ class ControlPlane:
             raise RuntimeError("control plane has no application")
         return application
 
+    @_state_locked
+    def current_application_with_observer_resource_epoch(
+        self, client_id: str,
+    ) -> tuple[GatewayApplication, int | None]:
+        application = self._application
+        if application is None:  # pragma: no cover - construction invariant
+            raise RuntimeError("control plane has no application")
+        try:
+            generation = self._store.capture_observer_resource_generation(client_id)
+        except (sqlite3.Error, ServerStoreError):
+            generation = None
+        return application, generation
+
     def activate_startup_mi(self, mi_server: MIServer) -> None:
         """Install the committed MI server before either listener serves requests."""
         self._mi_server = mi_server
@@ -648,7 +699,9 @@ class ControlPlane:
         return source is not None and source.worker_id == worker_id
 
     @_producer_write
-    def _apply_source_inventory(self, inventory: ModelInventoryReport) -> None:
+    def _apply_source_inventory(
+        self, inventory: ModelInventoryReport, *, pending_observer_invalidations: set[str] | None = None,
+    ) -> None:
         """The endpoint's validated inventory sink (D-053).
 
         Applies the discovery document to the source registry (adopt /
@@ -661,21 +714,70 @@ class ControlPlane:
             if source is None or source.worker_id != inventory.worker_id or source.kind != source_inventory.kind:
                 raise ValueError("source inventory no longer belongs to this worker")
         self._source_registry.sync_configuration(self._config.sources)
+        prior_registrations = {registration.identity.resource_id: registration
+                               for registration in self._source_registry.derived_registrations()}
         _ = self._source_registry.apply_inventory(inventory)
-        # Daybreak finding 3 (second half): an inventory that is NOT
-        # authenticated contradicts every observation this source's
-        # resources still hold — a previously-healthy snapshot must not
-        # keep a closed source looking available. Purge them; the next
-        # authenticated report re-applies fresh observations.
-        if inventory_sources := {
-            s.source_id for s in inventory.sources if s.auth_state != "authenticated"
-        }:
-            for resource_id in [
+        current_registrations = {registration.identity.resource_id: registration
+                                 for registration in self._source_registry.derived_registrations()}
+        changed_derived = {resource_id for resource_id in (prior_registrations.keys() | current_registrations.keys())
+                           if (_source_registration_incarnation_document(prior_registrations[resource_id])
+                               if resource_id in prior_registrations else None)
+                           != (_source_registration_incarnation_document(current_registrations[resource_id])
+                               if resource_id in current_registrations else None)}
+        reported_source_ids = {source.source_id for source in inventory.sources}
+        retained_incarnations = self._store.observer_source_resource_incarnations(
+            tuple(sorted(reported_source_ids))
+        )
+        invalidated = set(changed_derived)
+        for resource_id, retained_fingerprints in retained_incarnations.items():
+            if resource_id.partition(":")[0] not in reported_source_ids:
+                continue
+            current = current_registrations.get(resource_id)
+            current_fingerprints: frozenset[str] = (
+                frozenset() if current is None
+                else frozenset({_source_registration_incarnation_fingerprint(current)})
+            )
+            if current is None or retained_fingerprints != current_fingerprints:
+                invalidated.add(resource_id)
+            elif resource_id not in prior_registrations:
+                invalidated.discard(resource_id)
+        unauthenticated_sources = {
+            source.source_id for source in inventory.sources
+            if source.auth_state != "authenticated"
+        }
+        # ZCode's honest unverified state does not revoke unchanged route
+        # history, but it must not carry forward an older health observation.
+        history_invalidated_sources = {
+            source.source_id for source in inventory.sources
+            if source.auth_state != "authenticated" and not (
+                source.kind in AUTH_UNPROBEABLE_KINDS and source.auth_state == "unverified"
+            )
+        }
+        if unauthenticated_sources:
+            observation_ids = {
                 rid
                 for rid in self._observations
-                if rid.partition(":")[0] in inventory_sources
-            ]:
+                if rid.partition(":")[0] in unauthenticated_sources
+            }
+            for resource_id in sorted(observation_ids):
                 _ = self._observations.pop(resource_id, None)
+            invalidated.update(
+                rid for rid in observation_ids
+                if rid.partition(":")[0] in history_invalidated_sources
+            )
+            invalidated.update(
+                rid for rid in prior_registrations
+                if rid.partition(":")[0] in history_invalidated_sources
+            )
+            invalidated.update(
+                rid for rid in retained_incarnations
+                if rid.partition(":")[0] in history_invalidated_sources
+            )
+        if invalidated:
+            if pending_observer_invalidations is None:
+                self._store.invalidate_observer_routes_for_resources(tuple(sorted(invalidated)))
+            else:
+                pending_observer_invalidations.update(invalidated)
         self._rebuild_application()
 
     def apply_worker_report(self, report: WorkerStateReport) -> None:
@@ -713,6 +815,7 @@ class ControlPlane:
             self._source_registry = copy.deepcopy(old_sources) if inventories else old_sources
             self._observations = dict(old_observations)
             self._publication_depth += 1
+            pending_observer_invalidations: set[str] = set()
             try:
                 source_ids: set[str] = set()
                 for inventory in inventories:
@@ -731,7 +834,8 @@ class ControlPlane:
                 for inventory in inventories:
                     if inventory.worker_id != report.worker_id:
                         raise ValueError("inventory worker does not match report")
-                    self._apply_source_inventory(inventory)
+                    self._apply_source_inventory(inventory,
+                        pending_observer_invalidations=pending_observer_invalidations)
                 if not inventories:
                     assert old_application is not None
                     staged = copy.copy(old_application)
@@ -754,7 +858,9 @@ class ControlPlane:
                     reported_at=report.reported_at, resources=applied,
                 )
                 self._apply_worker_report(accepted)
-                self._publish_producer_change()
+                self._publish_producer_change(
+                    observer_resource_ids=tuple(sorted(pending_observer_invalidations))
+                )
                 return accepted
             except Exception:
                 self._source_registry = old_sources
@@ -867,16 +973,24 @@ class ControlPlane:
     def _producer_cursor(self, sequence: int, payload: str) -> ProducerCursor:
         return ProducerCursor(self._producer_epoch, sequence, hashlib.sha256(payload.encode("utf-8")).hexdigest())
 
-    def _publish_producer_change(self) -> None:
+    def _publish_producer_change(self, *, observer_resource_ids: tuple[str, ...] = ()) -> None:
         if self._producer_faulted:
             raise ServerStoreError("producer requires restart after publication failure")
         try:
             self._store.check_producer_position(self._producer_epoch, self._producer_sequence)
             payload, semantic = self._producer_document()
             if semantic != self._producer_semantic:
-                self._producer_sequence = self._store.append_producer_event(self._producer_epoch, payload)
+                if observer_resource_ids:
+                    sequence = self._store.append_producer_event(
+                        self._producer_epoch, payload, observer_resource_ids=observer_resource_ids,
+                    )
+                else:
+                    sequence = self._store.append_producer_event(self._producer_epoch, payload)
+                self._producer_sequence = sequence
                 self._producer_semantic = semantic
                 self._producer_condition.notify_all()
+            elif observer_resource_ids:
+                self._store.invalidate_observer_routes_for_resources(observer_resource_ids)
             self._producer_payload = payload
         except Exception:
             self._producer_faulted = True
@@ -1110,7 +1224,7 @@ class ControlPlane:
             {"error": {"code": "internal_error", "message": "internal server error"}},
         )
 
-    def _read_body(self, handler: GatewayRequestHandler) -> bytes:
+    def _read_body(self, handler: GatewayRequestHandler, *, limit: int = _MAX_CONTROL_BODY_BYTES) -> bytes:
         if handler.headers.get_all("Transfer-Encoding"):
             handler.close_connection = True
             raise ControlHTTPError.invalid_request("transfer-encoding is not supported")
@@ -1126,8 +1240,8 @@ class ControlPlane:
             raise ControlHTTPError.invalid_request(
                 "content-length must be a decimal integer"
             )
-        length = int(raw)
-        if length > _MAX_CONTROL_BODY_BYTES:
+        length = int(raw) if len(raw) <= 10 else limit + 1
+        if length > limit:
             handler.close_connection = True
             raise ControlHTTPError.invalid_request("request body is too large")
         chunks: list[bytes] = []
@@ -1142,13 +1256,13 @@ class ControlPlane:
         handler.request_body_consumed = True
         return b"".join(chunks)
 
-    def _require_json_body(self, handler: GatewayRequestHandler) -> dict[str, object]:
+    def _require_json_body(self, handler: GatewayRequestHandler, *, limit: int = _MAX_CONTROL_BODY_BYTES) -> dict[str, object]:
         content_type = (handler.headers.get("Content-Type") or "").split(";")[0]
         if content_type.strip().lower() != "application/json":
             raise ControlHTTPError.invalid_request(
                 "content-type application/json is required"
             )
-        body = self._read_body(handler)
+        body = self._read_body(handler, limit=limit)
         try:
             text = body.decode("utf-8")
         except UnicodeDecodeError:
@@ -1310,6 +1424,81 @@ class ControlPlane:
             raise ControlHTTPError.unauthenticated("invalid API key")
         return client_id
 
+    @_state_locked
+    def retain_observer_route(
+        self, client_id: str, result: Mapping[str, object], decision: RouteDecision,
+        resource_generation: int | None,
+    ) -> None:
+        """Index completed HTTP route decisions without changing the route response."""
+        try:
+            projection = project_route_decision(result["route"], gate_exclusions=decision.observer_gate_exclusions,
+                                                candidate_identities=decision.observer_candidate_identities,
+                                                selector_refusals=decision.observer_selector_refusals,
+                                                mi_blocked=decision.observer_mi_blocked,
+                                                mi_blocked_resources=decision.observer_mi_blocked_resources,
+                                                identity_refusals=decision.observer_identity_refusals,
+                                                gate_token_refusals=decision.observer_gate_token_refusals,
+                                                visible_resources=decision.observer_visible_resources,
+                                                selector_resources=decision.observer_selector_resources,
+                                                include_provenance=True,
+                                                output_floor_from_cap=decision.observer_output_floor_from_cap,
+                                                token_refusals=decision.observer_token_refusals)
+            decision_id = cast(str, projection["decision_id"])
+            # Retain use independently of whether a proof could be retained.
+            participated = decision.mi_participated
+            reference = result.get("mi_utilization") if participated else None
+            cut = decision.mi_use.cut if participated and decision.mi_use is not None else None
+            projection["mi_participated"] = participated
+            projection["_mi_visibility_bindings"] = [
+                {"resource_id": resource_id, "identity": identity.to_dict()}
+                for resource_id, identity in decision.observer_mi_resource_bindings
+            ] if participated else []
+            if decision.target is not None:
+                projection["_visibility_resource_ids"] = [decision.target.resource.resource_id]
+            source_ids = projection.get("_visibility_resource_ids")
+            if not isinstance(source_ids, list):
+                return
+            source_items = cast(list[object], source_ids)
+            if not all(isinstance(item, str) for item in source_items):
+                return
+            resource_ids = tuple(item for item in source_items if isinstance(item, str))
+            bound_resource_ids = set(resource_ids)
+            mi_bindings = projection.get("_mi_visibility_bindings")
+            if isinstance(mi_bindings, list):
+                for item in cast(list[object], mi_bindings):
+                    if isinstance(item, dict):
+                        resource_id = cast(dict[str, object], item).get("resource_id")
+                        if isinstance(resource_id, str):
+                            bound_resource_ids.add(resource_id)
+            source_resource_ids = {
+                resource_id for resource_id in bound_resource_ids if is_source_resource_id(resource_id)
+            }
+            if source_resource_ids:
+                source_registrations = {
+                    registration.identity.resource_id: registration
+                    for registration in self._source_registry.derived_registrations()
+                }
+                projection["_source_resource_incarnations"] = [
+                    {"resource_id": resource_id,
+                     "fingerprint": (_source_registration_incarnation_fingerprint(source_registrations[resource_id])
+                                     if resource_id in source_registrations else None),
+                     "model": (source_registrations[resource_id].identity.model
+                               if resource_id in source_registrations else None),
+                     "variant": (source_registrations[resource_id].identity.variant
+                                 if resource_id in source_registrations else None)}
+                    for resource_id in sorted(source_resource_ids)
+                ]
+            # Equal projections and cuts are equivalent even across receipt IDs.
+            provenance = {"receipt": reference is not None, "cut": asdict(cut.reference) if cut is not None else None}
+            equivalence = json.dumps([projection, provenance], sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+            projection["mi_utilization"] = reference
+            payload = json.dumps(projection, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+            self._store.retain_observer_route(client_id, decision_id, payload, equivalence=equivalence,
+                                              resource_ids=resource_ids, resource_generation=resource_generation)
+        except (ValueError, KeyError, IndexError, sqlite3.Error):
+            # An optional diagnostic index cannot change the routing outcome.
+            return
+
     def _route_observer(self, method: str, path: str, handler: GatewayRequestHandler) -> None:
         """Authenticate each bounded observer read against current store state."""
         # A failed authentication or method check must not leave an unread
@@ -1323,10 +1512,91 @@ class ControlPlane:
         if scheme.lower() != "bearer" or not key or len(key) > _MAX_KEY_LENGTH:
             raise ControlHTTPError.unauthenticated("invalid observer key")
         directory = ClientKeyDirectory(self._store.active_client_key_hashes(role="observer"))
-        if directory.authenticate(key) is None:
+        observer_id = directory.authenticate(key)
+        if observer_id is None:
             raise ControlHTTPError.unauthenticated("invalid observer key")
         if "?" in handler.path:
             raise ControlHTTPError.invalid_request("observer requests do not accept query parameters")
+        if path == "/observer/v1/decision":
+            if method != "POST":
+                raise ControlHTTPError.method_not_allowed()
+            document = self._require_json_body(handler, limit=256)
+            decision_id = document.get("decision_id")
+            if set(document) != {"decision_id"} or not is_route_decision_id(decision_id):
+                raise ControlHTTPError.invalid_request("exact route decision_id is required")
+            identifier = cast(str, decision_id)
+            retained = self._store.get_observer_route(observer_id, identifier)
+            if retained is None:
+                raise ControlHTTPError.not_found("route decision unavailable")
+            source_client_id, payload, retained_epoch = retained
+            visibility_before = self._observer_visibility_snapshot(source_client_id)
+            if visibility_before is None or visibility_before.resource_epoch != retained_epoch:
+                raise ControlHTTPError.not_found("route decision unavailable")
+            if self._store.get_observer_route(observer_id, identifier) != retained:
+                raise ControlHTTPError.not_found("route decision unavailable")
+            result = cast(dict[str, object], json.loads(payload))
+            visibility_resource_ids = result.pop("_visibility_resource_ids", None)
+            mi_visibility_bindings = result.pop("_mi_visibility_bindings", None)
+            _ = result.pop("_source_resource_incarnations", None)
+            refused_identity: ModelIdentity | None = None
+            refused_resources: tuple[str, ...] = ()
+            if result.get("outcome") == "rejected" and result.get("model") is not None:
+                try:
+                    refused_identity = ModelIdentity.from_dict(result["model"])
+                    resource_items = cast(list[object], visibility_resource_ids) if isinstance(visibility_resource_ids, list) else []
+                    refused_resources = tuple(item for item in resource_items if isinstance(item, str))
+                    visible = (len(refused_resources) == len(resource_items)
+                               and self._observer_candidate_visible_in_snapshot(
+                                   visibility_before, refused_identity, refused_resources,
+                               ))
+                except (ValueError, TypeError):
+                    visible = False
+                if not visible:
+                    refused_identity = None
+                    refused_resources = ()
+                    result["model"] = None
+                    result["reason"] = {"code": "no_eligible_target"}
+            participated = result.pop("mi_participated", None)
+            reference = result.pop("mi_utilization", None)
+            if participated is False:
+                result["mi_evidence"] = {"status": "not_used"}
+            elif participated is not True or reference is None:
+                result["mi_evidence"] = {"status": "unverifiable"}
+            elif not self._observer_mi_bindings_visible_in_snapshot(visibility_before, mi_visibility_bindings):
+                result["mi_evidence"] = {"status": "unverifiable"}
+            else:
+                with self._observer_proof_lock:
+                    if observer_id in self._observer_proofs or len(self._observer_proofs) >= 2:
+                        raise ControlHTTPError(503, "observer_proof_busy", "observer proof verification is busy; retry later")
+                    self._observer_proofs.add(observer_id)
+                try:
+                    from .mi_server_config import verify_route_publication
+
+                    proof = verify_route_publication(self._store, identifier, reference)
+                    result["mi_evidence"] = (proof if proof.get("status") == "verified"
+                                             else {"status": "unverifiable"})
+                except (ImportError, sqlite3.Error):
+                    result["mi_evidence"] = {"status": "unverifiable"}
+                finally:
+                    with self._observer_proof_lock:
+                        self._observer_proofs.remove(observer_id)
+            visibility_after = self._observer_visibility_snapshot(source_client_id)
+            retained_after = self._store.get_observer_route(observer_id, identifier)
+            if (visibility_after is None or retained_after != retained
+                    or visibility_after.resource_epoch != visibility_before.resource_epoch):
+                raise ControlHTTPError.not_found("route decision unavailable")
+            if refused_identity is not None and not self._observer_candidate_visible_in_snapshot(
+                visibility_after, refused_identity, refused_resources,
+            ):
+                result["model"] = None
+                result["reason"] = {"code": "no_eligible_target"}
+            evidence = result.get("mi_evidence")
+            if (participated is True and reference is not None and isinstance(evidence, dict)
+                    and cast(dict[str, object], evidence).get("status") == "verified"
+                    and not self._observer_mi_bindings_visible_in_snapshot(visibility_after, mi_visibility_bindings)):
+                result["mi_evidence"] = {"status": "unverifiable"}
+            self._send_json(handler, HTTPStatus.OK, result)
+            return
         if path == "/observer/v1/snapshot":
             if method != "GET":
                 raise ControlHTTPError.method_not_allowed()
@@ -1376,6 +1646,59 @@ class ControlPlane:
             })
             return
         raise ControlHTTPError.not_found("unknown observer URL")
+
+    @_state_locked
+    def _observer_visibility_snapshot(self, source_client_id: str) -> ObserverVisibilitySnapshot | None:
+        try:
+            application = self._application
+            if application is None:
+                return None
+            directory = application.client_key_directory
+            now = self._clock()
+            registry_snapshot = application.registry.registry_snapshot(now=format_utc(now))
+            client_grant = (application.client_authorizations or {}).get(source_client_id, ClientAuthorization())
+            assurances = execution_assurances(registry_snapshot.entries, application.adapters,
+                                              client_grant.strict_no_payg)
+            return ObserverVisibilitySnapshot(
+                source_client_active=(directory is not None and source_client_id in directory.client_ids),
+                catalog=application.catalog, registry_snapshot=registry_snapshot,
+                admin_constraints=application.admin_constraints, client_authorization=client_grant,
+                execution_assurances=assurances, assessed_at=now,
+                resource_epoch=self._store.current_observer_resource_epoch(),
+            )
+        except Exception:
+            # A local visibility-check failure must suppress details, not leak them.
+            return None
+
+    @staticmethod
+    def _observer_candidate_visible_in_snapshot(
+        snapshot: ObserverVisibilitySnapshot | None, identity: ModelIdentity, resource_ids: tuple[str, ...],
+    ) -> bool:
+        return snapshot is not None and snapshot.source_client_active and observer_candidate_is_visible(
+            identity, resource_ids, catalog=snapshot.catalog, registry_snapshot=snapshot.registry_snapshot,
+            admin_constraints=snapshot.admin_constraints, client_authorization=snapshot.client_authorization,
+            execution_assurances=snapshot.execution_assurances, assessed_at=snapshot.assessed_at,
+        )
+
+    @classmethod
+    def _observer_mi_bindings_visible_in_snapshot(cls, snapshot: ObserverVisibilitySnapshot | None,
+                                                   value: object) -> bool:
+        if snapshot is None or not snapshot.source_client_active or not isinstance(value, list) or not value:
+            return False
+        for item in cast(list[object], value):
+            if type(item) is not dict:
+                return False
+            binding = cast(dict[str, object], item)
+            resource_id = binding.get("resource_id")
+            if not isinstance(resource_id, str):
+                return False
+            try:
+                identity = ModelIdentity.from_dict(binding.get("identity"))
+            except (ValueError, TypeError):
+                return False
+            if not cls._observer_candidate_visible_in_snapshot(snapshot, identity, (resource_id,)):
+                return False
+        return True
 
     # ── Machine-interface control endpoints (M08 parity) ─────────────────
 
@@ -2188,6 +2511,12 @@ class ControlPlane:
             raise ControlHTTPError.invalid_request("role must be inference or observer")
         if role == "observer" and document.get("authorization") is not None:
             raise ControlHTTPError.invalid_request("observer keys cannot have inference authorization")
+        observed_client = document.get("observe_route_client_id")
+        if "observe_route_client_id" in document and (
+            role != "observer" or not isinstance(observed_client, str)
+            or observed_client not in self._store.active_client_key_hashes()
+        ):
+            raise ControlHTTPError.invalid_request("route observation requires an active inference client ID and observer role")
         label = document.get("label")
         if not isinstance(label, str) or not label.strip():
             raise ControlHTTPError.invalid_request("label is required")
@@ -2227,12 +2556,14 @@ class ControlPlane:
             label=label,
             created_at=format_utc(self._clock()),
             role=cast(str, role),
+            observe_route_client_id=cast(str | None, observed_client),
         )
         self._rebuild_application()
         return {
             "status": "ok",
             "client_id": client_id,
             "api_key": key,
+            **({"observe_route_client_id": observed_client} if role == "observer" else {}),
             "note": (
                 "store this API key now; it is shown once and only its "
                 + "SHA-256 hash is kept"
@@ -2418,6 +2749,7 @@ class ControlPlane:
                 "created_at": record.created_at,
                 "revoked_at": record.revoked_at,
                 "role": record.role,
+                **({"observe_route_client_id": record.observe_route_client_id} if record.role == "observer" else {}),
                 "authorization": (
                     self._config.client_authorizations[record.client_id].to_dict()
                     if record.role == "inference" and record.client_id in self._config.client_authorizations
@@ -2870,32 +3202,141 @@ class ControlPlane:
         _ = build_compatibility_cells(
             config, provider_secret_reader=self._store.get_provider_secret
         )
-        changed_sources = {
-            previous.source_id for previous in self._config.sources
-            if (current := config.source_by_id(previous.source_id)) is None
-            or current.worker_id != previous.worker_id or current.kind != previous.kind
-        }
+        previous_config = self._config
+        source_wide_invalidations: set[str] = set()
+        allowed_model_changes: dict[str, set[str]] = {}
+        removed_model_changes: dict[str, set[str]] = {}
+        context_evidence_changes: dict[str, set[tuple[str, str]]] = {}
+        for previous in previous_config.sources:
+            current = config.source_by_id(previous.source_id)
+            if current is None:
+                source_wide_invalidations.add(previous.source_id)
+                continue
+            material_rebind = (
+                current.kind != previous.kind or current.worker_id != previous.worker_id
+                or current.entitlement != previous.entitlement
+                or current.quota_pool_id != previous.quota_pool_id
+                or current.auto_adopt != previous.auto_adopt
+                or current.allowed_tracks != previous.allowed_tracks
+                or current.capacity_scope_ids != previous.capacity_scope_ids
+            )
+            if material_rebind:
+                source_wide_invalidations.add(previous.source_id)
+                continue
+            changed_models = set(previous.allowed_models) ^ set(current.allowed_models)
+            if changed_models:
+                allowed_model_changes[previous.source_id] = changed_models
+            removed_models = set(previous.allowed_models) - set(current.allowed_models)
+            if removed_models:
+                removed_model_changes[previous.source_id] = removed_models
+            previous_evidence = {(item.model, item.variant): item for item in previous.context_evidence}
+            current_evidence = {(item.model, item.variant): item for item in current.context_evidence}
+            changed_evidence = {
+                key for key in previous_evidence.keys() | current_evidence.keys()
+                if previous_evidence.get(key) != current_evidence.get(key)
+            }
+            if changed_evidence:
+                context_evidence_changes[previous.source_id] = changed_evidence
+        policy_source_ids = set(allowed_model_changes) | set(context_evidence_changes)
+        retained_policy_models = self._store.observer_source_resource_models(
+            tuple(sorted(policy_source_ids))
+        )
+        source_policy_resource_ids: set[str] = set()
+        source_policy_observation_clear_resource_ids: set[str] = set()
+        models_by_resource: dict[str, set[tuple[str, str | None]]] = {}
+        for resource_id, model_variants in retained_policy_models.items():
+            if model_variants is None:
+                source_wide_invalidations.add(resource_id.partition(":")[0])
+            else:
+                models_by_resource.setdefault(resource_id, set()).update(model_variants)
+        for registration in self._source_registry.derived_registrations():
+            if is_source_resource_id(registration.identity.resource_id):
+                models_by_resource.setdefault(registration.identity.resource_id, set()).add(
+                    (registration.identity.model, registration.identity.variant)
+                )
+        for resource_id, observation in self._observations.items():
+            if is_source_resource_id(resource_id):
+                models_by_resource.setdefault(resource_id, set()).add(
+                    (observation.identity.model, observation.identity.variant)
+                )
+        for resource_id, model_variants in models_by_resource.items():
+            source_id = resource_id.partition(":")[0]
+            allowed_models = allowed_model_changes.get(source_id, set())
+            removed_models = removed_model_changes.get(source_id, set())
+            changed_evidence = context_evidence_changes.get(source_id, set())
+            for model, variant in model_variants:
+                evidence_variant = PLAN_LANE_VARIANT if variant is None else variant
+                if model in allowed_models or (model, evidence_variant) in changed_evidence:
+                    source_policy_resource_ids.add(resource_id)
+                if model in removed_models:
+                    source_policy_observation_clear_resource_ids.add(resource_id)
+        changed_sources = set(source_wide_invalidations)
+        source_ids_to_invalidate = set(source_wide_invalidations)
+        source_ids_to_invalidate.update(
+            source.source_id for source in config.sources
+            if previous_config.source_by_id(source.source_id) is None
+        )
         changed_resources = {
-            previous.registration.identity.resource_id for previous in self._config.resources
+            previous.registration.identity.resource_id for previous in previous_config.resources
             if (current := config.resource_by_id(previous.registration.identity.resource_id)) is None
             or not current.enabled or current.worker_id != previous.worker_id
             or current.registration.identity != previous.registration.identity
             or current.endpoint_id != previous.endpoint_id
             or current.local_adapter_id != previous.local_adapter_id
             or (previous.endpoint_id is not None and
-                self._config.provider_by_id(previous.endpoint_id) != config.provider_by_id(previous.endpoint_id))
+                previous_config.provider_by_id(previous.endpoint_id) != config.provider_by_id(previous.endpoint_id))
         }
-        for resource_id in tuple(self._observations):
-            if resource_id in changed_resources or (
-                is_source_resource_id(resource_id) and resource_id.partition(":")[0] in changed_sources
-            ):
-                _ = self._observations.pop(resource_id, None)
-        self._config = config
-        self._sink.update_retention(config.audit_retention)
-        self._rebuild_application()
-        self._store.save_configuration_document(
-            config.to_document(), at=format_utc(self._clock())
+        previous_resources = {item.registration.identity.resource_id: item for item in previous_config.resources}
+        current_resources = {item.registration.identity.resource_id: item for item in config.resources}
+        resource_ids = previous_resources.keys() | current_resources.keys()
+        resource_incarnations = {resource_id for resource_id in resource_ids
+            if previous_resources.get(resource_id) != current_resources.get(resource_id)}
+        resource_incarnations.update(
+            previous.registration.identity.resource_id for previous in previous_config.resources
+            if previous.endpoint_id is not None
+            and previous_config.provider_by_id(previous.endpoint_id) != config.provider_by_id(previous.endpoint_id)
         )
+        observer_resource_ids = set(resource_incarnations) | source_policy_resource_ids
+        if source_wide_invalidations:
+            for registration in self._source_registry.derived_registrations():
+                resource_id = registration.identity.resource_id
+                if (is_source_resource_id(resource_id)
+                        and resource_id.partition(":")[0] in source_wide_invalidations):
+                    observer_resource_ids.add(resource_id)
+        changed_resources.update(source_policy_observation_clear_resource_ids)
+
+        previous_source_registry = self._source_registry
+        previous_observations = self._observations
+        previous_application = self._application
+        previous_adapters = self._adapters
+        previous_generation = self._application_generation
+        self._source_registry = copy.deepcopy(previous_source_registry)
+        self._observations = dict(previous_observations)
+        try:
+            for resource_id in tuple(self._observations):
+                if resource_id in changed_resources or (
+                    is_source_resource_id(resource_id) and resource_id.partition(":")[0] in changed_sources
+                ):
+                    _ = self._observations.pop(resource_id, None)
+            self._config = config
+            self._rebuild_application()
+            self._store.save_configuration_document(
+                config.to_document(),
+                at=format_utc(self._clock()),
+                observer_resource_ids=tuple(sorted(observer_resource_ids)),
+                observer_source_ids=tuple(sorted(source_ids_to_invalidate)),
+                advance_observer_epoch=config != previous_config,
+            )
+            self._sink.update_retention(config.audit_retention)
+        except Exception:
+            self._config = previous_config
+            self._source_registry = previous_source_registry
+            self._observations = previous_observations
+            self._application = previous_application
+            self._adapters = previous_adapters
+            self._application_generation = previous_generation
+            self._sink.update_retention(previous_config.audit_retention)
+            raise
 
     def _worker_id_exists(self, worker_id: str) -> bool:
         """Whether the M05 pairing store knows this worker device."""

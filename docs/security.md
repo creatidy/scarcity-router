@@ -260,10 +260,12 @@ notes.
   pairing, key issuance, revocation), **inference client** (execution
   requests only, never administration), **worker** (one per-device identity,
   execute/state-report scope only), and **observer** (only the versioned
-  read-only observer snapshot/replay endpoints; no inference, administration
+  read-only observer snapshot/replay and separately granted route lookup endpoints; no inference, administration
   or worker access). Existing inference credentials do not confer observer access.
   Observer keys are administrator-issued, hash-only, displayed once and
   individually revocable; every observer request checks current authorization.
+  [Route lookup](control-surface.md#look-up-one-retained-routing-decision) requires
+  an explicit grant for one active inference client and does not expose request inputs.
 - No shared default password; credentials are issued on first-use paths with
   per-instance randomness; **revocation** exists for every class and takes
   effect without redeployment.

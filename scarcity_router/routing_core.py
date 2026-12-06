@@ -154,7 +154,7 @@ from .resource_state import (
     RegistrySnapshot,
     ResourceIdentity,
     ResourceRegistryEntry,
-    route_output_code,
+    route_output_check,
 )
 from .selector import (
     CandidateEvaluation,
@@ -1359,6 +1359,7 @@ class _ResourceGate:
     compatibility_value: str | None = None
     eligibility: ExecutionEligibility | None = None
     promotion_sources: tuple[str, ...] = ()
+    token_refusals: tuple[tuple[str, str, int, int], ...] = ()
 
 
 def _bind_identities(
@@ -1492,6 +1493,31 @@ def _authorization_failure_codes(
     return tuple(codes)
 
 
+def observer_candidate_is_visible(
+    identity: ModelIdentity,
+    resource_ids: tuple[str, ...],
+    *,
+    catalog: ModelCatalog,
+    registry_snapshot: RegistrySnapshot,
+    admin_constraints: AdministratorConstraints,
+    client_authorization: ClientAuthorization,
+    execution_assurances: tuple[ExecutionAssurance, ...],
+    assessed_at: datetime,
+) -> bool:
+    """Recheck local registration, model binding and current authorization before revealing a refusal."""
+    resources = frozenset(resource_ids)
+    if not resources:
+        return False
+    effective = _effective_authorization(admin_constraints, client_authorization, None)
+    return any(
+        entry.identity.resource_id in resources
+        and identity in _bind_identities(entry, catalog)
+        and not _authorization_failure_codes(entry, effective, execution_assurances=execution_assurances,
+                                             assessed_at=assessed_at)
+        for entry in registry_snapshot.entries
+    )
+
+
 def availability_failure_codes(
     entry: ResourceRegistryEntry,
     eligibility_reports: tuple[ExecutionEligibility, ...],
@@ -1530,6 +1556,7 @@ def _compatibility_failure(
     hard_output_tokens: int | None,
     variant_resolved: bool,
     configured_reasoning_required: bool = False,
+    output_checks: list[tuple[str, str | None, int, int | None, bool]] | None = None,
 ) -> tuple[tuple[str, ...], str | None, str | None]:
     """Compatibility-stage failure codes plus the first failing feature.
 
@@ -1576,21 +1603,19 @@ def _compatibility_failure(
             codes.append("context_limit_unknown")
         elif context_limit < minimum_context:
             codes.append("context_limit_insufficient")
-    output_code = route_output_code(
-        entry.capabilities,
-        hard_output_tokens=hard_output_tokens,
-        requested_output_tokens=request.maximum_output_tokens,
-        variant_resolved=variant_resolved,
-    )
-    if output_code is not None:
-        codes.append(output_code)
-    floor_code = route_output_code(
-        entry.capabilities, hard_output_tokens=hard_output_tokens,
-        requested_output_tokens=requirement.hard_constraints.minimum_output_tokens,
-        variant_resolved=variant_resolved, enforce_limit=False,
-    )
-    if floor_code is not None:
-        codes.append(floor_code)
+    for constraint, demand, enforce in (
+        ("minimum_output_tokens", requirement.hard_constraints.minimum_output_tokens, False),
+        ("maximum_output_tokens", request.maximum_output_tokens, True),
+    ):
+        if demand is not None:
+            code, ceiling, used_hard_limit = route_output_check(
+                entry.capabilities, hard_output_tokens=hard_output_tokens, requested_output_tokens=demand,
+                variant_resolved=variant_resolved, enforce_limit=enforce,
+            )
+            if code is not None:
+                codes.append(code)
+            if output_checks is not None:
+                output_checks.append((constraint, code, demand, ceiling, used_hard_limit))
     # The docstring promises a sorted, duplicate-free code tuple: two
     # required features can fail with the SAME code (e.g. two missing
     # cells both yield compatibility_unknown), and TargetExclusion's
@@ -1729,6 +1754,9 @@ def _evaluate_resource(
     available_adapter_resource_ids: frozenset[str] | None = None,
     mi_blocked: frozenset[ModelIdentity] | None = None,
     mi_effort_required: frozenset[ModelIdentity] | None = None,
+    on_mi_check: Callable[[ResourceIdentity, tuple[ModelIdentity, ...], bool], None] | None = None,
+    on_identity_refusal: Callable[[ResourceIdentity, ModelIdentity, str, str | None], None] | None = None,
+    mi_baseline: ModelCatalog | None = None,
 ) -> _ResourceGate:
     """Run the frozen gate pipeline for one resource.
 
@@ -1771,6 +1799,8 @@ def _evaluate_resource(
             promotion_sources=promotion_sources,
         )
     mi_usable = tuple(identity for identity in bound if identity not in (mi_blocked or ()))
+    if on_mi_check is not None and mi_usable != bound:
+        on_mi_check(entry.identity, tuple(identity for identity in bound if identity not in mi_usable), True)
     if not mi_usable:
         return _ResourceGate(
             entry=entry, bound_identities=bound, qualified=False,
@@ -1816,15 +1846,31 @@ def _evaluate_resource(
             eligibility=report,
             promotion_sources=promotion_sources,
         )
+    output_context = _request_output_context(request, entry, catalog)
+    output_checks: list[tuple[str, str | None, int, int | None, bool]] = []
     compatibility_codes, first_feature, first_value = _compatibility_failure(
         entry,
         request,
         cells,
         requirement,
-        *_request_output_context(request, entry, catalog),
+        *output_context,
         configured_reasoning_required=configured_reasoning_required,
+        output_checks=output_checks,
     )
+    if mi_baseline is not None and on_mi_check is not None:
+        old_limit, _ = _request_output_context(request, entry, mi_baseline)
+        new_limit, resolved = output_context
+        if (resolved and new_limit is not None and old_limit is not None and new_limit < old_limit
+                and any(check[4] for check in output_checks)):
+            variant = request.pinned_target.model.variant if request.pinned_target is not None else request.explicit_variant or entry.identity.variant
+            on_mi_check(entry.identity, tuple(item for item in bound if item.variant == variant), False)
     if compatibility_codes:
+        token_refusals = [(code, constraint, required, actual) for constraint, code, required, actual, _ in output_checks
+                          if code == "output_limit_insufficient" and actual is not None]
+        minimum_context = requirement.hard_constraints.minimum_input_context_tokens
+        context_limit = entry.capabilities.context_limit_tokens
+        if "context_limit_insufficient" in compatibility_codes and minimum_context is not None and context_limit is not None:
+            token_refusals.append(("context_limit_insufficient", "minimum_input_context_tokens", minimum_context, context_limit))
         return _ResourceGate(
             entry=entry,
             bound_identities=bound,
@@ -1834,6 +1880,7 @@ def _evaluate_resource(
             compatibility_feature=first_feature,
             compatibility_value=first_value,
             promotion_sources=promotion_sources,
+            token_refusals=tuple(token_refusals),
         )
     if require_catalog_effort or any(identity in (mi_effort_required or ()) for identity in bound):
         usable: list[ModelIdentity] = []
@@ -1851,8 +1898,11 @@ def _evaluate_resource(
             )
             if not failure[0]:
                 usable.append(identity)
-            elif effort_failure is None:
-                effort_failure = failure
+            else:
+                if on_identity_refusal is not None:
+                    on_identity_refusal(entry.identity, identity, failure[0][0], failure[1])
+                if effort_failure is None:
+                    effort_failure = failure
         if not usable:
             assert effort_failure is not None
             return _ResourceGate(entry=entry, bound_identities=bound, qualified=False,
@@ -2221,6 +2271,19 @@ class RouteDecision:
     schema_version: int = ROUTE_DECISION_SCHEMA_VERSION
     mi_use: MIUse | None = None
     ollama_mi_applied: bool = False
+    mi_participated: bool = field(default=False, compare=False, repr=False)
+    observer_gate_exclusions: tuple[tuple[str, ModelIdentity], ...] = field(default=(), compare=False, repr=False)
+    observer_token_refusals: tuple[tuple[str, str, str, int, int], ...] = field(default=(), compare=False, repr=False)
+    observer_candidate_identities: frozenset[ModelIdentity] | None = field(default=None, compare=False, repr=False)
+    observer_mi_blocked: frozenset[ModelIdentity] = field(default=frozenset(), compare=False, repr=False)
+    observer_mi_blocked_resources: tuple[tuple[str, ModelIdentity], ...] = field(default=(), compare=False, repr=False)
+    observer_mi_resource_bindings: tuple[tuple[str, ModelIdentity], ...] = field(default=(), compare=False, repr=False)
+    observer_output_floor_from_cap: bool = field(default=False, compare=False, repr=False)
+    observer_identity_refusals: tuple[tuple[str, ModelIdentity, str, str], ...] = field(default=(), compare=False, repr=False)
+    observer_gate_token_refusals: tuple[tuple[str, ModelIdentity, str, str, int, int], ...] = field(default=(), compare=False, repr=False)
+    observer_visible_resources: tuple[tuple[str, ModelIdentity], ...] = field(default=(), compare=False, repr=False)
+    observer_selector_resources: tuple[tuple[str, ModelIdentity], ...] = field(default=(), compare=False, repr=False)
+    observer_selector_refusals: tuple[tuple[str, ModelIdentity, str, str], ...] = field(default=(), compare=False, repr=False)
 
     def __post_init__(self) -> None:
         _ = _v_int(
@@ -3017,10 +3080,8 @@ def _mi_resource_blocks(request: RouteRequest, identity: ResourceIdentity) -> fr
     )
 
 
-def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[RouteRequest, bytes]:
+def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[RouteRequest, ModelCatalog, dict[str, object]]:
     """Freeze the original authoritative inputs before the existing pure gates."""
-    from .mi_consumer import canonical
-
     mi = request.mi_admission
     assert mi is not None
     cut, bindings = mi.captured
@@ -3120,7 +3181,7 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
     catalog, blocked = mi.prepare(local_catalog, request.evaluated_at, ollama_context=frozenset(
         identity for identity, resource_ids in resources if resource_ids and identity in declared_absent
     ))
-    context = canonical({
+    context: dict[str, object] = {
         "mode": "runtime-inventory-admission/2" if request.catalog.catalog_version is None else "d082-admission/1",
         "operation": "admit" if pin is not None else "route",
         "admission_reference": asdict(mi.expected),
@@ -3156,14 +3217,14 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
         ],
             "ollama_request_scope_mismatch_resource_ids": sorted(scope_mismatch_resources),
         } if resources else {}),
-    })
+    }
     admitted_channels = (
         tuple((binding.identity, binding.subject.channel) for binding in mi.captured[1])
         if mi.captured[0] is not None else ()
     )
     return replace(request, catalog=catalog, mi_admission=None, mi_blocked=request.mi_blocked | blocked,
         mi_request_scope_mismatch_resource_ids=frozenset(scope_mismatch_resources),
-        mi_channels=(*request.mi_channels, *admitted_channels)), context
+        mi_channels=(*request.mi_channels, *admitted_channels)), local_catalog, context
 
 
 def _ollama_mi_applied(request: RouteRequest, target: RouteTarget | None) -> bool:
@@ -3186,13 +3247,102 @@ def route_request(request: RouteRequest) -> RouteDecision:
     produce identical decisions and identical ``decision_id`` values.
     """
     if request.mi_admission is not None:
-        from .mi_consumer import bind_use
+        from .mi_consumer import bind_use, canonical
 
-        effective_request, context = _mi_inputs(request)
-        decision = route_request(effective_request)
-        return replace(decision, ollama_mi_applied=_ollama_mi_applied(effective_request, decision.target),
-                       mi_use=bind_use(decision.to_dict(), request.mi_admission.captured, at=request.evaluated_at, context=context))
+        effective_request, baseline, context = _mi_inputs(request)
+        decision = _route_request(effective_request, mi_baseline=baseline, before_mi_request=request)
+        ollama_mi_applied = _ollama_mi_applied(effective_request, decision.target)
+        context["route_mi_participated"] = decision.mi_participated
+        return replace(decision, ollama_mi_applied=ollama_mi_applied,
+                       mi_use=bind_use(decision.to_dict(), request.mi_admission.captured, at=request.evaluated_at, context=canonical(context)))
+    return _route_request(request)
+
+
+def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = None,
+                   before_mi_request: RouteRequest | None = None) -> RouteDecision:
     requirement, profile_id = _resolve_requirement(request)
+    before_mi = {entry.identity: entry.hard_properties for entry in mi_baseline.entries} if mi_baseline is not None else {}
+    mi_participated = False
+    pin = request.request.pinned_target
+    pin_model = request.request.explicit_model
+    pin_variant = request.request.explicit_variant
+    hard = requirement.hard_constraints
+    has_required_identity = any(value is not None for value in (hard.required_provider, hard.required_model, hard.required_variant))
+
+    mi_exclusions: set[tuple[str, ModelIdentity]] = set()
+    mi_blocked: set[ModelIdentity] = set()
+    mi_blocked_resources: set[tuple[str, ModelIdentity]] = set()
+    mi_participation_bindings: set[tuple[str, ModelIdentity]] = set()
+    identity_refusals: set[tuple[str, ModelIdentity, str, str]] = set()
+
+    def matches_required_identity(identity: ModelIdentity) -> bool:
+        return ((hard.required_provider is None or identity.provider == hard.required_provider)
+                and (hard.required_model is None or (identity.provider, identity.model)
+                     == (hard.required_model.provider, hard.required_model.model))
+                and (hard.required_variant is None or identity.variant == hard.required_variant))
+
+    def route_identity_matches(identity: ModelIdentity) -> bool:
+        return ((pin is None or identity == pin.model)
+                and (pin_model is None or (identity.provider, identity.model) == (pin_model.provider, pin_model.model))
+                and (pin_variant is None or identity.variant == pin_variant)
+                and matches_required_identity(identity)
+                and (request.candidate_identities is None or identity in request.candidate_identities))
+
+    def relevant(resource: ResourceIdentity, identity: ModelIdentity) -> bool:
+        return (pin is None or pin.resource_id == resource.resource_id) and route_identity_matches(identity)
+
+    def observe_mi_check(resource: ResourceIdentity, identities: tuple[ModelIdentity, ...], blocked: bool) -> None:
+        nonlocal mi_participated
+        if before_mi_request is None:
+            return
+        previous = _mi_resource_blocks(before_mi_request, resource)
+        matching = tuple(identity for identity in identities if identity not in previous and relevant(resource, identity))
+        mi_exclusions.update((resource.resource_id, identity) for identity in matching)
+        mi_participation_bindings.update((resource.resource_id, identity) for identity in matching)
+        # Called only after this resource passed the originating client's authorization gate.
+        if blocked:
+            mi_blocked.update(matching)
+            mi_blocked_resources.update((resource.resource_id, identity) for identity in matching)
+        mi_participated = bool(mi_exclusions)
+
+    def observe_identity_refusal(resource: ResourceIdentity, identity: ModelIdentity, reason: str, feature: str | None) -> None:
+        if ((pin is not None or pin_model is not None or has_required_identity)
+                and relevant(resource, identity)):
+            if feature == "reasoning_controls" and reason == "compatibility_unknown":
+                identity_refusals.add((resource.resource_id, identity, "binding", "reasoning_effort_unverified"))
+            else:
+                identity_refusals.add((resource.resource_id, identity, "compatibility", reason))
+
+    def checked_mi_limit(entry: ModelCatalogEntry, evaluation: CandidateEvaluation,
+                         resource: ResourceRegistryEntry | None = None) -> bool:
+        before = before_mi.get(entry.identity)
+        if (before is None or not matches_required_identity(entry.identity)
+                or evaluation.exclusion_stage in ("execution", "policy_blackout")):
+            return False
+        if resource is not None:
+            source_ids = ((resource.identity.resource_id,)
+                          if relevant(resource.identity, entry.identity) else ())
+        else:
+            mapped_ids = {resource_id for identity, resources in request.mi_resources
+                          if identity == entry.identity for resource_id in resources}
+            source_ids = tuple(gate.entry.identity.resource_id for gate in gates
+                               if gate.entry.identity.resource_id in mapped_ids
+                               and relevant(gate.entry.identity, entry.identity))
+        if not source_ids:
+            return False
+        local = resource.capabilities if resource is not None else None
+        for demand, effective, original, ceiling in (
+            (requirement.hard_constraints.minimum_input_context_tokens, entry.hard_properties.input_context_tokens,
+             before.input_context_tokens, local.context_limit_tokens if local is not None else None),
+            (requirement.hard_constraints.minimum_output_tokens, entry.hard_properties.output_tokens,
+             before.output_tokens, local.output_limit_tokens if local is not None else None),
+        ):
+            if (demand is not None and effective is not None and original is not None
+                    and effective < original and (ceiling is None or effective < ceiling)):
+                mi_participation_bindings.update((resource_id, entry.identity) for resource_id in source_ids)
+                return True
+        return False
+
     effective = _effective_authorization(
         request.admin_constraints,
         request.client_authorization,
@@ -3233,6 +3383,9 @@ def route_request(request: RouteRequest) -> RouteDecision:
                 available_adapter_resource_ids=request.available_adapter_resource_ids,
                 mi_blocked=_mi_resource_blocks(request, entry.identity),
                 mi_effort_required=frozenset(identity for identity, _channel in request.mi_channels),
+                on_mi_check=observe_mi_check if before_mi_request is not None else None,
+                on_identity_refusal=observe_identity_refusal,
+                mi_baseline=mi_baseline,
             )
             for entry in request.registry_snapshot.entries
         ),
@@ -3246,9 +3399,6 @@ def route_request(request: RouteRequest) -> RouteDecision:
         for identity in gate.bound_identities:
             qualified_by_identity.setdefault(_identity_key(identity), []).append(gate)
 
-    pin = request.request.pinned_target
-    pin_model = request.request.explicit_model
-    pin_variant = request.request.explicit_variant
     has_pin = pin is not None or pin_model is not None or pin_variant is not None
 
     codes_extra: set[str] = set()
@@ -3300,7 +3450,10 @@ def route_request(request: RouteRequest) -> RouteDecision:
 
     eligible_gates: dict[tuple[str, str, str], list[_ResourceGate]] = {}
     resource_exclusions: list[TargetExclusion] = []
+    effort_exclusions: list[tuple[str, ModelIdentity]] = []
     scoped_evaluations: list[CandidateEvaluation] = []
+    selector_sources: set[tuple[str, ModelIdentity]] = set()
+    selector_refusals: set[tuple[str, ModelIdentity, str, str]] = set()
     if request.catalog.catalog_version is None:
         entries_by_key = {_identity_key(entry.identity): entry for entry in request.catalog.entries}
         selected_entries: list[ModelCatalogEntry] = []
@@ -3310,6 +3463,7 @@ def route_request(request: RouteRequest) -> RouteDecision:
             candidates: list[tuple[tuple[object, ...], _ResourceGate, ModelCatalogEntry]] = []
             fallback: ModelCatalogEntry | None = None
             fallback_evaluation: CandidateEvaluation | None = None
+            fallback_gate: _ResourceGate | None = None
             evaluations_by_resource: dict[str, CandidateEvaluation] = {}
             for gate in qualified_by_identity[key]:
                 if pinned_gate is not None and gate.entry.identity.resource_id != pinned_gate.entry.identity.resource_id:
@@ -3320,6 +3474,7 @@ def route_request(request: RouteRequest) -> RouteDecision:
                 entry = local.entries[0]
                 pin_effort = request.request.pinned_target.reasoning_effort if request.request.pinned_target is not None else None
                 if pin_effort is not None and entry.reasoning_effort != pin_effort:
+                    effort_exclusions.append((gate.entry.identity.resource_id, entry.identity))
                     resource_exclusions.append(TargetExclusion(
                         resource_id=gate.entry.identity.resource_id, stage="binding",
                         reason_codes=("reasoning_effort_unverified",), channel=gate.entry.identity.channel,
@@ -3329,6 +3484,15 @@ def route_request(request: RouteRequest) -> RouteDecision:
                 fallback = entry if fallback is None else fallback
                 evaluated = _run_selection(request, local, requirement, profile_id,
                                            resource_snapshots=_resource_snapshots(gate, entry))
+                for refusal in evaluated.excluded:
+                    if (refusal.exclusion_stage is not None
+                            and relevant(gate.entry.identity, refusal.identity)):
+                        selector_refusals.update((gate.entry.identity.resource_id, refusal.identity,
+                                                  refusal.exclusion_stage, code)
+                                                 for code in refusal.reason_codes)
+                evaluation = evaluated.selected or (evaluated.excluded[0] if evaluated.excluded else None)
+                if evaluation is not None and checked_mi_limit(entry, evaluation, gate.entry):
+                    mi_participated = True
                 if evaluated.selected is not None:
                     evaluations_by_resource[gate.entry.identity.resource_id] = evaluated.selected
                     rank = candidate_ranking_key(evaluated.selected, request.policy.preference_order,
@@ -3338,6 +3502,7 @@ def route_request(request: RouteRequest) -> RouteDecision:
                     rejected = evaluated.excluded[0]
                     if fallback_evaluation is None:
                         fallback_evaluation = rejected
+                        fallback_gate = gate
                     stage = ("capacity" if rejected.exclusion_stage == "capacity" else
                              "policy" if rejected.exclusion_stage in ("policy_blackout", "reservation") else None)
                     if stage is not None:
@@ -3351,14 +3516,17 @@ def route_request(request: RouteRequest) -> RouteDecision:
                             ))
             if candidates:
                 candidates.sort(key=lambda item: item[0])
-                selected_entries.append(candidates[0][2])
+                chosen = candidates[0]
+                selected_entries.append(chosen[2])
                 eligible_gates[key] = [item[1] for item in candidates]
-                scoped_evaluations.append(evaluations_by_resource[candidates[0][1].entry.identity.resource_id])
+                scoped_evaluations.append(evaluations_by_resource[chosen[1].entry.identity.resource_id])
+                selector_sources.add((chosen[1].entry.identity.resource_id, chosen[2].identity))
             elif fallback is not None:
                 selected_entries.append(fallback)
-                if fallback_evaluation is None:
+                if fallback_evaluation is None or fallback_gate is None:
                     raise RouteContractValidationError("resource evaluation omitted its candidate")
                 scoped_evaluations.append(fallback_evaluation)
+                selector_sources.add((fallback_gate.entry.identity.resource_id, fallback.identity))
         narrowed = ModelCatalog(None, None, tuple(selected_entries))
         selection = assemble_evaluations(
             catalog=narrowed, requirement=requirement, policy=request.policy,
@@ -3369,6 +3537,20 @@ def route_request(request: RouteRequest) -> RouteDecision:
     else:
         narrowed = _narrowed_catalog(request, routable_keys, gates)
         selection = _run_selection(request, narrowed, requirement, profile_id)
+        selector_sources.update(
+            (gate.entry.identity.resource_id, identity)
+            for gate in gates if gate.qualified
+            for identity in gate.bound_identities
+            if _identity_key(identity) in routable_keys and relevant(gate.entry.identity, identity)
+        )
+        if before_mi and not mi_participated:
+            entries = {entry.identity: entry for entry in narrowed.entries}
+            evaluations = (*selection.alternatives, *selection.excluded)
+            if selection.selected is not None:
+                evaluations = (*evaluations, selection.selected)
+            for item in evaluations:
+                if checked_mi_limit(entries[item.identity], item):
+                    mi_participated = True
     target_exclusions = tuple(sorted(
         (*(_target_exclusion(gate) for gate in gates if not gate.qualified), *resource_exclusions),
         key=lambda item: (item.resource_id, item.model or "", item.variant or "", item.stage),
@@ -3376,11 +3558,29 @@ def route_request(request: RouteRequest) -> RouteDecision:
     all_keys = {_identity_key(entry.identity) for entry in request.catalog.entries}
     unroutable_keys = tuple(sorted(all_keys - routable_keys))
     expired_promotions = _expired_promotion_sources(gates, request.evaluated_at)
+    observer_gate_token_refusals = tuple(
+        (gate.entry.identity.resource_id, identity, code,
+         "maximum_output_tokens" if constraint == "minimum_output_tokens"
+         and request.request.maximum_output_tokens == required else constraint, required, actual)
+        for gate in gates if not gate.qualified and gate.stage == "compatibility"
+        for identity in gate.bound_identities
+        for code, constraint, required, actual in gate.token_refusals
+        if relevant(gate.entry.identity, identity)
+    )
+    observer_visible_resources = tuple(sorted(
+        ({(gate.entry.identity.resource_id, identity)
+          for gate in gates if gate.stage != "authorization"
+          for identity in gate.bound_identities if relevant(gate.entry.identity, identity)}
+         | mi_exclusions
+         | {(resource_id, identity) for resource_id, identity, _stage, _code in identity_refusals}
+         | {(resource_id, identity) for resource_id, identity, _code, _constraint, _required, _actual
+            in observer_gate_token_refusals}),
+        key=lambda item: (item[0], item[1].provider, item[1].model, item[1].variant)))
 
     if selection.selected is None:
         if has_pin:
             codes_extra.add("pinned_request_failed")
-        return _no_solution_decision(
+        return replace(_no_solution_decision(
             request=request,
             selection=selection,
             target_exclusions=target_exclusions,
@@ -3388,7 +3588,41 @@ def route_request(request: RouteRequest) -> RouteDecision:
             expired_promotions=expired_promotions,
             reason_codes=tuple(sorted({"no_eligible_target"} | codes_extra)),
             pinned=has_pin,
-        )
+        ), mi_participated=mi_participated, observer_mi_blocked=frozenset(mi_blocked),
+            observer_identity_refusals=tuple(identity_refusals),
+            observer_mi_blocked_resources=tuple(sorted(mi_blocked_resources,
+                key=lambda item: (item[0], item[1].provider, item[1].model, item[1].variant))),
+            observer_mi_resource_bindings=tuple(sorted(mi_participation_bindings,
+                key=lambda item: (item[0], item[1].provider, item[1].model, item[1].variant))),
+            observer_gate_token_refusals=observer_gate_token_refusals,
+            observer_visible_resources=observer_visible_resources,
+            observer_selector_resources=tuple(sorted(selector_sources,
+                key=lambda item: (item[0], item[1].provider, item[1].model, item[1].variant))),
+            observer_selector_refusals=tuple(sorted(selector_refusals,
+                key=lambda item: (item[0], item[1].provider, item[1].model, item[1].variant, item[2], item[3]))),
+            observer_output_floor_from_cap=(request.request.maximum_output_tokens is not None
+                and request.request.maximum_output_tokens == hard.minimum_output_tokens),
+            observer_candidate_identities=(frozenset(
+                entry.identity for entry in request.catalog.entries if route_identity_matches(entry.identity)
+            ) if (pin is not None or pin_model is not None or pin_variant is not None
+                  or has_required_identity or request.candidate_identities is not None) else None),
+            observer_token_refusals=tuple(
+             (gate.entry.identity.resource_id, code, constraint, required, actual)
+             for gate in gates for code, constraint, required, actual in gate.token_refusals
+          ), observer_gate_exclusions=(*effort_exclusions, *(
+              (gate.entry.identity.resource_id, identity)
+              for gate in gates if not gate.qualified
+              for identity in gate.bound_identities
+              if gate.stage != "authorization" and relevant(gate.entry.identity, identity)
+          ), *(
+              (exclusion.resource_id, identity)
+              for exclusion in resource_exclusions
+              for gate in gates if gate.entry.identity.resource_id == exclusion.resource_id
+              and gate.stage != "authorization"
+              for identity in gate.bound_identities
+              if identity.provider == exclusion.provider and identity.model == exclusion.model
+              and relevant(gate.entry.identity, identity)
+          )))
 
     selected_identity = selection.selected.identity
     selected_gates = (
@@ -3453,6 +3687,9 @@ def route_request(request: RouteRequest) -> RouteDecision:
         expired_promotions=expired_promotions,
         pinned=has_pin,
         reason_codes=("route_selected",),
+        mi_participated=mi_participated,
+        observer_mi_resource_bindings=tuple(sorted(mi_participation_bindings,
+            key=lambda item: (item[0], item[1].provider, item[1].model, item[1].variant))),
     )
 
 
@@ -3491,15 +3728,15 @@ def admit_pinned_target(
     construction.
     """
     if request.mi_admission is not None:
-        from .mi_consumer import bind_use
+        from .mi_consumer import bind_use, canonical
 
-        effective_request, context = _mi_inputs(request, pinned_target)
+        effective_request, _baseline, context = _mi_inputs(request, pinned_target)
         decision = admit_pinned_target(effective_request, pinned_target=pinned_target)
         return replace(decision, ollama_mi_applied=_ollama_mi_applied(effective_request, decision.target),
                        mi_request_scope_mismatch=(
                            pinned_target.resource_id in effective_request.mi_request_scope_mismatch_resource_ids
                        ),
-                       mi_use=bind_use(decision.to_dict(), request.mi_admission.captured, at=request.evaluated_at, context=context))
+                        mi_use=bind_use(decision.to_dict(), request.mi_admission.captured, at=request.evaluated_at, context=canonical(context)))
     _ = _v_instance_of(
         pinned_target, PinnedTarget, "admit_pinned_target.pinned_target"
     )

@@ -114,7 +114,7 @@ from .gateway_openai import (
 from .gateway_responses import ResponsesRequest, ResponsesStreamEvents, parse_responses_request, response_payload
 from .selector import neutral_selector_policy
 from .resource_state import ResourceRegistry
-from .routing_core import AdministratorConstraints
+from .routing_core import AdministratorConstraints, RouteDecision
 from .selection_app import (
     DEFAULT_CATALOG_PATH,
     DEFAULT_MODEL_POLICY_PATH,
@@ -200,6 +200,13 @@ class GatewayControlSurface(Protocol):
     def handle(self, method: str, path: str, handler: "GatewayRequestHandler") -> None: ...
 
     def current_application(self) -> GatewayApplication: ...
+
+    def current_application_with_observer_resource_epoch(
+        self, client_id: str,
+    ) -> tuple[GatewayApplication, int | None]: ...
+
+    def retain_observer_route(self, client_id: str, result: Mapping[str, object], decision: RouteDecision,
+                              resource_generation: int | None) -> None: ...
 
     def prepare_execution_admission(self) -> None:
         """Observe due resources before admission (M01 refresh seam).
@@ -414,7 +421,18 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                 application = self._application()
                 document = self._read_json_object(application.limits.max_request_body_bytes)
                 self._refuse_credential_input(document)
-                self._send_json(HTTPStatus.OK, application.select_executable(client_id=client_id, document=document))
+                if control is not None:
+                    application, resource_generation = control.current_application_with_observer_resource_epoch(client_id)
+                else:
+                    application, resource_generation = application, None
+                result = application.select_executable(
+                    client_id=client_id, document=document,
+                    observe=(lambda result, decision: control.retain_observer_route(
+                        client_id, result, decision, resource_generation,
+                    ))
+                    if control is not None else None,
+                )
+                self._send_json(HTTPStatus.OK, result)
                 return
             if method in ("GET", "POST", "HEAD"):
                 self._send_gateway_error(

@@ -6,8 +6,10 @@ import base64
 import copy
 import hashlib
 import json
+import os
 import tempfile
 import unittest
+from collections.abc import Mapping
 from dataclasses import asdict, replace
 from decimal import Decimal
 from pathlib import Path
@@ -15,12 +17,14 @@ from typing import Callable, cast, override
 from unittest import mock
 
 from scarcity_router.control_api import ControlPlane, GenerationTester
+from scarcity_router.gateway_coordinator import RoutingAliasTable
 from scarcity_router.gateway_contracts import GatewayError
 from scarcity_router.gateway_openai import parse_chat_completion_request
-from scarcity_router.mi_server_config import load_mi_server_config
+from scarcity_router.mi_server_config import MIServer, load_mi_server_config, verify_route_publication
 from scarcity_router.mi_consumer import canonical, ollama_context_reference
+from scarcity_router.capacity import CapacityDiagnostic
 from scarcity_router.resource_state import ExecutionCapabilities, RegistrySnapshot, ResourceHealth, ResourceIdentity, ResourceRegistryEntry, ResourceStateSnapshot
-from scarcity_router.routing_core import ClientRoutingProfile, PinnedTarget, RequestBinding, RouteRequest, admit_pinned_target, route_request
+from scarcity_router.routing_core import ClientAuthorization, ClientRoutingProfile, PinnedTarget, RequestBinding, RouteDecision, RouteRequest, admit_pinned_target, route_request
 from scarcity_router.selection_types import CapabilityMinima, HardConstraints, TaskProfileCatalog, TaskProfileDefinition, TaskRequirement
 from scarcity_router.server_config import ServerConfiguration
 from scarcity_router.selector import canonical_instant, neutral_selector_policy
@@ -81,6 +85,178 @@ def ollama_public(interface: str = "/v1/chat/completions", *, channel: str = "se
 
 
 class MIServerConfigTests(unittest.TestCase):
+    def test_partial_mi_gate_refusal_keeps_the_authorized_exact_pin(self) -> None:
+        from scarcity_router.observer_contract import project_route_decision
+        from scarcity_router.routing_core import public_route_document
+        from tests.test_mi_admission import ActiveMIAdmissionTests
+
+        request, admission = ActiveMIAdmissionTests().world(channel="server_direct_http")
+        maximum, medium = (entry.identity for entry in request.catalog.entries[:2])
+        pin = PinnedTarget("openai-sub", maximum)
+        request = replace(request, candidate_identities=(maximum, medium),
+                          request=RequestBinding(pinned_target=pin))
+        self.assertIsNotNone(route_request(request).target)
+        active = replace(request, mi_admission=admission)
+        denied = route_request(active)
+        self.assertIsNone(denied.target)
+        self.assertNotIn(pin.resource_id, {item.resource_id for item in denied.target_exclusions})
+        self.assertTrue(denied.mi_participated)
+        self.assertEqual(((pin.resource_id, maximum),), denied.observer_mi_blocked_resources)
+        projected = project_route_decision(public_route_document(denied, active),
+            gate_exclusions=denied.observer_gate_exclusions,
+            candidate_identities=denied.observer_candidate_identities,
+            selector_refusals=denied.observer_selector_refusals,
+            selector_resources=denied.observer_selector_resources,
+            mi_blocked=denied.observer_mi_blocked,
+            mi_blocked_resources=denied.observer_mi_blocked_resources)
+        self.assertEqual(maximum.to_dict(), projected["model"])
+        self.assertEqual({"code": "resource_blocked", "stage": "authorization"}, projected["reason"])
+
+        restricted = replace(active, admin_constraints=replace(active.admin_constraints, blocked_resource_ids=(pin.resource_id,)))
+        denied = route_request(restricted)
+        projected = project_route_decision(public_route_document(denied, restricted), mi_blocked=denied.observer_mi_blocked)
+        self.assertIsNone(projected["model"])
+        self.assertFalse(denied.mi_participated)
+
+    def test_selector_output_refusal_preserves_cap_or_floor(self) -> None:
+        from scarcity_router.observer_contract import project_route_decision
+        from scarcity_router.routing_core import public_route_document
+        from tests.test_mi_admission import ActiveMIAdmissionTests
+
+        request, admission = ActiveMIAdmissionTests().world(amount=32, meaning="output-allowance")
+        registry = replace(request.registry_snapshot, entries=tuple(
+            replace(entry, capabilities=replace(entry.capabilities, output_limit_tokens=256, output_limit_control=True))
+            for entry in request.registry_snapshot.entries
+        ))
+        request = replace(request, registry_snapshot=registry)
+        identity = request.catalog.entries[0].identity
+        for field in ("maximum_output_tokens", "minimum_output_tokens"):
+            with self.subTest(field=field):
+                cap = 33 if field == "maximum_output_tokens" else None
+                minimum = 33 if field == "minimum_output_tokens" else None
+                route = replace(request, candidate_identities=(identity,), mi_admission=admission,
+                    request=RequestBinding(maximum_output_tokens=cap),
+                    task_requirement=TaskRequirement("L2", CapabilityMinima(), hard_constraints=HardConstraints(minimum_output_tokens=minimum)))
+                refused = route_request(route)
+                self.assertIsNone(refused.target)
+                projected = project_route_decision(public_route_document(refused, route),
+                                                  output_floor_from_cap=refused.observer_output_floor_from_cap)
+                reason = cast(dict[str, str], projected["reason"])
+                self.assertEqual(("hard_constraint", field, "33", "32"),
+                                 tuple(reason[key] for key in ("stage", "constraint", "required_value", "actual_value")))
+
+    def test_mi_on_a_nonmatching_variant_does_not_count_as_use(self) -> None:
+        from tests.test_mi_admission import ActiveMIAdmissionTests
+
+        request, admission = ActiveMIAdmissionTests().world(channel="server_direct_http")
+        maximum, medium = (entry.identity for entry in request.catalog.entries[:2])
+        self.assertNotEqual(maximum.variant, medium.variant)
+        request = replace(request, candidate_identities=(maximum, medium),
+            request=RequestBinding(), task_requirement=TaskRequirement("L2", CapabilityMinima(),
+                hard_constraints=HardConstraints(required_variant=medium.variant)))
+        result = route_request(replace(request, mi_admission=admission))
+        self.assertIsNotNone(result.target)
+        assert result.target is not None
+        self.assertEqual(medium, result.target.model)
+        self.assertFalse(result.mi_participated)
+        assert result.mi_use is not None and result.mi_use.cut is not None and result.decision_id is not None
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ServerStore.open(Path(tmp))
+            try:
+                cut = result.mi_use.cut
+                server = MIServer(fixture.consumer(fixture.public()), cut.reference, store, hashlib.sha256(cut.data).hexdigest())
+                self.assertEqual({"status": "unverifiable"}, verify_route_publication(store, result.decision_id, server.retain(result.mi_use)))
+            finally:
+                store.close()
+
+    def test_exact_pin_effort_refusal_survives_qualified_sibling(self) -> None:
+        from scarcity_router.observer_contract import project_route_decision
+        from scarcity_router.routing_core import public_route_document
+        from tests.test_mi_admission import ActiveMIAdmissionTests
+
+        request, admission = ActiveMIAdmissionTests().world(amount=100_000, channel="server_direct_http")
+        request = replace(request, compatibility_cells=())
+        maximum, sibling = (entry.identity for entry in request.catalog.entries[:2])
+        pin = PinnedTarget("openai-payg", maximum)
+        request = replace(request, request=RequestBinding(pinned_target=pin))
+        self.assertIsNotNone(route_request(request).target)
+        active = replace(request, mi_admission=admission)
+        decision = route_request(active)
+        self.assertIsNone(decision.target)
+        self.assertFalse(any(item.resource_id == pin.resource_id for item in decision.target_exclusions))
+        self.assertIn((pin.resource_id, maximum, "binding", "reasoning_effort_unverified"),
+                      decision.observer_identity_refusals)
+        projection = project_route_decision(public_route_document(decision, active),
+                                            identity_refusals=decision.observer_identity_refusals)
+        self.assertEqual(maximum.to_dict(), projection["model"])
+        self.assertEqual({"code": "reasoning_effort_unverified", "stage": "binding"}, projection["reason"])
+        self.assertNotIn(sibling.variant, repr(projection))
+        self.assertNotIn(pin.resource_id, repr(projection))
+
+    def test_local_output_ceiling_preempts_mi_and_control_checks(self) -> None:
+        from tests.test_mi_admission import ActiveMIAdmissionTests
+
+        request, admission = ActiveMIAdmissionTests().world(amount=32, meaning="output-allowance")
+        pin = PinnedTarget("openai-sub", request.catalog.entries[0].identity)
+        registry = replace(request.registry_snapshot, entries=tuple(
+            replace(entry, capabilities=replace(entry.capabilities, output_limit_tokens=16, output_limit_control=False))
+            if entry.identity.resource_id == pin.resource_id else entry for entry in request.registry_snapshot.entries
+        ))
+        rejected = route_request(replace(request, registry_snapshot=registry, mi_admission=admission,
+                                         request=RequestBinding(pinned_target=pin, maximum_output_tokens=24)))
+        self.assertIsNone(rejected.target)
+        self.assertFalse(rejected.mi_participated)
+        self.assertIn((pin.resource_id, "output_limit_insufficient", "maximum_output_tokens", 24, 16),
+                      rejected.observer_token_refusals)
+
+    def test_exact_pin_output_gate_retains_the_original_mi_publication(self) -> None:
+        from scarcity_router.routing_core import public_route_document
+        from tests.test_mi_admission import ActiveMIAdmissionTests
+
+        request, admission = ActiveMIAdmissionTests().world(amount=32, meaning="output-allowance")
+        pin = PinnedTarget("openai-sub", request.catalog.entries[0].identity)
+        request = replace(request, request=RequestBinding(pinned_target=pin),
+            task_requirement=TaskRequirement("L2", CapabilityMinima(), hard_constraints=HardConstraints(minimum_output_tokens=33)))
+        self.assertIsNotNone(route_request(request).target)
+        decision = route_request(replace(request, mi_admission=admission))
+        self.assertIsNone(decision.target)
+        self.assertIn("output_limit_insufficient", next(item for item in decision.target_exclusions if item.resource_id == pin.resource_id).reason_codes)
+        compatible_limit = replace(request, request=RequestBinding(pinned_target=pin, requires_streaming=True),
+            task_requirement=TaskRequirement("L2", CapabilityMinima(), hard_constraints=HardConstraints(minimum_output_tokens=32)))
+        incompatible = route_request(replace(compatible_limit, mi_admission=admission))
+        self.assertIsNone(incompatible.target)
+        exclusion = next(item for item in incompatible.target_exclusions if item.resource_id == pin.resource_id)
+        self.assertEqual(("compatibility_unknown",), exclusion.reason_codes)
+        assert incompatible.mi_use is not None and incompatible.decision_id is not None
+        assert decision.mi_use is not None and decision.mi_use.cut is not None and decision.decision_id is not None
+        cut = decision.mi_use.cut
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ServerStore.open(Path(tmp))
+            self.addCleanup(store.close)
+            server = MIServer(fixture.consumer(fixture.public()), cut.reference, store, hashlib.sha256(cut.data).hexdigest())
+            ref = server.retain(decision.mi_use)
+            incompatible_ref = server.retain(incompatible.mi_use)
+            replacement = fixture.public()
+            publication = Path(tmp) / "replacement.json"
+            data, replacement_ref = fixture.encoded(replacement)
+            _ = publication.write_bytes(data)
+            config = Path(tmp) / "trust.json"
+            _ = config.write_text(json.dumps(configuration(publication, replacement, replacement_ref)))
+            server.reload(config)
+            self.assertNotEqual(cut.reference, server.reference)
+            self.assertEqual({"status": "verified", "publication": asdict(cut.reference)},
+                             verify_route_publication(store, decision.decision_id, ref))
+            self.assertEqual({"status": "verified", "publication": asdict(cut.reference)},
+                             verify_route_publication(store, incompatible.decision_id, incompatible_ref))
+            route_document = public_route_document(decision, request)
+            from scarcity_router.observer_contract import project_route_decision
+
+            projected = project_route_decision(route_document, gate_exclusions=decision.observer_gate_exclusions,
+                                               token_refusals=decision.observer_token_refusals)
+            self.assertEqual({"code": "output_limit_insufficient", "stage": "compatibility",
+                              "constraint": "minimum_output_tokens", "reason": "insufficient",
+                              "required_value": "33", "actual_value": "32"}, projected["reason"])
+
     def test_no_effort_ollama_requires_a_direct_chat_binding(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "trust.json"
@@ -246,6 +422,37 @@ class MIServerConfigTests(unittest.TestCase):
 
 
 class OllamaMIHTTPTests(ServerHarness):
+    _saved_environment: dict[str, str]
+
+    @override
+    def __init__(self, method_name: str = "runTest") -> None:
+        super().__init__(method_name)
+        self._saved_environment = {}
+
+    @override
+    def setUp(self) -> None:
+        home = tempfile.TemporaryDirectory(prefix="scarcity-router-ollama-home-")
+        self.addCleanup(home.cleanup)
+        self._saved_environment = dict(os.environ)
+        os.environ.clear()
+        os.environ.update({
+            "HOME": home.name,
+            "XDG_CONFIG_HOME": str(Path(home.name) / "config"),
+            "XDG_CACHE_HOME": str(Path(home.name) / "cache"),
+            "TMPDIR": home.name,
+            "TEMP": home.name,
+            "TMP": home.name,
+            "PATH": os.defpath,
+            "OLLAMA_HOST": "127.0.0.1:11434",
+            "OLLAMA_API_KEY": "synthetic-test-key",
+        })
+        self.addCleanup(self._restore_test_environment)
+        super().setUp()
+
+    def _restore_test_environment(self) -> None:
+        os.environ.clear()
+        os.environ.update(self._saved_environment)
+
     @override
     def make_plane(self, data_dir: Path, *, collectors: StatusCollectors | None = None,
                    generation_tester: GenerationTester | None = None) -> ControlPlane:
@@ -259,6 +466,399 @@ class OllamaMIHTTPTests(ServerHarness):
         return ControlPlane(store=store, clock=lambda: fixture.T, collectors=collectors,
                             generation_tester=generation_tester, pbkdf2_iterations=1000,
                             mi_server=load_mi_server_config(trust).activate(store), mi_config_path=trust)
+
+    def _check_observer_route_lookup(self) -> CutReference:
+        path = "/observer/v1/decision"
+        publication = self.data_dir / "publication.json"
+        trust = self.data_dir / "trust.json"
+        public = ollama_public()
+        previous = public.evidence.claims[0]
+        assert isinstance(previous, ModelClaim)
+
+        def reload(limit: int) -> CutReference:
+            nonlocal public, previous
+            claim = replace(previous, claim_id=f"observer-limit-{limit}", revises=previous.claim_id,
+                            payload=replace(fixture.LIMIT, amount=Decimal(limit)))
+            public = replace(public, evidence=public.evidence.extend(claims=(claim,)))
+            previous = claim
+            data, reference = fixture.encoded(public)
+            _ = publication.write_bytes(data)
+            _ = trust.write_text(json.dumps(configuration(publication, public, reference)))
+            status, response = self.admin_post("/control/mi/reload", {})
+            self.assertEqual(200, status, response)
+            return reference
+
+        def route(minimum: int | None, model: str = "synthetic-model", *, tools: bool = False,
+                  output_minimum: int | None = None, output_maximum: int | None = None) -> tuple[str, dict[str, object]]:
+            constraints: dict[str, object] = {"requires_tool_use": tools,
+                                              "required_model": {"provider": "ollama", "model": model}}
+            if minimum is not None:
+                constraints["minimum_input_context_tokens"] = minimum
+            if output_minimum is not None:
+                constraints["minimum_output_tokens"] = output_minimum
+            status, response, _ = self.exchange("POST", "/v1/route", {
+                "schema_version": 1, "model": model,
+                "binding": {"maximum_output_tokens": output_maximum} if output_maximum is not None else {},
+                "requirement": {"task_level": "L0", "capability_minima": {},
+                                "hard_constraints": constraints},
+            }, headers={"Authorization": f"Bearer {self.client_key}"}, with_session=False)
+            self.assertEqual(200, status, response)
+            envelope = cast(dict[str, object], response)
+            return cast(str, cast(dict[str, object], envelope["route"])["decision_id"]), envelope
+
+        def lookup(decision_id: str, key: object) -> tuple[int, object]:
+            status, response, headers = self.exchange("POST", path, {"decision_id": decision_id},
+                headers={"Authorization": f"Bearer {key}"}, with_session=False)
+            self.assertIn(("Cache-Control", "no-store"), headers)
+            return status, response
+
+        original = reload(992)
+        _ = self.plane.service_add_provider({"provider_id": "replacement-ollama", "adapter_id": "ollama",
+                                              "base_url": "http://127.0.0.1:11435"})
+        before_grant, _ = route(991)
+        status, issued = self.admin_post("/control/clients", {
+            "role": "observer", "label": "scoped lookup", "observe_route_client_id": self.client_id,
+        })
+        self.assertEqual(200, status, issued)
+        observer = cast(dict[str, str], issued)
+        no_demand, no_demand_result = route(None)
+        self.assertIsNotNone(no_demand_result["execution"])
+        self.assertIsNotNone(no_demand_result["mi_utilization"])
+        status, no_demand_projection = lookup(no_demand, observer["api_key"])
+        self.assertEqual(200, status, no_demand_projection)
+        self.assertEqual({"status": "not_used"}, cast(dict[str, object], no_demand_projection)["mi_evidence"])
+        single_resource_refusal, single_resource_result = route(993)
+        self.assertIsNone(single_resource_result["execution"])
+        status, exact_refusal = lookup(single_resource_refusal, observer["api_key"])
+        self.assertEqual(200, status, exact_refusal)
+        exact_decision = cast(dict[str, object], exact_refusal)
+        self.assertEqual({"provider": "ollama", "model": "synthetic-model", "variant": "unconfigured"},
+                         exact_decision["model"])
+        self.assertEqual({"status": "verified", "publication": asdict(original)}, exact_decision["mi_evidence"])
+        self.assertEqual({"code": "hard_constraint_failed", "stage": "hard_constraint",
+                          "constraint": "minimum_input_context_tokens", "reason": "insufficient",
+                          "required_value": "993", "actual_value": "992"}, exact_decision["reason"])
+        _ = self.plane.service_add_resource({"endpoint_id": "local-ollama", "registration": {
+            "identity": {"resource_id": "unattested-sibling", "provider": "ollama",
+                         "model": "synthetic-model", "channel": "server_direct_http",
+                         "entitlement": "local_ungated"},
+            "freshness_ttl_seconds": 300,
+            "capabilities": {"tool_calls": True, "streaming": True, "context_limit_tokens": 4096,
+                             "output_limit_tokens": 256, "output_limit_control": True},
+        }})
+        sibling = self.plane.configuration.resource_by_id("unattested-sibling")
+        assert sibling is not None
+        self.plane.apply_resource_observation(ResourceStateSnapshot(schema_version=1,
+            identity=sibling.registration.identity, observed_at=canonical_instant(fixture.T),
+            health=ResourceHealth(status="unavailable", diagnostics=(CapacityDiagnostic("source_unavailable"),))))
+        other_client = self.plane.service_issue_client_key({"label": "other inference"})
+        other = self.plane.service_issue_client_key({"label": "other scope", "role": "observer",
+                                                    "observe_route_client_id": other_client["client_id"]})
+        unscoped = self.plane.service_issue_client_key({"label": "snapshot only", "role": "observer"})
+        backend = self.plane.current_application().adapters.resolve("server_direct_http")
+        assert backend is not None
+        with mock.patch.object(type(backend), "execute", side_effect=AssertionError("unexpected dispatch")) as execute:
+            accepted, yes = route(992)
+            rejected, no = route(993)
+            excluded, blocked = route(992, tools=True)
+            self.assertIsNone(blocked["execution"])
+            status, unavailable = lookup(excluded, observer["api_key"])
+            self.assertEqual(200, status, unavailable)
+            self.assertEqual({"status": "verified", "publication": asdict(original)},
+                             cast(dict[str, object], unavailable)["mi_evidence"])
+            refused = cast(dict[str, object], unavailable)
+            self.assertEqual({"provider": "ollama", "model": "synthetic-model", "variant": "unconfigured"}, refused["model"])
+            self.assertEqual({"code": "resource_blocked", "stage": "authorization"}, refused["reason"])
+            output_refusal, _ = route(992, "observer-unbound-model", output_minimum=257)
+            status, diagnostic = lookup(output_refusal, observer["api_key"])
+            self.assertEqual(200, status, diagnostic)
+            self.assertEqual({"code": "output_limit_insufficient", "stage": "compatibility",
+                              "constraint": "minimum_output_tokens", "reason": "insufficient",
+                              "required_value": "257", "actual_value": "256"}, cast(dict[str, object], diagnostic)["reason"])
+            capped, _ = route(992, "observer-unbound-model", output_maximum=258)
+            status, diagnostic = lookup(capped, observer["api_key"])
+            self.assertEqual(200, status, diagnostic)
+            self.assertEqual({"code": "output_limit_insufficient", "stage": "compatibility",
+                              "constraint": "maximum_output_tokens", "reason": "insufficient",
+                              "required_value": "258", "actual_value": "256"}, cast(dict[str, object], diagnostic)["reason"])
+            unrelated, other_route = route(993, "observer-unbound-model")
+            self.assertIsNotNone(other_route["execution"])
+            self.assertIsNotNone(other_route["mi_utilization"])
+            status, unbound = lookup(unrelated, observer["api_key"])
+            self.assertEqual(200, status, unbound)
+            self.assertEqual({"status": "not_used"}, cast(dict[str, object], unbound)["mi_evidence"])
+            self.assertIsNotNone(yes["execution"])
+            self.assertIsNone(no["execution"])
+            replacement = reload(4096)
+            self.assertNotEqual(original, replacement)
+            for decision_id, outcome in ((accepted, "selected"), (rejected, "rejected")):
+                status, result = lookup(decision_id, observer["api_key"])
+                self.assertEqual(200, status, result)
+                decision = cast(dict[str, object], result)
+                self.assertEqual({"schema_version", "decision_id", "outcome", "model", "reason", "mi_evidence"}, set(decision))
+                self.assertEqual((decision_id, outcome), (decision["decision_id"], decision["outcome"]))
+                self.assertEqual({"status": "verified", "publication": asdict(original)}, decision["mi_evidence"])
+                if outcome == "rejected":
+                    self.assertIsNone(decision["model"])
+                    self.assertEqual({"code": "no_eligible_target"}, decision["reason"])
+                else:
+                    self.assertEqual({"provider": "ollama", "model": "synthetic-model", "variant": "unconfigured"},
+                                     decision["model"])
+            current_application = self.plane.current_application()
+            previous_authorizations = current_application.client_authorizations
+            restricted_authorizations = {} if previous_authorizations is None else dict(previous_authorizations)
+            restricted_authorizations[self.client_id] = ClientAuthorization(allowed_providers=("ollama",),
+                blocked_resource_ids=("matching", "observer-unbound"))
+            current_application.client_authorizations = restricted_authorizations
+            with mock.patch.object(self.plane.store, "get_mi_receipt") as receipt_reader:
+                status, restricted_evidence = lookup(accepted, observer["api_key"])
+                self.assertEqual(200, status, restricted_evidence)
+                restricted_route = cast(dict[str, object], restricted_evidence)
+                self.assertEqual({"status": "unverifiable"}, restricted_route["mi_evidence"])
+                self.assertNotIn("publication", cast(dict[str, object], restricted_route["mi_evidence"]))
+                receipt_reader.assert_not_called()
+            current_application.client_authorizations = previous_authorizations
+
+            execute.assert_not_called()
+
+        missing = lookup("rd-" + "0" * 32, observer["api_key"])
+        self.assertEqual(404, missing[0])
+        self.assertEqual(missing, lookup(before_grant, observer["api_key"]))
+        self.assertEqual(missing, lookup(accepted, other["api_key"]))
+        self.assertEqual(missing, lookup(accepted, unscoped["api_key"]))
+        self.assertEqual(401, lookup(accepted, self.client_key)[0])
+        for occupied in ({observer["client_id"]}, {other["client_id"], cast(str, unscoped["client_id"])}):
+            with mock.patch.object(self.plane, "_observer_proofs", occupied):
+                with mock.patch("scarcity_router.mi_server_config.verify_route_publication") as verifier:
+                    status, result = lookup(accepted, observer["api_key"])
+                    self.assertEqual(503, status, result)
+                    self.assertEqual("observer_proof_busy", cast(dict[str, str], cast(dict[str, object], result)["error"])["code"])
+                    status, saturated_not_used = lookup(unrelated, observer["api_key"])
+                    self.assertEqual((200, unbound), (status, saturated_not_used))
+                    status, saturated_used = lookup(no_demand, observer["api_key"])
+                    self.assertEqual((200, no_demand_projection), (status, saturated_used))
+                    verifier.assert_not_called()
+        for value in (None, b"tampered cut"):
+            with mock.patch.object(self.plane.store, "get_retained_mi_cut", return_value=value):
+                status, result = lookup(rejected, observer["api_key"])
+                self.assertEqual(200, status)
+                self.assertEqual({"status": "unverifiable"}, cast(dict[str, object], result)["mi_evidence"])
+                self.assertEqual((200, unbound), lookup(unrelated, observer["api_key"]))
+                self.assertEqual({"status": "not_used"},
+                                 cast(dict[str, object], lookup(no_demand, observer["api_key"])[1])["mi_evidence"])
+        with mock.patch.object(self.plane.store, "get_mi_receipt", return_value=None):
+            status, result = lookup(accepted, observer["api_key"])
+            self.assertEqual(200, status)
+            self.assertEqual({"status": "unverifiable"}, cast(dict[str, object], result)["mi_evidence"])
+            self.assertEqual((200, unbound), lookup(unrelated, observer["api_key"]))
+            self.assertEqual({"status": "not_used"},
+                cast(dict[str, object], lookup(no_demand, observer["api_key"])[1])["mi_evidence"])
+        self.assertEqual({"status": "unverifiable"}, verify_route_publication(self.plane.store, unrelated, other_route["mi_utilization"]))
+        self.assertEqual({"status": "unverifiable"}, verify_route_publication(self.plane.store, accepted, no["mi_utilization"]))
+
+        in_flight_id, _ = route(992)
+        original_config = self.plane.configuration
+        rebound_config = replace(original_config, resources=tuple(
+            replace(resource, endpoint_id="replacement-ollama")
+            if resource.registration.identity.resource_id == "matching" else resource
+            for resource in original_config.resources
+        ))
+
+        def rebind_during_proof(store: ServerStore, decision_id: str, reference: object) -> dict[str, object]:
+            if decision_id == in_flight_id:
+                self.plane._save_config(rebound_config)  # pyright: ignore[reportPrivateUsage]
+            return verify_route_publication(store, decision_id, reference)
+
+        try:
+            with mock.patch("scarcity_router.mi_server_config.verify_route_publication", side_effect=rebind_during_proof):
+                self.assertEqual(404, lookup(in_flight_id, observer["api_key"])[0])
+        finally:
+            self.plane._save_config(original_config)  # pyright: ignore[reportPrivateUsage]
+
+        application = self.plane.current_application()
+        alias_id, resource_id, profile_id = "observer-alias", "alias-992", "observer-alias-profile"
+        alias_resource_added = False
+        previous_profiles: TaskProfileCatalog | None = None
+        previous_aliases: RoutingAliasTable | None = None
+        previous_authorizations = None
+        previous_mi_server: MIServer | None = None
+        try:
+            _ = self.plane.service_add_resource({"endpoint_id": "local-ollama", "registration": {
+                "identity": {"resource_id": resource_id, "provider": "ollama", "model": "synthetic-model",
+                             "channel": "server_direct_http", "entitlement": "local_ungated"},
+                "freshness_ttl_seconds": 300,
+                "capabilities": {"tool_calls": True, "streaming": True, "context_limit_tokens": 992,
+                                 "output_limit_tokens": 256, "output_limit_control": True},
+            }})
+            alias_resource_added = True
+            application = self.plane.current_application()
+            previous_profiles, previous_aliases = application.profiles, application.aliases
+            previous_authorizations = application.client_authorizations
+            previous_mi_server = application.mi_server
+            application.mi_server = None
+            application.profiles = TaskProfileCatalog((TaskProfileDefinition(profile_id, TaskRequirement(
+                "L0", CapabilityMinima(), hard_constraints=HardConstraints(minimum_input_context_tokens=993),
+            )),))
+            application.aliases = RoutingAliasTable({alias_id: ClientRoutingProfile(profile_id=profile_id)})
+            grants = {} if application.client_authorizations is None else dict(application.client_authorizations)
+            grants[self.client_id] = ClientAuthorization(allowed_providers=("ollama",),
+                blocked_resource_ids=("matching", "observer-unbound", "unattested-sibling"))
+            application.client_authorizations = grants
+            resource = self.plane.configuration.resource_by_id(resource_id)
+            assert resource is not None
+            self.plane.apply_resource_observation(ResourceStateSnapshot(
+                schema_version=1, identity=resource.registration.identity,
+                observed_at=canonical_instant(fixture.T), health=ResourceHealth(status="ok"),
+            ))
+            status, alias_route, _ = self.exchange("POST", "/v1/route", {
+                "schema_version": 1, "model": alias_id, "requirement": {
+                    "task_level": "L0", "capability_minima": {},
+                    "hard_constraints": {"minimum_input_context_tokens": 993},
+                }, "binding": {},
+            }, headers={"Authorization": f"Bearer {self.client_key}"}, with_session=False)
+            self.assertEqual(200, status, alias_route)
+            alias_envelope = cast(dict[str, object], alias_route)
+            self.assertIsNone(alias_envelope["execution"])
+            alias_decision = cast(dict[str, object], alias_envelope["route"])["decision_id"]
+            status, alias_projection = lookup(cast(str, alias_decision), observer["api_key"])
+            self.assertEqual(200, status, alias_projection)
+            projected_alias = cast(dict[str, object], alias_projection)
+            self.assertEqual({"provider": "ollama", "model": "synthetic-model", "variant": "unconfigured"},
+                             projected_alias["model"])
+            self.assertEqual({"code": "context_limit_insufficient", "stage": "compatibility",
+                              "constraint": "minimum_input_context_tokens", "reason": "insufficient",
+                              "required_value": "993", "actual_value": "992"}, projected_alias["reason"])
+            application.profiles = TaskProfileCatalog((TaskProfileDefinition(profile_id, TaskRequirement(
+                "L0", CapabilityMinima(), hard_constraints=HardConstraints(),
+            )),))
+            status, capped_alias_route, _ = self.exchange("POST", "/v1/route", {
+                "schema_version": 1, "model": alias_id, "requirement": {
+                    "task_level": "L0", "capability_minima": {}, "hard_constraints": {},
+                }, "binding": {"maximum_output_tokens": 258},
+            }, headers={"Authorization": f"Bearer {self.client_key}"}, with_session=False)
+            self.assertEqual(200, status, capped_alias_route)
+            capped_envelope = cast(dict[str, object], capped_alias_route)
+            self.assertIsNone(capped_envelope["execution"])
+            capped_decision = cast(dict[str, object], capped_envelope["route"])["decision_id"]
+            status, capped_projection = lookup(cast(str, capped_decision), observer["api_key"])
+            self.assertEqual(200, status, capped_projection)
+            capped_refusal = cast(dict[str, object], capped_projection)
+            self.assertEqual({"provider": "ollama", "model": "synthetic-model", "variant": "unconfigured"},
+                             capped_refusal["model"])
+            self.assertEqual({"code": "output_limit_insufficient", "stage": "compatibility",
+                              "constraint": "maximum_output_tokens", "reason": "insufficient",
+                              "required_value": "258", "actual_value": "256"}, capped_refusal["reason"])
+            application.profiles = TaskProfileCatalog((TaskProfileDefinition(profile_id, TaskRequirement(
+                "L0", CapabilityMinima(), hard_constraints=HardConstraints(minimum_input_context_tokens=993),
+            )),))
+            status, combined_route, _ = self.exchange("POST", "/v1/route", {
+                "schema_version": 1, "model": alias_id, "requirement": {
+                    "task_level": "L0", "capability_minima": {}, "hard_constraints": {},
+                }, "binding": {"maximum_output_tokens": 258},
+            }, headers={"Authorization": f"Bearer {self.client_key}"}, with_session=False)
+            self.assertEqual(200, status, combined_route)
+            combined_envelope = cast(dict[str, object], combined_route)
+            self.assertIsNone(combined_envelope["execution"])
+            combined_decision = cast(dict[str, object], combined_envelope["route"])["decision_id"]
+            status, combined_projection = lookup(cast(str, combined_decision), observer["api_key"])
+            self.assertEqual(200, status, combined_projection)
+            self.assertEqual({"code": "context_limit_insufficient", "stage": "compatibility",
+                              "constraint": "minimum_input_context_tokens", "reason": "insufficient",
+                              "required_value": "993", "actual_value": "992"},
+                             cast(dict[str, object], combined_projection)["reason"])
+            restricted_grants = dict(grants)
+            restricted_grants[self.client_id] = ClientAuthorization(allowed_providers=("ollama",),
+                blocked_resource_ids=(resource_id, "matching", "observer-unbound"))
+            application.client_authorizations = restricted_grants
+            status, restricted_alias = lookup(cast(str, alias_decision), observer["api_key"])
+            self.assertEqual(200, status, restricted_alias)
+            restricted_projection = cast(dict[str, object], restricted_alias)
+            self.assertIsNone(restricted_projection["model"])
+            self.assertEqual({"code": "no_eligible_target"}, restricted_projection["reason"])
+            self.assertNotIn("993", repr(restricted_projection))
+            status, restricted_capped = lookup(cast(str, capped_decision), observer["api_key"])
+            self.assertEqual(200, status, restricted_capped)
+            self.assertIsNone(cast(dict[str, object], restricted_capped)["model"])
+            self.assertEqual({"code": "no_eligible_target"}, cast(dict[str, object], restricted_capped)["reason"])
+            status, restricted_combined = lookup(cast(str, combined_decision), observer["api_key"])
+            self.assertEqual(200, status, restricted_combined)
+            self.assertIsNone(cast(dict[str, object], restricted_combined)["model"])
+
+            pin_grants = dict(grants)
+            pin_grants[self.client_id] = ClientAuthorization(allowed_providers=("ollama",),
+                blocked_resource_ids=("observer-unbound",))
+            application.client_authorizations = pin_grants
+            pinned_model = f"sr-pin:{resource_id}/ollama/synthetic-model/unconfigured"
+            status, pinned_route, _ = self.exchange("POST", "/v1/route", {
+                "schema_version": 1, "model": pinned_model, "requirement": {
+                    "task_level": "L0", "capability_minima": {},
+                    "hard_constraints": {"minimum_input_context_tokens": 993},
+                }, "binding": {},
+            }, headers={"Authorization": f"Bearer {self.client_key}"}, with_session=False)
+            self.assertEqual(200, status, pinned_route)
+            pinned_envelope = cast(dict[str, object], pinned_route)
+            self.assertIsNone(pinned_envelope["execution"])
+            pinned_decision = cast(dict[str, object], pinned_envelope["route"])["decision_id"]
+            status, pinned_projection = lookup(cast(str, pinned_decision), observer["api_key"])
+            self.assertEqual(200, status, pinned_projection)
+            self.assertEqual({"provider": "ollama", "model": "synthetic-model", "variant": "unconfigured"},
+                             cast(dict[str, object], pinned_projection)["model"])
+            pin_restricted = dict(pin_grants)
+            pin_restricted[self.client_id] = ClientAuthorization(allowed_providers=("ollama",),
+                blocked_resource_ids=(resource_id, "observer-unbound"))
+            application.client_authorizations = pin_restricted
+            status, restricted_pin = lookup(cast(str, pinned_decision), observer["api_key"])
+            self.assertEqual(200, status, restricted_pin)
+            self.assertIsNone(cast(dict[str, object], restricted_pin)["model"])
+            self.assertEqual({"code": "no_eligible_target"}, cast(dict[str, object], restricted_pin)["reason"])
+            application.client_authorizations = grants
+
+            original_retain = ControlPlane.retain_observer_route
+            replaced_before_retain = False
+
+            def replace_before_retain(
+                control: ControlPlane, source_client: str, result: Mapping[str, object],
+                decision: RouteDecision, resource_generation: int | None,
+            ) -> None:
+                nonlocal replaced_before_retain
+                if not replaced_before_retain:
+                    replaced_before_retain = True
+                    control.service_remove_resource(resource_id)
+                    _ = control.service_add_resource({"endpoint_id": "replacement-ollama", "registration": {
+                        "identity": {"resource_id": resource_id, "provider": "ollama", "model": "synthetic-model",
+                                     "channel": "server_direct_http", "entitlement": "local_ungated"},
+                        "freshness_ttl_seconds": 300,
+                        "capabilities": {"tool_calls": True, "streaming": True, "context_limit_tokens": 1024,
+                                         "output_limit_tokens": 256, "output_limit_control": True},
+                    }})
+                original_retain(control, source_client, result, decision, resource_generation)
+
+            with mock.patch.object(ControlPlane, "retain_observer_route", replace_before_retain):
+                status, stale_route, _ = self.exchange("POST", "/v1/route", {
+                    "schema_version": 1, "model": alias_id, "requirement": {
+                        "task_level": "L0", "capability_minima": {},
+                        "hard_constraints": {"minimum_input_context_tokens": 993},
+                    }, "binding": {},
+            }, headers={"Authorization": f"Bearer {self.client_key}"}, with_session=False)
+            self.assertEqual(200, status, stale_route)
+            stale_document = cast(dict[str, object], stale_route)
+            stale_route_info = cast(dict[str, object], stale_document["route"])
+            stale_id = cast(str, stale_route_info["decision_id"])
+            self.assertTrue(replaced_before_retain)
+            self.assertEqual(404, lookup(stale_id, observer["api_key"])[0])
+            self.assertEqual(404, lookup(cast(str, alias_decision), observer["api_key"])[0])
+        finally:
+            if previous_profiles is not None and previous_aliases is not None:
+                application.profiles, application.aliases = previous_profiles, previous_aliases
+            application.client_authorizations = previous_authorizations
+            application.mi_server = previous_mi_server
+            if alias_resource_added:
+                self.plane.service_remove_resource(resource_id)
+            self.plane.service_remove_resource("unattested-sibling")
+            self.plane._rebuild_application()  # pyright: ignore[reportPrivateUsage]
+        self.plane.service_revoke_client_key(observer["client_id"])
+        self.assertEqual(401, lookup(accepted, observer["api_key"])[0])
+        return replacement
 
     def test_chat_limit_uses_only_the_attested_resource_and_retains_its_cut(self) -> None:
         self.onboard()
@@ -306,11 +906,22 @@ class OllamaMIHTTPTests(ServerHarness):
             return cast(dict[str, object], result)
 
         register("matching")
+        register("observer-unbound", model="observer-unbound-model")
+        active_cut = self._check_observer_route_lookup()
+        self.plane.service_remove_resource("observer-unbound")
+        self.plane.service_remove_resource("matching")
+        register("matching")
         register("alias", attested_id="matching")
         at_limit = select(4096)
         route = cast(dict[str, object], at_limit["route"])
-        selected = cast(dict[str, object], route["target"])
-        self.assertEqual("matching", cast(dict[str, object], selected["resource"])["resource_id"])
+        target = route["target"]
+        active_application = self.plane.current_application()
+        self.assertIsNotNone(target, {"route": at_limit, "client_authorizations": active_application.client_authorizations,
+                                      "admin_constraints": active_application.admin_constraints})
+        selected = cast(dict[str, object], target)
+        selected_resource = selected["resource"]
+        self.assertIsNotNone(selected_resource, at_limit)
+        self.assertEqual("matching", cast(dict[str, object], selected_resource)["resource_id"])
         self.assertIsNone(selected.get("reasoning_effort"))
         above = select(4097)
         refused = cast(dict[str, object], above["decision"])
@@ -323,7 +934,7 @@ class OllamaMIHTTPTests(ServerHarness):
             receipt = self.plane.store.get_mi_receipt(receipt_id)
             assert receipt is not None
             retained = cast(dict[str, object], json.loads(receipt))
-            self.assertEqual(asdict(fixture.encoded(ollama_public())[1]), retained["cut_reference"])
+            self.assertEqual(asdict(active_cut), retained["cut_reference"])
             context_bytes = base64.b64decode(cast(str, retained["context"]))
             self.assertNotIn(b"127.0.0.1", context_bytes)
             context = cast(dict[str, object], json.loads(context_bytes))

@@ -63,7 +63,7 @@ from typing import Callable, cast
 
 from .gateway_validation import v_safe_id, v_str
 
-STORE_SCHEMA_VERSION = 6
+STORE_SCHEMA_VERSION = 8
 
 STORE_FILE_NAME = "server-state.sqlite3"
 DATA_DIR_NAME = "scarcity-router"
@@ -245,6 +245,21 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             "ALTER TABLE client_keys ADD COLUMN role TEXT NOT NULL DEFAULT 'inference' CHECK (role IN ('inference', 'observer'))",
         ),
     ),
+    (
+        7,
+        (
+            "ALTER TABLE client_keys ADD COLUMN observe_route_client_id TEXT REFERENCES client_keys(client_id)",
+            "CREATE INDEX route_observer_grants ON client_keys(observe_route_client_id) WHERE revoked_at IS NULL AND role = 'observer'",
+            "CREATE TABLE observer_route_decisions (sequence INTEGER PRIMARY KEY, client_id TEXT NOT NULL, decision_id TEXT NOT NULL, payload BLOB, digest TEXT, equivalence TEXT, UNIQUE(client_id, decision_id))",
+        ),
+    ),
+    (
+        8,
+        (
+            "CREATE TABLE observer_resource_epoch (id INTEGER PRIMARY KEY CHECK (id = 1), generation INTEGER NOT NULL CHECK (generation >= 0))",
+            "INSERT INTO observer_resource_epoch(id, generation) VALUES (1, 0)",
+        ),
+    ),
 )
 
 _AUDIT_HARD_CAP = 100_000
@@ -252,6 +267,8 @@ _PRODUCER_EVENT_LIMIT = 256
 _PRODUCER_EVENT_BYTES = 16 * 1024 * 1024
 _PRODUCER_RECORD_BYTES = 4 * 1024 * 1024
 _MI_RETAINED_BYTES = 128 * 1024 * 1024
+_OBSERVER_ROUTE_LIMIT = 1024
+_OBSERVER_ROUTE_BYTES = 4096
 _RECOVERY_SLOT = ".store-recovery-candidate"
 _RECOVERY_CLAIM = ".store-recovery.claim"
 _RECOVERY_NEXT = ".store-recovery.claim-next"
@@ -310,6 +327,7 @@ class ClientKeyRecord:
     created_at: str
     revoked_at: str | None
     role: str = "inference"
+    observe_route_client_id: str | None = None
 
 
 def default_server_data_dir(env: Mapping[str, str] | None = None) -> Path:
@@ -1233,10 +1251,13 @@ class ServerStore:
                     _ = self._connection.execute("ROLLBACK")
                 raise ServerStoreError("producer epoch storage unavailable") from None
 
-    def append_producer_event(self, epoch: str, payload: str) -> int:
-        """Atomically append one bounded event and trim retained history."""
+    def append_producer_event(
+        self, epoch: str, payload: str, *, observer_resource_ids: tuple[str, ...] = (),
+    ) -> int:
+        """Atomically append a bounded event and invalidate changed observer resources."""
         if type(payload) is not str or len(payload.encode("utf-8")) > _PRODUCER_RECORD_BYTES:
             raise ServerStoreError("producer event exceeds storage bound")
+        changed_resources = {v_safe_id(item, "store.resource_id") for item in observer_resource_ids}
         with self._lock:
             try:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
@@ -1259,6 +1280,8 @@ class ServerStore:
                     discarded = cast(int, oldest["sequence"])
                     _ = self._connection.execute("DELETE FROM producer_events WHERE sequence = ?", (discarded,))
                     _ = self._connection.execute("UPDATE producer_stream SET retention_floor = ? WHERE id = 1", (discarded,))
+                if changed_resources:
+                    self._invalidate_observer_routes_in_transaction(changed_resources)
                 _ = self._connection.execute("COMMIT")
                 return sequence
             except sqlite3.Error:
@@ -1322,9 +1345,19 @@ class ServerStore:
                     _ = self._connection.execute("ROLLBACK")
                 raise
 
-    def save_configuration_document(self, document: Mapping[str, object], at: str) -> None:
-        """Atomically replace the authoritative configuration document."""
+    def save_configuration_document(
+        self,
+        document: Mapping[str, object],
+        at: str,
+        *,
+        observer_resource_ids: tuple[str, ...] = (),
+        observer_source_ids: tuple[str, ...] = (),
+        advance_observer_epoch: bool = False,
+    ) -> None:
+        """Atomically persist configuration and its observer invalidations."""
         encoded = json.dumps(dict(document), sort_keys=True, allow_nan=False)
+        resources = {v_safe_id(item, "store.resource_id") for item in observer_resource_ids}
+        sources = {v_safe_id(item, "store.source_id") for item in observer_source_ids}
         with self._lock:
             try:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
@@ -1335,12 +1368,23 @@ class ServerStore:
                     + "updated_at = excluded.updated_at",
                     (encoded, at),
                 )
+                if advance_observer_epoch:
+                    _ = self._connection.execute(
+                        "UPDATE observer_resource_epoch SET generation = generation + 1 WHERE id = 1"
+                    )
+                if resources or sources:
+                    self._invalidate_observer_routes_in_transaction(resources, sources)
                 _ = self._connection.execute("COMMIT")
             except sqlite3.Error as exc:
-                _ = self._connection.execute("ROLLBACK")
+                if self._connection.in_transaction:
+                    _ = self._connection.execute("ROLLBACK")
                 raise ServerStoreError(
                     f"server store configuration write failed: {exc}"
                 ) from None
+            except BaseException:
+                if self._connection.in_transaction:
+                    _ = self._connection.execute("ROLLBACK")
+                raise
 
     def configuration_updated_at(self) -> str | None:
         with self._lock:
@@ -1614,7 +1658,7 @@ class ServerStore:
     def list_client_keys(self) -> tuple[ClientKeyRecord, ...]:
         with self._lock:
             rows = _fetch_rows(self._connection,
-                "SELECT client_id, key_hash, label, created_at, revoked_at, role "
+                "SELECT client_id, key_hash, label, created_at, revoked_at, role, observe_route_client_id "
                 + "FROM client_keys ORDER BY client_id"
             )
         return tuple(
@@ -1629,24 +1673,27 @@ class ServerStore:
                     else None
                 ),
                 role=cast(str, row["role"]),
+                observe_route_client_id=cast("str | None", row["observe_route_client_id"]),
             )
             for row in rows
         )
 
     def add_client_key(
         self, *, client_id: str, key_hash: str, label: str, created_at: str,
-        role: str = "inference",
+        role: str = "inference", observe_route_client_id: str | None = None,
     ) -> None:
         _ = v_safe_id(client_id, "store.client_id")
         _ = v_str(label, "store.client_label")
         if role not in ("inference", "observer"):
             raise ServerStoreError("invalid client key role")
+        if observe_route_client_id is not None and role != "observer":
+            raise ServerStoreError("invalid route observer grant")
         with self._lock:
             try:
                 _ = self._connection.execute(
                     "INSERT INTO client_keys (client_id, key_hash, label, "
-                    + "created_at, revoked_at, role) VALUES (?, ?, ?, ?, NULL, ?)",
-                    (client_id, key_hash, label, created_at, role),
+                    + "created_at, revoked_at, role, observe_route_client_id) VALUES (?, ?, ?, ?, NULL, ?, ?)",
+                    (client_id, key_hash, label, created_at, role, observe_route_client_id),
                 )
             except sqlite3.IntegrityError as exc:
                 raise ServerStoreError(
@@ -1677,6 +1724,341 @@ class ServerStore:
                 + "WHERE revoked_at IS NULL AND role = ? ORDER BY client_id", (role,)
             )
         return {cast(str, row["client_id"]): cast(str, row["key_hash"]) for row in rows}
+
+    def retain_observer_route(
+        self, client_id: str, decision_id: str, payload: bytes, *, equivalence: bytes,
+        resource_ids: tuple[str, ...] = (), resource_generation: int | None = None,
+    ) -> None:
+        """Keep a bounded index of safe projections, only for opted-in clients."""
+        if len(payload) > _OBSERVER_ROUTE_BYTES:
+            return
+        digest = self._observer_route_digest(client_id, decision_id, payload)
+        equivalent = hashlib.sha256(equivalence).hexdigest()
+        grant_query = "SELECT 1 FROM client_keys WHERE observe_route_client_id = ? AND revoked_at IS NULL AND role = 'observer'"
+        with self._lock:
+            if _fetch_row(self._connection, grant_query + " LIMIT 1", (client_id,)) is None:
+                return
+            try:
+                _ = self._connection.execute("BEGIN IMMEDIATE")
+                if resource_generation is None:
+                    _ = self._connection.execute("ROLLBACK")
+                    return
+                epoch = _fetch_row(self._connection,
+                    "SELECT generation FROM observer_resource_epoch WHERE id = 1")
+                current_generation = cast(int, epoch["generation"]) if epoch is not None else -1
+                if type(resource_generation) is not int or current_generation != resource_generation:
+                    _ = self._connection.execute("ROLLBACK")
+                    return
+                for resource_id in resource_ids:
+                    _ = v_safe_id(resource_id, "store.resource_id")
+                # If an identical ID has conflicting provenance, it is ambiguous.
+                # Keep a tombstone until normal eviction rather than relabel it.
+                _ = self._connection.execute(
+                    "INSERT INTO observer_route_decisions(client_id, decision_id, payload, digest, equivalence) "
+                    + "SELECT ?, ?, ?, ?, ? WHERE EXISTS (" + grant_query + ") "
+                    + "ON CONFLICT(client_id, decision_id) DO UPDATE SET payload = NULL, digest = NULL, equivalence = NULL "
+                    + "WHERE observer_route_decisions.equivalence <> excluded.equivalence",
+                    (client_id, decision_id, payload, digest, equivalent, client_id),
+                )
+                _ = self._connection.execute(
+                    "DELETE FROM observer_route_decisions WHERE sequence <= "
+                    + "(SELECT sequence FROM observer_route_decisions ORDER BY sequence DESC LIMIT 1 OFFSET ?)",
+                    (_OBSERVER_ROUTE_LIMIT,),
+                )
+                _ = self._connection.execute("COMMIT")
+            except BaseException:
+                if self._connection.in_transaction:
+                    _ = self._connection.execute("ROLLBACK")
+                raise
+
+    def invalidate_observer_routes_for_resource(self, resource_id: str) -> None:
+        """Tombstone retained decisions whose exact candidate used this resource."""
+        self.invalidate_observer_routes_for_resources((resource_id,))
+
+    def invalidate_observer_routes_for_resources(self, resource_ids: tuple[str, ...]) -> None:
+        """Bump the resource epoch and tombstone decisions tied to changed resources."""
+        resources = {v_safe_id(item, "store.resource_id") for item in resource_ids}
+        if not resources:
+            return
+        with self._lock:
+            try:
+                _ = self._connection.execute("BEGIN IMMEDIATE")
+                self._invalidate_observer_routes_in_transaction(resources)
+                _ = self._connection.execute("COMMIT")
+            except BaseException:
+                if self._connection.in_transaction:
+                    _ = self._connection.execute("ROLLBACK")
+                raise
+
+    def observer_source_resource_incarnations(
+        self, source_ids: tuple[str, ...],
+    ) -> dict[str, frozenset[str] | None]:
+        """Return retained route fingerprints for one bounded set of sources."""
+        sources = {v_safe_id(item, "store.source_id") for item in source_ids}
+        if not sources:
+            return {}
+        with self._lock:
+            rows = _fetch_rows(self._connection,
+                "SELECT client_id, decision_id, payload, digest FROM observer_route_decisions "
+                + "WHERE payload IS NOT NULL")
+            fingerprints: dict[str, set[str]] = {}
+            incomplete: set[str] = set()
+            for row in rows:
+                client_id = cast(object, row["client_id"])
+                decision_id = cast(object, row["decision_id"])
+                payload = cast(object, row["payload"])
+                digest = cast(object, row["digest"])
+                if (not isinstance(client_id, str) or not isinstance(decision_id, str)
+                        or not isinstance(payload, bytes) or not isinstance(digest, str)
+                        or self._observer_route_digest(client_id, decision_id, payload) != digest):
+                    continue
+                try:
+                    parsed_document = cast(object, json.loads(payload))
+                except (ValueError, TypeError, RecursionError):
+                    continue
+                if type(parsed_document) is not dict:
+                    continue
+                document = cast(dict[str, object], parsed_document)
+                disclosed = self._observer_route_resource_ids(document)
+                bound = self._observer_route_source_fingerprints(document)
+                for resource_id in disclosed:
+                    if resource_id.partition(":")[0] not in sources:
+                        continue
+                    fingerprint = bound.get(resource_id)
+                    if fingerprint is None:
+                        incomplete.add(resource_id)
+                    else:
+                        fingerprints.setdefault(resource_id, set()).add(fingerprint)
+            resource_ids = fingerprints.keys() | incomplete
+            return {
+                resource_id: None if resource_id in incomplete else frozenset(fingerprints[resource_id])
+                for resource_id in resource_ids
+            }
+
+    def observer_source_resource_models(
+        self, source_ids: tuple[str, ...],
+    ) -> dict[str, frozenset[tuple[str, str | None]] | None]:
+        """Return typed source model bindings for retained route resources."""
+        sources = {v_safe_id(item, "store.source_id") for item in source_ids}
+        if not sources:
+            return {}
+        with self._lock:
+            rows = _fetch_rows(self._connection,
+                "SELECT client_id, decision_id, payload, digest FROM observer_route_decisions "
+                + "WHERE payload IS NOT NULL")
+            models: dict[str, set[tuple[str, str | None]]] = {}
+            incomplete: set[str] = set()
+            for row in rows:
+                client_id = cast(object, row["client_id"])
+                decision_id = cast(object, row["decision_id"])
+                payload = cast(object, row["payload"])
+                digest = cast(object, row["digest"])
+                if (not isinstance(client_id, str) or not isinstance(decision_id, str)
+                        or not isinstance(payload, bytes) or not isinstance(digest, str)
+                        or self._observer_route_digest(client_id, decision_id, payload) != digest):
+                    continue
+                try:
+                    parsed_document = cast(object, json.loads(payload))
+                except (ValueError, TypeError, RecursionError):
+                    continue
+                if type(parsed_document) is not dict:
+                    continue
+                document = cast(dict[str, object], parsed_document)
+                disclosed = self._observer_route_resource_ids(document)
+                bound = self._observer_route_source_models(document)
+                for resource_id in disclosed:
+                    if resource_id.partition(":")[0] not in sources:
+                        continue
+                    binding = bound.get(resource_id)
+                    if binding is None:
+                        incomplete.add(resource_id)
+                    else:
+                        models.setdefault(resource_id, set()).add(binding)
+            resource_ids = models.keys() | incomplete
+            return {
+                resource_id: None if resource_id in incomplete else frozenset(models[resource_id])
+                for resource_id in resource_ids
+            }
+
+    @staticmethod
+    def _observer_route_resource_ids(document: dict[str, object]) -> set[str]:
+        disclosed_ids: set[str] = set()
+        source_ids = document.get("_visibility_resource_ids")
+        mi_bindings = document.get("_mi_visibility_bindings")
+        source_incarnations = document.get("_source_resource_incarnations")
+        if isinstance(source_ids, list):
+            disclosed_ids.update(item for item in cast(list[object], source_ids) if isinstance(item, str))
+        if isinstance(mi_bindings, list):
+            for item in cast(list[object], mi_bindings):
+                if isinstance(item, dict):
+                    resource_id = cast(dict[str, object], item).get("resource_id")
+                    if isinstance(resource_id, str):
+                        disclosed_ids.add(resource_id)
+        if isinstance(source_incarnations, list):
+            for item in cast(list[object], source_incarnations):
+                if isinstance(item, dict):
+                    resource_id = cast(dict[str, object], item).get("resource_id")
+                    if isinstance(resource_id, str):
+                        disclosed_ids.add(resource_id)
+        return disclosed_ids
+
+    @staticmethod
+    def _observer_route_source_fingerprints(document: dict[str, object]) -> dict[str, str]:
+        value = document.get("_source_resource_incarnations")
+        if not isinstance(value, list):
+            return {}
+        fingerprints: dict[str, str] = {}
+        for item in cast(list[object], value):
+            if not isinstance(item, dict):
+                continue
+            binding = cast(dict[str, object], item)
+            resource_id = binding.get("resource_id")
+            fingerprint = binding.get("fingerprint")
+            if (isinstance(resource_id, str) and isinstance(fingerprint, str)
+                    and len(fingerprint) == 64
+                    and all(character in "0123456789abcdef" for character in fingerprint)):
+                fingerprints[resource_id] = fingerprint
+        return fingerprints
+
+    @staticmethod
+    def _observer_route_source_models(
+        document: dict[str, object],
+    ) -> dict[str, tuple[str, str | None]]:
+        value = document.get("_source_resource_incarnations")
+        if not isinstance(value, list):
+            return {}
+        models: dict[str, tuple[str, str | None]] = {}
+        for item in cast(list[object], value):
+            if not isinstance(item, dict):
+                continue
+            binding = cast(dict[str, object], item)
+            resource_id = binding.get("resource_id")
+            model = binding.get("model")
+            variant = binding.get("variant")
+            if (isinstance(resource_id, str) and isinstance(model, str)
+                    and (variant is None or isinstance(variant, str))):
+                models[resource_id] = (model, variant)
+        return models
+
+    def _invalidate_observer_routes_in_transaction(
+        self, resources: set[str], sources: set[str] | None = None,
+    ) -> None:
+        _ = self._connection.execute(
+            "UPDATE observer_resource_epoch SET generation = generation + 1 WHERE id = 1"
+        )
+        rows = _fetch_rows(self._connection,
+            "SELECT sequence, payload FROM observer_route_decisions WHERE payload IS NOT NULL")
+        source_ids: set[str] = sources if sources is not None else set()
+        for row in rows:
+            payload = cast(object, row["payload"])
+            if not isinstance(payload, bytes):
+                continue
+            try:
+                document = cast(dict[str, object], json.loads(payload))
+            except (ValueError, TypeError, RecursionError):
+                continue
+            if type(document) is not dict:
+                continue
+            disclosed_ids = self._observer_route_resource_ids(document)
+            legacy_candidate = ("_visibility_resource_ids" not in document
+                                and document.get("outcome") == "rejected"
+                                and document.get("model") is not None)
+            matching_resource = bool(resources & disclosed_ids)
+            matching_source_config = any(
+                resource_id.partition(":")[0] in source_ids for resource_id in disclosed_ids
+            )
+            if legacy_candidate or matching_resource or matching_source_config:
+                _ = self._connection.execute(
+                    "UPDATE observer_route_decisions SET payload = NULL, digest = NULL, equivalence = NULL "
+                    + "WHERE sequence = ?",
+                    (row["sequence"],),
+                )
+
+    def capture_observer_resource_generation(self, source_client_id: str) -> int | None:
+        """Capture the resource-configuration epoch for one observer-enabled route."""
+        _ = v_safe_id(source_client_id, "store.client_id")
+        with self._lock:
+            try:
+                _ = self._connection.execute("BEGIN IMMEDIATE")
+                grant = _fetch_row(self._connection,
+                    "SELECT 1 FROM client_keys WHERE observe_route_client_id = ? "
+                    + "AND revoked_at IS NULL AND role = 'observer' LIMIT 1",
+                    (source_client_id,),
+                )
+                if grant is None:
+                    _ = self._connection.execute("COMMIT")
+                    return None
+                row = _fetch_row(self._connection,
+                    "SELECT generation FROM observer_resource_epoch WHERE id = 1")
+                if row is None:
+                    raise ServerStoreError("observer resource epoch was not initialized")
+                generation = cast(int, row["generation"])
+                _ = self._connection.execute("COMMIT")
+            except BaseException:
+                if self._connection.in_transaction:
+                    _ = self._connection.execute("ROLLBACK")
+                raise
+        return generation
+
+    def advance_observer_resource_epoch(self) -> int:
+        with self._lock:
+            try:
+                _ = self._connection.execute("BEGIN IMMEDIATE")
+                _ = self._connection.execute("UPDATE observer_resource_epoch SET generation = generation + 1 WHERE id = 1")
+                row = _fetch_row(self._connection,
+                    "SELECT generation FROM observer_resource_epoch WHERE id = 1")
+                if row is None:
+                    raise ServerStoreError("observer resource epoch was not initialized")
+                generation = cast(int, row["generation"])
+                _ = self._connection.execute("COMMIT")
+            except BaseException:
+                if self._connection.in_transaction:
+                    _ = self._connection.execute("ROLLBACK")
+                raise
+        return generation
+
+    def current_observer_resource_epoch(self) -> int:
+        with self._lock:
+            row = _fetch_row(self._connection,
+                "SELECT generation FROM observer_resource_epoch WHERE id = 1")
+        if row is None:
+            raise ServerStoreError("observer resource epoch is unavailable")
+        return cast(int, row["generation"])
+
+
+    @staticmethod
+    def _observer_route_digest(client_id: str, decision_id: str, payload: bytes) -> str:
+        return hashlib.sha256(client_id.encode() + b"\0" + decision_id.encode() + b"\0" + payload).hexdigest()
+
+    def get_observer_route(self, observer_id: str, decision_id: str) -> tuple[str, bytes, int] | None:
+        """Intersect current observer and source grants with one exact decision."""
+        with self._lock:
+            try:
+                _ = self._connection.execute("BEGIN")
+                row = _fetch_row(self._connection,
+                    "SELECT d.client_id, d.payload, d.digest FROM client_keys AS observer "
+                    + "JOIN client_keys AS source ON source.client_id = observer.observe_route_client_id "
+                    + "JOIN observer_route_decisions AS d ON d.client_id = source.client_id AND d.decision_id = ? "
+                    + "WHERE observer.client_id = ? AND observer.role = 'observer' AND observer.revoked_at IS NULL "
+                    + "AND source.role = 'inference' AND source.revoked_at IS NULL",
+                    (decision_id, observer_id),
+                )
+                epoch = _fetch_row(self._connection,
+                    "SELECT generation FROM observer_resource_epoch WHERE id = 1")
+                _ = self._connection.execute("COMMIT")
+            except BaseException:
+                if self._connection.in_transaction:
+                    _ = self._connection.execute("ROLLBACK")
+                raise
+        if row is None:
+            return None
+        if epoch is None:
+            return None
+        payload = cast(object, row["payload"])
+        if (not isinstance(payload, bytes) or len(payload) > _OBSERVER_ROUTE_BYTES
+                or self._observer_route_digest(cast(str, row["client_id"]), decision_id, payload) != row["digest"]):
+            return None
+        return cast(str, row["client_id"]), payload, cast(int, epoch["generation"])
 
     # ── Provider credentials (the bounded D-044 exception) ────────────────
 

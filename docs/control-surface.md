@@ -156,6 +156,66 @@ Request audit/trace export is diagnostics, not a settlement ledger. CLI
 status UX (#182) is independent of Console delivery and retains JSON/pipe/
 CI/unknown/no-color behavior.
 
+#### Look up one retained routing decision
+
+An administrator can issue a **new** key through `POST /control/clients` with
+`{"label":"Route diagnostics","role":"observer","observe_route_client_id":"<inference-client-id>"}`.
+The named inference client must be active. This authorizes historical access
+to that client's retained routing projections only; it does not grant access
+to other clients or change existing keys. Revoke the observer key to stop its
+reads or revoke the source inference client to stop all reads of its decisions.
+For refusal projections, Router rechecks the candidate's current local model
+binding and source-client/administrator authorization. If visibility cannot be
+established, it returns a generic refusal without candidate details.
+The administrator-only issuance response and client list show
+`observe_route_client_id` for observers (`null` for snapshot-only keys).
+Lookups that have already started can finish. Credentials and private request
+inputs are not included in the projection.
+
+Send `POST /observer/v1/decision` with the observer bearer and a JSON body
+`{"decision_id":"<exact route.decision_id>"}` (256-byte maximum). The ID comes
+from an authenticated `POST /v1/route` response and is not an access token.
+The response contains `schema_version: 1`, `decision_id`, `outcome` (`selected`
+or `rejected`), `model` (provider/model/variant, or null), a structured `reason`
+and `mi_evidence`. On refusal, Router reports one retained closest/excluded
+candidate from the route's evaluated candidates or an unambiguous, authorized
+and visible gate refusal for the requested model, pin, or profile alias.
+Otherwise it reports a route-level reason with no model.
+Only input and output token checks expose required and actual values, as
+decimal strings when retained. The response has no
+execution pin, source IDs, raw receipts, prompts or completions. No listing,
+rerouting, provider queries or inference occurs on lookup.
+If one resource fails multiple checks, input-context refusal is reported
+before output-cap or output-floor refusal; conflicting resource-level values
+remain generic.
+
+`mi_evidence.status` is `verified` only when the retained utilization proves
+the publication supplied a tighter limit checked against a candidate's requested
+token minimum or excluded a relevant candidate at an MI admission gate.
+Only then is `publication` returned (`format_version`,
+`payload_schema`, `sha256`). `not_used` reflects the recorded decision and
+does not require a proof slot. `unverifiable` indicates that use was not
+recorded or that the evidence needed to prove it is missing or invalid. Before
+returning a verified publication, Router rechecks the source resource binding
+and current client/administrator authorization; restricted evidence is
+`unverifiable` without its publication reference, not `not_used`.
+Changing the active publication does not relabel past decisions.
+Receipt verification allows one concurrent proof per observer and two in total.
+If busy, lookup returns `503` (`observer_proof_busy`) without a verification claim.
+
+Store migration 7 introduced the empty index and migration 8 adds resource-incarnation
+guards; there is no backfill. Router captures completed `/v1/route` decisions only
+while at least one active observer grant names the client. A later grant for that
+client can read still-retained records. If resource configuration changes while a
+route is running, its observer record is conservatively not retained. Removing or
+materially rebinding a source resource invalidates decision records tied to its
+previous incarnation.
+The index holds up to 1,024 decisions across opted-in clients, at most 4 KiB per
+record, evicting the oldest by insertion order. Retention is best effort; a
+missing, evicted, ambiguous, or out-of-scope ID returns the same `404`. Invalid
+or revoked observer credentials return `401`. Snapshot/replay and the separate
+originating-client MI verification endpoint are unchanged.
+
 ## Opt-In Strict Non-Paid Client Grants
 
 The administrator explicitly creates a client with

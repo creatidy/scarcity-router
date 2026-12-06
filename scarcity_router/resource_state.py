@@ -967,8 +967,18 @@ def route_output_code(
       mapping; refuse-not-drop adapters reject what they cannot carry) —
       admissible on the accommodation rule alone.
     """
+    return route_output_check(capabilities, hard_output_tokens=hard_output_tokens,
+                              requested_output_tokens=requested_output_tokens,
+                              variant_resolved=variant_resolved, enforce_limit=enforce_limit)[0]
+
+
+def route_output_check(
+    capabilities: ExecutionCapabilities, *, hard_output_tokens: int | None,
+    requested_output_tokens: int | None, variant_resolved: bool, enforce_limit: bool = True,
+) -> tuple[str | None, int | None, bool]:
+    """Return the reason, known accommodation ceiling, and whether the hard limit participated."""
     if requested_output_tokens is None:
-        return None
+        return None, None, False
     if variant_resolved:
         known = [
             value
@@ -982,17 +992,21 @@ def route_output_code(
             else []
         )
     if not known:
-        return OUTPUT_LIMIT_UNKNOWN
-    if min(known) < requested_output_tokens:
-        return OUTPUT_LIMIT_INSUFFICIENT
+        return OUTPUT_LIMIT_UNKNOWN, None, False
+    ceiling = min(known)
+    uses_hard_limit = (variant_resolved and hard_output_tokens is not None
+                       and (capabilities.output_limit_tokens is None or hard_output_tokens < capabilities.output_limit_tokens))
+    if ceiling < requested_output_tokens:
+        return OUTPUT_LIMIT_INSUFFICIENT, ceiling, uses_hard_limit
     if enforce_limit and capabilities.output_limit_control is False:
         if (
             not variant_resolved
             or hard_output_tokens is None
             or requested_output_tokens < hard_output_tokens
         ):
-            return OUTPUT_LIMIT_UNENFORCEABLE
-    return None
+            return OUTPUT_LIMIT_UNENFORCEABLE, ceiling, uses_hard_limit or (variant_resolved and hard_output_tokens is not None)
+        uses_hard_limit = True
+    return None, ceiling, uses_hard_limit
 
 
 @dataclass(frozen=True)
