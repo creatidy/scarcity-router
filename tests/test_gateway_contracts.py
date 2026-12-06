@@ -491,7 +491,7 @@ class ChatCompletionParserTests(unittest.TestCase):
                         {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.invalid/x"}}]}
                     ],
                 },
-                "messages",
+                "messages[0].content[0]",
             ),
             (
                 {

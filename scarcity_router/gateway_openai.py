@@ -495,11 +495,14 @@ def _parse_message(item: object, index: int) -> AdapterMessage:
                 raise _err("empty content parts are unsupported", code="unsupported_parameter", param="messages")
             else:
                 text_parts: list[str] = []
-                for raw_part in parts:
-                    part = v_str_object_mapping(raw_part, "content part")
+                for part_index, raw_part in enumerate(parts):
+                    param = f"messages[{index}].content[{part_index}]"
+                    if not isinstance(raw_part, dict):
+                        raise _err("content part must be an object", param=param)
+                    part = cast(dict[object, object], raw_part)
                     text = part.get("text")
                     if set(part) != {"type", "text"} or part.get("type") != "text" or not isinstance(text, str):
-                        raise _err("only plain text content parts are supported", code="unsupported_parameter", param="messages")
+                        raise _err("only plain text content parts are supported", code="unsupported_parameter", param=param)
                     text_parts.append(text)
                 raw_content = "".join(text_parts)
         if not isinstance(raw_content, str):
