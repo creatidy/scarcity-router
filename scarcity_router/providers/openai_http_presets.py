@@ -475,6 +475,33 @@ GENERIC_PRESET = ProviderPreset(
     ),
 )
 
+STRATA_COMPACT_MODEL = "qwen4-35b-a3b-custom-qwen4-35b-a3b-compact"
+STRATA_PRESET = ProviderPreset(
+    preset_id="strata-local",
+    display_name="Strata (local Qwen4 Compact)",
+    provider="strata",
+    suggested_entitlement="local_ungated",
+    evidence=EvidenceRef(
+        source="local_runtime",
+        identifier="Strata 0.1.75.2 OpenAI chat endpoint and Qwen4 Compact tool dialect; #281",
+        date="2026-12-06",
+    ),
+    preset_note="Unauthenticated literal-loopback origin; Qwen4 Compact text and client-owned tools only.",
+    policy=TranslationPolicy(
+        preset_id="strata-local",
+        endpoint_path="/v1/chat/completions",
+        max_tokens_field="max_completion_tokens",
+        developer_role="reject",
+        tool_choice_policy="auto_only",
+        response_format_policy="json_object_only",
+        reasoning_policy="reasoning_effort",
+        reasoning_output_policy="reasoning_content",
+        unevidenced_generation_params=frozenset({"parallel_tool_calls"}),
+        requires_credential=False,
+        discovery_path="/v1/models",
+    ),
+)
+
 PRESETS: tuple[ProviderPreset, ...] = (
     OPENAI_API_PRESET,
     DEEPSEEK_PRESET,
@@ -482,6 +509,7 @@ PRESETS: tuple[ProviderPreset, ...] = (
     ZAI_CODING_PLAN_PRESET,
     OLLAMA_PRESET,
     GENERIC_PRESET,
+    STRATA_PRESET,
 )
 
 _PRESET_INDEX: dict[str, ProviderPreset] = {

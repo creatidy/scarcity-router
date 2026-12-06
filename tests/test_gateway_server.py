@@ -271,6 +271,20 @@ class SurfaceTests(ServerHarness):
             body = cast("dict[str, object]", json.loads(response.read()))
             self.assertEqual(as_dict(body["error"])["type"], "invalid_request_error")
 
+    def test_malformed_chat_content_parts_are_400_openai_errors(self) -> None:
+        port = self.make_server()
+        for part in (None, "text", {"type": "text", "text": 123}):
+            with self.subTest(part=part):
+                response = self.post_chat(port, {
+                    "model": "deep-coding",
+                    "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}, part]}],
+                })
+                body = cast(dict[str, object], json.loads(response.read()))
+                self.assertEqual(response.status, 400)
+                error = as_dict(body["error"])
+                self.assertEqual(error["type"], "invalid_request_error")
+                self.assertEqual(error["param"], "messages[0].content[1]")
+
     def test_streaming_round_trip_emits_well_formed_sse(self) -> None:
         port = self.make_server()
         response = self.post_chat(

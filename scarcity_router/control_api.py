@@ -88,7 +88,7 @@ from .control_errors import (
 )
 from .errors import ApplicationInputError, CapacityValidationError, RouteContractValidationError
 from .gateway_adapters import AdapterRegistry
-from .gateway_audit import AuditRecord, BoundedAuditTrail
+from .gateway_audit import AuditRecord, BoundedAuditTrail, ExecutedTarget
 from .gateway_contracts import (
     EXECUTION_SURFACE_VERSION,
     ClientKeyDirectory,
@@ -113,7 +113,7 @@ from .eligibility import ExecutionEligibility
 from .execution_assurance import ExecutionAssurance
 from .execution_sources import PLAN_LANE_VARIANT, SourceRegistry, add_configured_resources
 from .model_inventory import AUTH_UNPROBEABLE_KINDS, ModelInventoryReport, is_source_resource_id
-from .observer_contract import is_route_decision_id, project_route_decision, project_snapshot
+from .observer_contract import is_execution_request_id, is_route_decision_id, project_route_decision, project_snapshot
 from .resource_state import (
     RESOURCE_STATE_SCHEMA_VERSION,
     QuotaFact,
@@ -1511,12 +1511,35 @@ class ControlPlane:
         key = key.strip()
         if scheme.lower() != "bearer" or not key or len(key) > _MAX_KEY_LENGTH:
             raise ControlHTTPError.unauthenticated("invalid observer key")
-        directory = ClientKeyDirectory(self._store.active_client_key_hashes(role="observer"))
+        directory = ClientKeyDirectory(self._store.active_client_key_hashes(
+            role="observer", exclude_execution_only=path != "/observer/v1/execution",
+        ))
         observer_id = directory.authenticate(key)
         if observer_id is None:
             raise ControlHTTPError.unauthenticated("invalid observer key")
         if "?" in handler.path:
             raise ControlHTTPError.invalid_request("observer requests do not accept query parameters")
+        if path == "/observer/v1/execution":
+            if method != "POST":
+                raise ControlHTTPError.method_not_allowed()
+            document = self._require_json_body(handler, limit=256)
+            request_id = document.get("request_id")
+            if set(document) != {"request_id"} or not is_execution_request_id(request_id):
+                raise ControlHTTPError.invalid_request("exact inference response request_id is required")
+            identifier = cast(str, request_id)
+            try:
+                target = ExecutedTarget.from_dict(self._store.get_observer_execution(
+                    observer_id, identifier, now=format_utc(self._clock()),
+                    max_age_seconds=self._config.audit_retention.max_age_seconds,
+                ))
+            except ValueError:
+                raise ControlHTTPError.not_found("completed execution unavailable") from None
+            self._send_json(handler, HTTPStatus.OK, {
+                "schema_version": 1, "request_id": identifier,
+                "executed_target": {"resource_id": target.resource_id, "provider": target.provider,
+                                    "model": target.model, "variant": target.variant},
+            })
+            return
         if path == "/observer/v1/decision":
             if method != "POST":
                 raise ControlHTTPError.method_not_allowed()
@@ -2206,6 +2229,8 @@ class ControlPlane:
                 f"provider {provider.provider_id!r} already exists"
             )
         secret = document.get("secret")
+        if secret is not None and provider.adapter_id == "strata-local":
+            raise ControlHTTPError.invalid_request("strata-local does not accept a provider credential")
         if secret is not None:
             if not isinstance(secret, str) or not secret:
                 raise ControlHTTPError.invalid_request(
@@ -2517,6 +2542,12 @@ class ControlPlane:
             or observed_client not in self._store.active_client_key_hashes()
         ):
             raise ControlHTTPError.invalid_request("route observation requires an active inference client ID and observer role")
+        execution_client = document.get("observe_execution_client_id")
+        if "observe_execution_client_id" in document and (
+            role != "observer" or "observe_route_client_id" in document or not isinstance(execution_client, str)
+            or execution_client not in self._store.active_client_key_hashes()
+        ):
+            raise ControlHTTPError.invalid_request("execution-only observation requires an active inference client ID and no route grant")
         label = document.get("label")
         if not isinstance(label, str) or not label.strip():
             raise ControlHTTPError.invalid_request("label is required")
@@ -2557,6 +2588,7 @@ class ControlPlane:
             created_at=format_utc(self._clock()),
             role=cast(str, role),
             observe_route_client_id=cast(str | None, observed_client),
+            observe_execution_client_id=cast(str | None, execution_client),
         )
         self._rebuild_application()
         return {
@@ -2564,6 +2596,7 @@ class ControlPlane:
             "client_id": client_id,
             "api_key": key,
             **({"observe_route_client_id": observed_client} if role == "observer" else {}),
+            **({"observe_execution_client_id": execution_client} if execution_client is not None else {}),
             "note": (
                 "store this API key now; it is shown once and only its "
                 + "SHA-256 hash is kept"
@@ -2750,6 +2783,8 @@ class ControlPlane:
                 "revoked_at": record.revoked_at,
                 "role": record.role,
                 **({"observe_route_client_id": record.observe_route_client_id} if record.role == "observer" else {}),
+                **({"observe_execution_client_id": record.observe_execution_client_id}
+                   if record.observe_execution_client_id is not None else {}),
                 "authorization": (
                     self._config.client_authorizations[record.client_id].to_dict()
                     if record.role == "inference" and record.client_id in self._config.client_authorizations

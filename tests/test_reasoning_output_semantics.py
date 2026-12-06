@@ -164,6 +164,7 @@ class PolicyVocabularyTests(unittest.TestCase):
             "zai-coding-plan": "reasoning_content",
             "ollama": "none",
             "generic-openai": "none",
+            "strata-local": "reasoning_content",
         }
         for preset_record in PRESETS:
             self.assertEqual(
