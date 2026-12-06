@@ -9,7 +9,8 @@
   and optional review publication. Only explicit `/loop` also authorizes supported
   Forgejo MCP PR merge to develop and issue closure AFTER verified merge/acceptance.
   Re-fetch current PR/develop and match exact independently approved HEAD/base,
-  clean checkout, empty findings and successful required validation before merge.
+  clean checkout, empty blocking findings and successful required validation before
+  merge. Nonbinding suggestions are separate from findings and do not prevent approval.
   No force/auto-merge, direct develop push, main, release or deployment. Unsupported
   merge operation is BLOCKED, never an alternative integration mechanism.
   Standalone `/review-pr` is read-only; `/finish-pr` cannot merge/close issues.

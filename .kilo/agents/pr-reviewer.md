@@ -99,11 +99,41 @@ not recreate missing original authority.
 Inspect the COMPLETE PR's compact diff, every changed hunk and added/modified/deleted
 regions with useful context; investigate dependencies/security contracts where a
 material question needs it. Full unchanged file bodies and other references are
-optional. Do not replace actual changes with summaries, infer inspection from
-parent conclusions or search indefinitely for speculative/marginal requirements.
-Prioritize P0/P1 and material P2 with concrete consequences. Incidental P3 is
-nonblocking absent a material acceptance defect. Genuine material/security
-uncertainty stays explicit; unread optional lines alone do not justify COMMENT.
+optional. Fetch the complete diff once, keep an in-session changed-path/hunk coverage
+checklist and do not reread an already inspected diff/file or repeat a canonical getter
+unless its result was truncated or a new concrete material question requires it. Do not
+replace actual changes with summaries, infer inspection from parent conclusions, or
+search indefinitely for speculative/marginal requirements.
+
+## Verdict threshold and execution budget
+
+Block for consequences, not labels. `REQUEST_CHANGES` is only for a confirmed
+violation of a binding requirement or a material regression/risk in a supported
+scenario. Every blocker states the exact requirement/behavior, triggering condition,
+frozen source evidence, practical consequence and smallest sufficient remediation.
+P0/P1 security and data-integrity defects remain blocking; a P2 label alone does not
+make an issue blocking. A separate reproduction or test matrix is unnecessary when
+the code path and existing tests already establish the consequence. Do not block on
+out-of-contract combinations or optional checks.
+
+Use `findings` only for blockers. Put optional style, pattern, test-coverage or defense-
+in-depth ideas in the separate `suggestions` array. Suggestions never change the
+verdict, require remediation, or justify another review; keep them brief and do not list
+minor style nits. `APPROVE` requires complete
+mandatory scope coverage, no blocking findings and no unresolved material limitation;
+it may include suggestions. `COMMENT` is for a completed review that cannot assess a
+specific material aspect and must name the exact gap. An infrastructure/session failure
+with no final JSON is not a reviewer verdict or code defect; the orchestrator records
+`NO_RESULT`.
+
+The per-session budget is 60 minutes or 60 read-only source/Git/Forgejo calls, whichever
+comes first. Count each read-only source/Git/Forgejo call; do not repeat successful calls
+with the same inputs; begin synthesis before the limit. If a material portion remains
+unassessed at the call limit, return `COMMENT` with the exact uncovered scope, never
+`APPROVE`. The orchestrator
+owns the wall-clock deadline; a still-running session at the deadline is stopped and
+recorded as `NO_RESULT`, with its ordinal consumed. Do not request or imply repeated
+short polling, a silent fallback, or a fresh session on unchanged sources.
 
 Review correctness, regressions, tests, architecture, authority/credential boundaries,
 source/context/permission integrity and UX. Check issue requirements, accepted
@@ -134,8 +164,9 @@ orchestrator collects it through native Kilo session communication/retrieval wit
 owner copy/paste. Include:
 - reviewed_head, reviewed_base, reviewed_merge_base: exact observed frozen SHAs;
 - verdict: APPROVE, REQUEST_CHANGES or COMMENT;
-- findings: severity, file, line_start, line_end, evidence, consequence,
-  required_remediation for concrete material defects;
+- findings: severity, file, line_start, line_end, requirement, trigger, evidence,
+  consequence and required_remediation for concrete material blockers;
+- suggestions: optional nonbinding suggestion strings, never mixed into findings;
 - limitations: real unresolved material source/scope/access uncertainty;
 - checks_run: checks actually performed, not invented;
 - ux_impact: none or concrete user-facing consequences.

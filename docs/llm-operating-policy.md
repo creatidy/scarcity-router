@@ -199,9 +199,50 @@ process/model/session changes never reset them. Every HEAD/base change requires 
 counted review. Missing or ambiguous recovery is BLOCKED. Implementation never
 self-approves or resumes a reviewer. Standalone review is read-only. Standalone
 finish returns `READY_TO_MERGE` only when all ordinary correctness/security gates
-pass, including security-critical work. It never merges. Only an explicit owner `/loop` may proceed through
-canonical Forgejo PR merge into develop, verified integrated acceptance and issue
+pass, including security-critical work. It never merges. Only an explicit owner
+`/loop` may proceed through canonical Forgejo PR merge into develop, verified
+integrated acceptance and issue
 closure, then fresh selection. Review independence does not expand scope.
+
+## Review verdict threshold and bounded execution
+
+Block for consequences, not labels. `REQUEST_CHANGES` is reserved for a confirmed
+violation of a binding requirement or a material regression/risk in a supported
+scenario. Every blocker identifies the exact requirement/behavior, triggering
+condition, frozen-source evidence, practical consequence and smallest sufficient
+remediation. P0/P1 security and data-integrity defects remain blocking; a P2 label
+alone does not make an issue blocking. A separate reproduction or test matrix is
+unnecessary when the code path and existing tests already establish the consequence.
+Do not block on out-of-contract combinations or optional checks.
+
+`findings` contains blocking issues only. Optional style, pattern, test-coverage or
+defense-in-depth ideas use the separate `suggestions` field. Suggestions do not change
+the verdict, require remediation or consume another review. An exact-scope `APPROVE`
+may include suggestions while keeping blocking `findings` and material `limitations`
+empty. The author verifies findings against code and acceptance, groups a shared
+cause and chooses the smallest sufficient fix; suggestions are not applied
+automatically. If the author disagrees with a finding, record the concise
+code/requirement evidence. Never dispatch a second review on the same HEAD/base merely
+to obtain a different verdict; a new review needs a material source or evidence change
+and remaining owner authority.
+
+`COMMENT` is a completed review that names an unresolved material scope/evidence gap;
+optional missing checks and tool failures are not code findings. A native session that
+never returns a valid final JSON is an orchestrator `NO_RESULT`, not `COMMENT` or
+approval, and consumes its reserved ordinal.
+
+Each native reviewer session is bounded to 60 minutes or 60 read-only source/Git/
+Forgejo inspection calls, whichever comes first. The reviewer tracks changed-path/hunk
+coverage and does not repeat a successful read of the same ref/path without a new
+material question or a truncated result. The orchestrator starts one deadline wakeup;
+it collects an earlier terminal result or, at the deadline, checks once and stops a
+still-busy session. Do not chain short busy polls, automatically restart, silently
+substitute or spend another ordinal without a changed diagnosis and remaining
+authority. A scope/time ceiling is not permission to approve an incomplete review.
+If the native session is stopped with no result, preserve the exact unfinished gate as
+`NO_RESULT` and require fresh owner authority before any review beyond the existing
+finite cap. The existing per-delivery 10/default and exact verified owner exceptions
+remain unchanged; the session budget does not increase a review-count cap.
 
 ## UX is a mandatory review dimension (D-053, #121)
 
@@ -215,7 +256,7 @@ whether configuration can be discovered automatically; whether errors tell the
 user what to do; whether security friction is necessary and understandable;
 whether the change adds repeated manual work; and whether the user can
 understand current system state. A material UX regression is
-`CHANGES_REQUESTED` even when the implementation is technically correct. This
+`REQUEST_CHANGES` even when the implementation is technically correct. This
 is deliberately not a bureaucracy: no separate UX review phase or UX checklist
 artifact is required beyond the explicit review-result field.
 
@@ -234,6 +275,8 @@ PR and material threat boundaries, not merely its last correction. P0/P1 defects
 unresolved material security findings and data-integrity risks block merge and are
 never deferred to the final audit. Exact approval, empty findings, honest limitations,
 validation, currentness, source integrity and UX assessment remain mandatory.
+Here `findings` means blocking findings; optional suggestions are separate and do not
+block an otherwise valid APPROVE.
 
 Daybreak is not a PR merge gate. Individual security-sensitive PRs do not wait for
 Daybreak. The authorized `/loop` integrates ordinary-accepted current PRs into
@@ -414,8 +457,9 @@ model failover or hidden script is permitted. Docker isolation is not product de
 adoption. No permission/model-bound gate is weakened. At most three materially different recovery attempts per obstacle and
 120 minutes of technical recovery per delivery (or an existing smaller budget) persist
 alongside all review ordinals. Session/model changes alone never justify retries.
-At the bound, exact current APPROVE may advance; actionable defects yield STOP_REVISE,
-exhausted technical paths/budget or external dependencies without an authorized
+At the bound, exact current APPROVE may advance; actionable blockers yield STOP_REVISE,
+an exhausted reviewer session without a final JSON yields NO_RESULT/BLOCKED, exhausted
+technical paths/budget or external dependencies without an authorized
 workaround yield BLOCKED, and genuine owner decisions stop the entire `/loop` as
 STOP_AND_ASK. Record its five decision fields before asking; never ask artificial
 questions about execution trivia. Material scope/complexity commitments remain owner decisions.
@@ -423,24 +467,27 @@ questions about execution trivia. Material scope/complexity commitments remain o
 ## Review/remediation convergence
 
 General non-delivery findings remain `MERGE_BLOCKER` or `DEFER`, with one
-mechanical remediation and narrow verification. Command delivery instead follows
-the unchanged Model Intelligence verdict contract APPROVE/REQUEST_CHANGES/COMMENT
-and severity-ordered actionable findings. In-scope remediation receives a fresh
-complete PR review within the persistent ceiling. Genuine architecture/scope
+mechanical remediation and narrow verification. Command delivery uses the Router
+verdict contract APPROVE/REQUEST_CHANGES/COMMENT, with blocking findings separate
+from nonblocking suggestions; severity alone never determines materiality. In-scope
+remediation receives a fresh complete PR review within the persistent ceiling. Genuine architecture/scope
 decisions stop rather than widening authority. A moving HEAD/base invalidates
-the result; valid exact approval requires empty findings, required validation,
+the result; valid exact approval requires empty blocking findings, required validation,
 clean checkout and fresh canonical state.
 
 Review effort is subordinate to delivering Scarcity Router. Mandatory inspection
 covers acceptance/applicable owner decisions, the complete byte-verified compact
 Git diff (`--unified=3`) and Git-derived changed-source ranges plus immediate
-context, not unrelated unchanged file bodies. Keep full sources and other contracts
-available as optional actual source references. Reviewers deepen inspection where a
-material dependency/security question requires it; unread optional material alone
-does not justify COMMENT. Prioritize P0/P1 and material P2 with concrete consequences;
-incidental P3 observations are nonblocking absent a material acceptance defect. Do
-not seek speculative requirements or unlimited procedural completeness, and never
-convert genuine material uncertainty into APPROVE.
+context, not unrelated unchanged file bodies. Retrieve the complete diff once and
+maintain an in-session changed-path/hunk checklist. Repeat a read only for a new
+material question or a truncated result; do not re-fetch identical sources to gain
+confidence by repetition. Keep full sources and other contracts available as optional
+actual source references. Reviewers deepen inspection where a material dependency/
+security question requires it; unread optional material alone does not justify COMMENT.
+Block only confirmed requirement violations or material risks with a supported trigger
+and practical consequence. Do not seek speculative requirements or unlimited
+procedural completeness, and never convert genuine material uncertainty or incomplete
+coverage into APPROVE.
 
 Retained deterministic offline auditors security-check all supplied calls, even
 from assistant messages discarded by the pinned Kilo conversion. They are not live

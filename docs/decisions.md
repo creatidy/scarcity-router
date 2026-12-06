@@ -5923,6 +5923,22 @@ neither is a new live check of the current deployment.
   The restricted independent security-critical gate remains additional, not
   replaceable by ordinary review. Offline text contract tests are consistency
   evidence, not proof of live loop execution or dynamic native-agent discovery.
+- **Review-governance amendment (2026-12-02, issue #278):** The owner-directed
+  consequence-based verdict, separate nonblocking-suggestion, finite-session-budget
+  and no-progress rules apply to native whole-PR reviews in this repository. A review
+  session is limited to 60 minutes or 60 read-only source/Git/Forgejo calls, whichever
+  comes first; this does not change review ordinals, security gates or `/loop`-only
+  merge authority. The orchestrator uses one deadline wakeup, stops a still-busy
+  session and records `NO_RESULT` rather than chaining short polls, retrying an
+  unchanged review or inferring approval. The #25 session for #277/PR #277 was stopped
+  with no JSON result; that ordinal and all earlier outcomes remain consumed under
+  the exact #25 authorization, not extended by this amendment. See issue #278 and
+  its linked review-runaway record for implementation scope. A blocker names the
+  binding requirement/behavior, trigger, evidence, practical consequence and minimal
+  fix; severity alone is not dispositive for P2. `findings` contains blockers only;
+  suggestions are separate and do not require remediation or another review. The
+  author verifies and groups findings before the smallest fix; unchanged-source repeat
+  reviews are not used to seek a preferred verdict.
 
 ### D-069A - Canonical owner-authorized finite review exceptions
 
@@ -6570,21 +6586,33 @@ adapter is removed merely to eliminate orchestration. See the actual Git source/
 
 ### U-015 - Claude subscription automation terms and source freshness
 
-- **Status:** Open, bounded offline investigation under #214 (2026-10-24).
-- **Source conflict:** The official Claude-plan Agent SDK support article allows
-  Pro/Max subscription usage and describes shared limits, while the official
-  Claude Code legal/compliance page restricts third-party OAuth use unless
-  expressly permitted. SDK availability is not an exemption or legal ruling.
-  The dated source URLs/package pins are in `poc-evidence.md`; do not silently
-  choose the permissive reading.
-- **Freshness gap:** Statusline quota fields have no original observation time
-  and may be delivered again by timers. Hook/file-read time is not a provider
-  refresh. Auth status/percentages do not prove model applicability, complete-path
-  no-PAYG, cancellation or settlement.
+- **Status:** Open after a bounded public-source refresh under #214 (2026-12-03).
+  The current URLs, source wording and npm metadata snapshot are recorded in
+  `poc-evidence.md#current-official-source-refresh-2026-12-03`; no package was
+  installed or executed.
+- **Source boundary:** The Claude-plan Agent SDK article, displayed as updated
+  2026-10-30, says Agent SDK and `claude -p` use can draw on subscription limits
+  under Claude-plan sign-in; its API-credit update describes a separate API-key/
+  Console path. Current Claude Code legal/compliance guidance
+  prohibits a developer from offering Claude.ai login or routing subscription
+  credentials on users' behalf, while describing a narrower hosted-unmodified-CLI
+  case where each user authenticates and is billed directly. These statements do
+  not establish which Router deployment/auth boundary is permitted. SDK
+  availability is not permission or a legal ruling. The EEA/Swiss individual
+  consumer terms have an additional scope-specific restriction on credential
+  sharing and automated use; they are not generalized to other audiences or
+  jurisdictions.
+- **Freshness gap:** Current status-line docs say rate-limit data appears only
+  after a first API response and can be replayed by event/timer script runs. They
+  still provide no original quota-observation timestamp. CLI auth-method output,
+  credential precedence and configuration alone do not prove model applicability,
+  complete-path no-PAYG or actual billing/settlement.
 - **Containment:** Only a pure, unregistered partial parser with synthetic tests;
   no acquisition, OAuth extraction, subscription execution, new tool/workspace
   permission, provider/public-enum activation or claimed healthy quota. Accepted
-  D-078 and the manual security-review gate are unchanged.
+  D-078 conversational independence and D-081's ordinary independent review,
+  including applicable security assessment, remain in force. No per-PR manual
+  Daybreak gate applies; the final project audit is a production-release gate only.
 - **Evidence needed:** Clarify the exact official permission scope and validate
   an allowed read-only source with original observation/freshness, auth/plan/reset/
   model and whole-call tool/billing/limits/cancellation evidence. Until then those
