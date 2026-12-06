@@ -23,7 +23,7 @@ Strictness rules (frozen here):
   same way;
 - ``max_tokens`` and ``max_completion_tokens`` are mutually exclusive
   (both is an error), matching the upstream convention;
-- content parts (multimodal arrays) are rejected in v1: text content
+- multimodal content is rejected in v1: text content
   only;
 - this module remains Chat Completions only. The separately versioned D-080
   Responses codec validates its bounded subset before using this shared
@@ -488,11 +488,20 @@ def _parse_message(item: object, index: int) -> AdapterMessage:
     content: str | None = None
     if raw_content is not None:
         if isinstance(raw_content, list):
-            raise _err(
-                "content parts are not part of execution surface v1",
-                code="unsupported_parameter",
-                param="messages",
-            )
+            parts = cast(list[object], raw_content)
+            if not parts and role == "assistant":
+                raw_content = ""
+            elif not parts:
+                raise _err("empty content parts are unsupported", code="unsupported_parameter", param="messages")
+            else:
+                text_parts: list[str] = []
+                for raw_part in parts:
+                    part = v_str_object_mapping(raw_part, "content part")
+                    text = part.get("text")
+                    if set(part) != {"type", "text"} or part.get("type") != "text" or not isinstance(text, str):
+                        raise _err("only plain text content parts are supported", code="unsupported_parameter", param="messages")
+                    text_parts.append(text)
+                raw_content = "".join(text_parts)
         if not isinstance(raw_content, str):
             raise _err(f"messages[{index}].content must be a string", param="messages")
         content = raw_content

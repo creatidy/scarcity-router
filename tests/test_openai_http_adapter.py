@@ -27,6 +27,7 @@ from scarcity_router.gateway_adapters import (
     CHUNK_TEXT_DELTA,
     CHUNK_TOOL_CALL,
     CHUNK_USAGE,
+    AdapterMessage,
     AdapterPermanentError,
     AdapterRegistry,
     AdapterResult,
@@ -51,6 +52,8 @@ from scarcity_router.providers.openai_http_presets import (
     GENERIC_PRESET,
     OLLAMA_PRESET,
     PRESETS,
+    STRATA_COMPACT_MODEL,
+    STRATA_PRESET,
     preset_by_id,
 )
 from scarcity_router.providers.openai_http_evidence import (
@@ -365,6 +368,33 @@ class StreamingTest(AdapterTestCase):
         with self.assertRaises(AdapterPermanentError) as caught:
             _ = adapter.execute(make_call(stream=True), make_context())
         self.assertIn("finish reason", str(caught.exception))
+
+    def test_strata_tool_call_and_client_result_round_trip(self) -> None:
+        tool: dict[str, object] = {
+            "type": "function", "function": {"name": "read_marker", "parameters": {"type": "object"}},
+        }
+        initial = make_call(provider="strata", model=STRATA_COMPACT_MODEL, tools=(tool,), stream=True)
+        adapter = make_adapter(make_binding(self.server, STRATA_PRESET, with_credential=False,
+                                            wire_model=STRATA_COMPACT_MODEL))
+        self.server.enqueue_stream([
+            {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call-marker",
+                "type": "function", "function": {"name": "read_marker", "arguments": "{}"}}]}}]},
+            completion_frame(finish_reason="tool_calls"), completion_frame(usage=USAGE),
+        ])
+        first = adapter.execute(initial, make_context())
+        self.assertEqual("tool_calls", first.finish_reason)
+        assert first.message is not None
+        self.assertEqual("call-marker", first.message.tool_calls[0].id)
+        self.server.enqueue_stream([completion_frame(text="synthetic marker"), completion_frame(finish_reason="stop")])
+        follow_up = replace(initial, messages=initial.messages + (first.message, AdapterMessage(
+            role="tool", tool_call_id="call-marker", content="synthetic marker",
+        )))
+        completed = adapter.execute(follow_up, make_context())
+        assert completed.message is not None
+        self.assertEqual("synthetic marker", completed.message.content)
+        wire = cast(dict[str, object], self.server.last_request.json)
+        messages = cast(list[dict[str, object]], wire["messages"])
+        self.assertEqual({"role": "tool", "tool_call_id": "call-marker", "content": "synthetic marker"}, messages[-1])
 
 
 class TranslationPolicyEnforcementTest(AdapterTestCase):
@@ -830,14 +860,18 @@ class OllamaDirectTest(AdapterTestCase):
 
 
 class ProbeHealthReachabilityTest(AdapterTestCase):
-    """probe_health for presets without a native health endpoint.
+    """Quota-free readiness evidence for model discovery and chat reachability."""
 
-    The availability-observation path (release-readiness fix): presets
-    without an evidenced health endpoint are probed with a GET on their
-    DOCUMENTED chat endpoint path — no undocumented provider endpoint is
-    invented, no inference quota is consumed, and any well-formed HTTP
-    answer is an honest reachability observation.
-    """
+    def test_strata_models_readiness_requires_exact_model(self) -> None:
+        adapter = make_adapter(make_binding(self.server, STRATA_PRESET, with_credential=False,
+                                            wire_model=STRATA_COMPACT_MODEL))
+        self.server.enqueue_json(document={"data": [{"id": "strata-balanced"}]})
+        self.assertEqual("schema_drift", adapter.probe_health("openai-http").status)
+        self.server.enqueue_json(document={"data": [{"id": STRATA_COMPACT_MODEL}]})
+        self.assertEqual("ok", adapter.probe_health("openai-http").status)
+        request = self.server.last_request
+        self.assertEqual(("GET", "/v1/models"), (request.method, request.path))
+        self.assertNotIn("authorization", request.headers)
 
     def _probe(self, *, resource_id: str = "openai-http") -> HealthProbeResult:
         binding = make_binding(
@@ -963,6 +997,7 @@ class WorkerBridgedSeamTest(unittest.TestCase):
                 "zai-coding-plan",
                 "ollama",
                 "generic-openai",
+                "strata-local",
             },
         )
 
@@ -1136,9 +1171,11 @@ class EvidenceMatrixTest(unittest.TestCase):
     def test_default_cells_pass_matrix_construction(self) -> None:
         for preset_obj in PRESETS:
             cells = default_cells_for(
-                preset_obj, provider=preset_obj.provider, model="m1"
+                preset_obj, provider=preset_obj.provider,
+                model=STRATA_COMPACT_MODEL if preset_obj == STRATA_PRESET else "m1",
             )
             self.assertTrue(cells)
+        self.assertEqual((), default_cells_for(STRATA_PRESET, provider="strata", model="balanced"))
 
 
 if __name__ == "__main__":

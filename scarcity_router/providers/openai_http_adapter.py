@@ -106,7 +106,7 @@ from .openai_http_core import (
     provider_error_note,
     safe_diagnostic_token,
 )
-from .openai_http_presets import OLLAMA_PRESET, ProviderPreset
+from .openai_http_presets import OLLAMA_PRESET, STRATA_COMPACT_MODEL, STRATA_PRESET, ProviderPreset
 
 #: Router-loop protection marker (D-044, docs/execution-surface.md): the
 #: same header the gateway server refuses on ingress. Outbound adapter
@@ -190,6 +190,11 @@ class ResourceBinding:
                 + f"{self.preset.preset_id!r} requires a credential bound to "
                 + f"{self.origin.origin}"
             )
+        if self.preset == STRATA_PRESET and (
+            self.origin.hostname not in {"127.0.0.1", "::1"} or self.credential is not None
+            or self.wire_model != STRATA_COMPACT_MODEL
+        ):
+            raise ValueError("Strata Compact requires a literal loopback origin, exact wire model and no provider credential")
         if self.wire_model is not None:
             _ = v_text(self.wire_model, "resource_binding.wire_model", max_len=512)
 
@@ -393,7 +398,8 @@ class OpenAICompatibleHttpAdapter:
                 status="schema_drift", models=(), note="discovery body is not JSON"
             )
         document = cast("Mapping[str, object]", parsed_document)
-        raw_models = document.get("models")
+        strata = binding.preset == STRATA_PRESET
+        raw_models = document.get("data" if strata else "models")
         if not isinstance(raw_models, list):
             return DiscoveryResult(
                 status="schema_drift",
@@ -409,7 +415,7 @@ class OpenAICompatibleHttpAdapter:
                     note="discovery models array carries a non-object entry",
                 )
             entry = cast("Mapping[str, object]", raw_entry)
-            name = entry.get("name")
+            name = entry.get("id" if strata else "name")
             if name.__class__ is not str or not name:
                 return DiscoveryResult(
                     status="schema_drift",
@@ -433,6 +439,14 @@ class OpenAICompatibleHttpAdapter:
                 status="refused",
                 note=f"no binding configured for resource '{resource_id}'",
             )
+        if binding.preset == STRATA_PRESET:
+            discovery = self.discover_models(resource_id)
+            if discovery.status == "ok":
+                if binding.wire_model in discovery.models:
+                    return HealthProbeResult(status="ok", note="Strata lists the exact configured model")
+                return HealthProbeResult(status="schema_drift", note="Strata does not list the configured Compact model")
+            status = "refused" if discovery.status == "unsupported_preset" else discovery.status
+            return HealthProbeResult(status=status, note=discovery.note)
         path = binding.preset.policy.health_path
         if path is None:
             return self._probe_reachability(binding)

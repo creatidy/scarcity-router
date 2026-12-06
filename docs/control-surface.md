@@ -216,6 +216,32 @@ missing, evicted, ambiguous, or out-of-scope ID returns the same `404`. Invalid
 or revoked observer credentials return `401`. Snapshot/replay and the separate
 originating-client MI verification endpoint are unchanged.
 
+#### Confirm one completed inference
+
+Issue a new observer key with `POST /control/clients` and
+`{"label":"Execution diagnostics","role":"observer","observe_execution_client_id":"<inference-client-id>"}`.
+Only an active inference client can be named. Existing observer keys, including
+decision-only grants, do not gain execution access. Store migration 9 adds the
+explicit grant and an index on the existing bounded audit trail.
+
+Console sends `POST /observer/v1/execution` with its observer bearer and
+`{"request_id":"<inference response id>"}` (256-byte maximum). The calling
+integration forwards the `chatcmpl-…` ID from the Chat Completions response or
+SSE chunks, or `resp-…` from the Responses output or completed event. No route
+decision ID, database access, or administrator credential is needed. A CLI
+that does not surface the wire ID needs client-side capture or an integration
+that can read the response; the observer cannot discover a request by guessing
+its timestamp, model or most recent execution.
+
+The response contains only `schema_version: 1`, `request_id`, and
+`executed_target: {resource_id, provider, model, variant}`. It reports the
+historical Router dispatch of a completed request, not the current binding
+or an independent attestation of model weights. Missing, ambiguous, expired,
+incomplete and out-of-scope requests return `404`; invalid observer credentials
+return `401`. Revoking either key prevents new reads. The lookup inherits audit
+retention (including its age check at read time) and never routes, calls a
+provider, or returns prompts, outputs, usage or the private audit record.
+
 ## Opt-In Strict Non-Paid Client Grants
 
 The administrator explicitly creates a client with

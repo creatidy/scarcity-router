@@ -30,7 +30,7 @@ from .gateway_adapters import AdapterRegistry
 from .providers.http_origin import ProviderCredential, ProviderOrigin
 from .providers.openai_http_adapter import OpenAICompatibleHttpAdapter, ResourceBinding
 from .providers.openai_http_evidence import default_cells_for
-from .providers.openai_http_presets import preset_by_id
+from .providers.openai_http_presets import STRATA_COMPACT_MODEL, STRATA_PRESET, preset_by_id
 from .routing_core import CompatibilityCell
 from .server_config import ProviderEndpointConfig, ServerConfiguration
 from .worker_bridged_adapter import WorkerBridgedAdapter
@@ -46,6 +46,7 @@ SUPPORTED_ENDPOINT_ADAPTER_IDS: tuple[str, ...] = (
     "zai-coding-plan",
     "ollama",
     "generic-openai",
+    STRATA_PRESET.preset_id,
 )
 
 ProviderSecretReader = Callable[[str], "str | None"]
@@ -153,6 +154,14 @@ def validate_execution_configuration(
             )
     for resource in configuration.resources:
         resource_id = resource.registration.identity.resource_id
+        identity = resource.registration.identity
+        endpoint = configuration.provider_by_id(resource.endpoint_id) if resource.endpoint_id is not None else None
+        if endpoint is not None and endpoint.adapter_id == STRATA_PRESET.preset_id and (
+            identity.channel != "server_direct_http"
+            or (identity.provider, identity.model, identity.entitlement)
+            != (STRATA_PRESET.provider, STRATA_COMPACT_MODEL, "local_ungated")
+        ):
+            raise CompositionError("strata-local requires the exact Strata Compact model as a server-direct local resource")
         if resource.worker_id is not None and not worker_id_exists(resource.worker_id):
             raise CompositionError(
                 f"resource {resource_id!r} references worker "
@@ -170,12 +179,14 @@ def _validate_provider_endpoint(provider: ProviderEndpointConfig) -> None:
             + "preset; use one of: " + ", ".join(SUPPORTED_ENDPOINT_ADAPTER_IDS)
         )
     try:
-        _ = ProviderOrigin.parse(provider.base_url)
+        origin = ProviderOrigin.parse(provider.base_url)
     except ValueError as exc:
         raise CompositionError(
             f"provider {provider.provider_id!r} base_url is not a usable "
             + f"origin: {exc}"
         ) from None
+    if provider.adapter_id == STRATA_PRESET.preset_id and origin.hostname not in {"127.0.0.1", "::1"}:
+        raise CompositionError("strata-local requires a literal loopback origin (127.0.0.1 or ::1)")
 
 
 def build_resource_bindings(
@@ -209,7 +220,7 @@ def build_resource_bindings(
         if preset is None:  # pragma: no cover - validated at save time
             continue
         origin = ProviderOrigin.parse(provider.base_url)
-        secret = provider_secret_reader(provider.provider_id)
+        secret = None if preset == STRATA_PRESET else provider_secret_reader(provider.provider_id)
         if secret is None and preset.policy.requires_credential:
             # Fail closed honestly: no credential, no binding.
             continue
@@ -219,6 +230,7 @@ def build_resource_bindings(
             preset=preset,
             origin=origin,
             credential=credential,
+            wire_model=STRATA_COMPACT_MODEL if preset == STRATA_PRESET else None,
         )
     return bindings
 

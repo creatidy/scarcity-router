@@ -63,7 +63,7 @@ from typing import Callable, cast
 
 from .gateway_validation import v_safe_id, v_str
 
-STORE_SCHEMA_VERSION = 8
+STORE_SCHEMA_VERSION = 9
 
 STORE_FILE_NAME = "server-state.sqlite3"
 DATA_DIR_NAME = "scarcity-router"
@@ -260,6 +260,14 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             "INSERT INTO observer_resource_epoch(id, generation) VALUES (1, 0)",
         ),
     ),
+    (
+        9,
+        (
+            "ALTER TABLE client_keys ADD COLUMN observe_execution_client_id TEXT REFERENCES client_keys(client_id)",
+            "CREATE INDEX audit_client_request ON audit_records(json_extract(payload, '$.client_id'), "
+            + "json_extract(payload, '$.request_id')) WHERE json_valid(payload)",
+        ),
+    ),
 )
 
 _AUDIT_HARD_CAP = 100_000
@@ -328,6 +336,7 @@ class ClientKeyRecord:
     revoked_at: str | None
     role: str = "inference"
     observe_route_client_id: str | None = None
+    observe_execution_client_id: str | None = None
 
 
 def default_server_data_dir(env: Mapping[str, str] | None = None) -> Path:
@@ -1658,7 +1667,7 @@ class ServerStore:
     def list_client_keys(self) -> tuple[ClientKeyRecord, ...]:
         with self._lock:
             rows = _fetch_rows(self._connection,
-                "SELECT client_id, key_hash, label, created_at, revoked_at, role, observe_route_client_id "
+                "SELECT client_id, key_hash, label, created_at, revoked_at, role, observe_route_client_id, observe_execution_client_id "
                 + "FROM client_keys ORDER BY client_id"
             )
         return tuple(
@@ -1674,6 +1683,7 @@ class ServerStore:
                 ),
                 role=cast(str, row["role"]),
                 observe_route_client_id=cast("str | None", row["observe_route_client_id"]),
+                observe_execution_client_id=cast("str | None", row["observe_execution_client_id"]),
             )
             for row in rows
         )
@@ -1681,19 +1691,21 @@ class ServerStore:
     def add_client_key(
         self, *, client_id: str, key_hash: str, label: str, created_at: str,
         role: str = "inference", observe_route_client_id: str | None = None,
+        observe_execution_client_id: str | None = None,
     ) -> None:
         _ = v_safe_id(client_id, "store.client_id")
         _ = v_str(label, "store.client_label")
         if role not in ("inference", "observer"):
             raise ServerStoreError("invalid client key role")
-        if observe_route_client_id is not None and role != "observer":
-            raise ServerStoreError("invalid route observer grant")
+        if (observe_route_client_id is not None or observe_execution_client_id is not None) and role != "observer":
+            raise ServerStoreError("invalid observer grant")
         with self._lock:
             try:
                 _ = self._connection.execute(
                     "INSERT INTO client_keys (client_id, key_hash, label, "
-                    + "created_at, revoked_at, role, observe_route_client_id) VALUES (?, ?, ?, ?, NULL, ?, ?)",
-                    (client_id, key_hash, label, created_at, role, observe_route_client_id),
+                    + "created_at, revoked_at, role, observe_route_client_id, observe_execution_client_id) "
+                    + "VALUES (?, ?, ?, ?, NULL, ?, ?, ?)",
+                    (client_id, key_hash, label, created_at, role, observe_route_client_id, observe_execution_client_id),
                 )
             except sqlite3.IntegrityError as exc:
                 raise ServerStoreError(
@@ -2108,6 +2120,29 @@ class ServerStore:
             return int(cursor.rowcount) > 0
 
     # ── Bounded audit trail (D-043 metadata only) ─────────────────────────
+
+    def get_observer_execution(
+        self, observer_id: str, request_id: str, *, now: str, max_age_seconds: int,
+    ) -> object:
+        """Find one completed execution under the current explicit grant, never a raw audit record."""
+        cutoff = _utc_now_minus(now, max_age_seconds)
+        if cutoff is None:
+            return None
+        with self._lock:
+            rows = _fetch_rows(self._connection,
+                "SELECT json_extract(audit.payload, '$.executed_target') AS target, "
+                + "json_extract(audit.payload, '$.result_status') AS status FROM client_keys AS observer "
+                + "JOIN client_keys AS source ON source.client_id = observer.observe_execution_client_id "
+                + "JOIN audit_records AS audit INDEXED BY audit_client_request ON json_valid(audit.payload) "
+                + "AND json_extract(audit.payload, '$.client_id') = source.client_id "
+                + "AND json_extract(audit.payload, '$.request_id') = ? "
+                + "WHERE observer.client_id = ? AND observer.role = 'observer' AND observer.revoked_at IS NULL "
+                + "AND source.role = 'inference' AND source.revoked_at IS NULL AND audit.recorded_at > ? LIMIT 2",
+                (request_id, observer_id, cutoff),
+            )
+        if len(rows) != 1 or rows[0]["status"] != "completed" or not isinstance(rows[0]["target"], str):
+            return None
+        return cast(object, json.loads(cast(str, rows[0]["target"])))
 
     def append_audit_record(
         self,

@@ -728,9 +728,10 @@ silently ignores semantics it does not implement. Additional frozen
 strictness:
 
 - `messages` roles: `system`, `developer`, `user`, `assistant`, `tool`.
-  Non-assistant messages require string `content`; `tool` messages
+  Non-assistant messages require textual `content`; `tool` messages
   require `tool_call_id`; only `assistant` messages may carry
-  `tool_calls`. Multimodal content parts are rejected in v1 (text only).
+  `tool_calls`. Arrays of plain `type: text` content parts are joined in order
+  without adding separators. Other modalities and part fields are rejected.
 - `n` is not accepted (per-choice fan-out is a later explicit sub-scope);
   `logprobs`, `top_logprobs`, `logit_bias`, `service_tier` and other
   unimplemented parameters are rejected the same way.

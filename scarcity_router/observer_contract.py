@@ -35,6 +35,10 @@ def is_route_decision_id(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"rd-[0-9a-f]{32}", value) is not None
 
 
+def is_execution_request_id(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"(?:chatcmpl|resp)-[0-9a-f]{32}", value) is not None
+
+
 def project_route_decision(route: object, *, gate_exclusions: tuple[tuple[str, ModelIdentity], ...] = (),
                            candidate_identities: frozenset[ModelIdentity] | None = None,
                            selector_refusals: tuple[tuple[str, ModelIdentity, str, str], ...] = (),

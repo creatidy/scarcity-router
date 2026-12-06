@@ -37,6 +37,8 @@ from .openai_http_presets import (
     OPENAI_API_PRESET,
     OPENROUTER_PRESET,
     ProviderPreset,
+    STRATA_COMPACT_MODEL,
+    STRATA_PRESET,
     ZAI_CODING_PLAN_PRESET,
 )
 
@@ -234,6 +236,14 @@ PRESET_CELL_VALUES: Mapping[str, Mapping[str, tuple[str, str]]] = {
         ),
         "cancellation": ("PARTIAL", _COMMON_CANCELLATION_NOTE),
     },
+    STRATA_PRESET.preset_id: {
+        "roles_history": ("PASS", "OpenAI chat system/user/assistant/tool history"),
+        "streaming": ("PASS", "OpenAI chat SSE with separate usage frame"),
+        "tool_calls": ("PASS", "Qwen4 Compact chat function calls in auto mode"),
+        "tool_results": ("PASS", "Chat tool result replay by tool_call_id"),
+        **{feature: ("UNKNOWN", "not qualified for this pilot") for feature in COMPAT_FEATURES
+           if feature not in {"roles_history", "streaming", "tool_calls", "tool_results"}},
+    },
     GENERIC_PRESET.preset_id: {
         feature: (
             "UNKNOWN",
@@ -269,6 +279,8 @@ def default_cells_for(
     any feature the preset table does not evidence simply stays absent
     from the matrix, which the routing core treats as fail-closed too.
     """
+    if preset == STRATA_PRESET and (provider, model) != (preset.provider, STRATA_COMPACT_MODEL):
+        return ()
     table = PRESET_CELL_VALUES.get(preset.preset_id)
     if table is None:
         raise ValueError(

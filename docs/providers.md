@@ -334,7 +334,8 @@ Implemented as ONE generic adapter (`scarcity_router/providers/openai_http_adapt
 serving the `server_direct_http` channel through evidence-based presets
 (`scarcity_router/providers/openai_http_presets.py`): OpenAI API,
 DeepSeek, OpenRouter, Z.ai Coding Plan, Ollama (network-reachable) and a
-generic administrator-configured OpenAI-compatible endpoint. There are no
+generic administrator-configured OpenAI-compatible endpoint, plus the narrow
+Strata Compact preset below. There are no
 per-provider gateways: provider differences live only in the typed
 translation policies of each preset, and every unevidenced request feature
 is explicitly refused (never silently dropped or forwarded on a guess).
@@ -400,6 +401,35 @@ is explicitly refused (never silently dropped or forwarded on a guess).
   additive client-facing field; a known reasoning shape a preset does not
   evidence fails the execution closed instead of being silently
   discarded.
+
+#### Strata Compact on Linux/WSL2 (#281)
+
+Use a separate native Router instance in the same Linux network namespace as
+the existing Strata loopback listener. A bridged Compose container's loopback
+is not that listener. Do not publish Strata, reconfigure the existing stack,
+or disable TLS verification. The local Strata hop sends no credential and
+accepts only a literal loopback origin. Use verified TLS for the authenticated
+Kilo-to-Router hop; trust an explicit test certificate in the isolated client.
+
+Register `adapter_id: strata-local`, `provider: strata`,
+`channel: server_direct_http`, `entitlement: local_ungated` and the exact model
+`qwen4-35b-a3b-custom-qwen4-35b-a3b-compact`. The quota-free connection test
+requires that model ID in `GET /v1/models`. Balanced and other Strata models
+are not covered by this preset. Create a dedicated inference key with
+`allowed_providers: ["strata"]`, `allowed_channels: ["server_direct_http"]`,
+`allowed_entitlements: ["local_ungated"]` and `inference_only: true`. Keep the
+exact Compact binding as the only resource in the isolated instance. Do not
+configure a direct Strata provider, alternate model, or paid provider in Kilo.
+
+In an isolated Kilo profile, configure one `@ai-sdk/openai-compatible`
+provider with the Router `/v1` base URL and the dedicated Router key, and one
+tool-capable model whose ID is the full `sr-pin:<resource_id>/strata/<model>/unconfigured`
+reference. Use a disposable workspace and allow only the harmless client tool
+needed for the smoke check. Router forwards calls and results; it never runs the
+tool. To verify the executed target, use the separate scoped observer grant in
+[the control surface](control-surface.md#confirm-one-completed-inference).
+After the pilot, stop only its native processes and remove its temporary
+store, keys, certificate and client profile.
 
 ### M06 status: Codex execution adapter (issue #91 Stage 2, 2026-09-20)
 

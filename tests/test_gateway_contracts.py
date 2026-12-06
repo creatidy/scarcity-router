@@ -488,7 +488,7 @@ class ChatCompletionParserTests(unittest.TestCase):
                 {
                     "model": "m",
                     "messages": [
-                        {"role": "user", "content": [{"type": "text", "text": "x"}]}
+                        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.invalid/x"}}]}
                     ],
                 },
                 "messages",
@@ -514,6 +514,17 @@ class ChatCompletionParserTests(unittest.TestCase):
             {"model": "m", "messages": [{"role": "user", "content": "a" * 40}]}
         )
         self.assertEqual(estimate_input_tokens(parsed.messages, ()), 10)  # ceil(40/4)
+
+    def test_text_parts_are_equivalent_to_string_content(self) -> None:
+        plain = parse_chat_request({"model": "m", "messages": [_USER_ONLY]})
+        wrapped = parse_chat_request({"model": "m", "messages": [
+            {"role": "user", "content": [{"type": "text", "text": _USER_ONLY["content"]}]},
+        ]})
+        self.assertEqual(plain, wrapped)
+        multipart = parse_chat_request({"model": "m", "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]},
+        ]})
+        self.assertEqual("ab", multipart.messages[0].content)
 
 
 class AliasSafetyTests(unittest.TestCase):

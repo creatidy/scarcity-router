@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import cast, override
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scarcity_router.control_api import ControlPlane, ProducerEvent, ProducerEventSnapshot, ProducerReplay
 from scarcity_router.errors import CapacityValidationError
@@ -21,6 +21,7 @@ from scarcity_router.gateway_contracts import hash_client_key
 from scarcity_router.capacity import CapacityWindow
 from scarcity_router.model_inventory import DiscoveredModel, ModelInventoryReport, SourceInventory
 from scarcity_router.observer_contract import project_route_decision, project_snapshot
+from scarcity_router.providers.openai_http_presets import STRATA_COMPACT_MODEL
 from scarcity_router.resource_state import QuotaFact, ResourceHealth, ResourceIdentity, ResourceRegistration, ResourceStateSnapshot, WorkerStateReport
 from scarcity_router.routing_core import ClientAuthorization, RouteDecision
 from scarcity_router.selector import canonical_instant
@@ -28,7 +29,8 @@ from scarcity_router.selection_types import ModelIdentity
 from scarcity_router.server_config import ResourceConfig, ServerConfiguration, SourceConfig, SourceContextEvidence
 from scarcity_router.server_store import MIGRATIONS, STORE_FILE_NAME, ServerStore, ServerStoreError
 from scarcity_router.worker_identity_store import WorkerIdentityError
-from tests.server_fixtures import ServerHarness, T_NOW
+from tests.openai_http_fixtures import ScriptedProviderServer
+from tests.server_fixtures import ServerHarness, T_NOW, resource_document
 
 
 class ObserverAccessTests(ServerHarness):
@@ -47,6 +49,77 @@ class ObserverAccessTests(ServerHarness):
     def observer(self, method: str, path: str, payload: object | None = None) -> tuple[int, object]:
         status, body, _ = self.exchange(method, path, payload, headers={"Authorization": f"Bearer {self.observer_key}"}, with_session=False)
         return status, body
+
+    def test_strata_stream_observer_uses_exact_completed_response_id(self) -> None:
+        provider = ScriptedProviderServer()
+        provider.start()
+        self.addCleanup(provider.stop)
+        resource_id = "strata-compact"
+        identity = ResourceIdentity(resource_id=resource_id, channel="server_direct_http",
+                                   provider="strata", model=STRATA_COMPACT_MODEL, entitlement="local_ungated")
+        endpoint = {"provider_id": "strata", "adapter_id": "strata-local", "base_url": provider.origin}
+        self.assertEqual(400, self.admin_post("/control/providers", {
+            **endpoint, "base_url": "https://example.invalid",
+        })[0])
+        self.assertEqual(200, self.admin_post("/control/providers", endpoint)[0])
+        resource = resource_document(resource_id, provider="strata", model=STRATA_COMPACT_MODEL,
+                                     entitlement="local_ungated", endpoint_id="strata")
+        registration = cast(dict[str, object], resource["registration"])
+        registration["capabilities"] = {"context_limit_tokens": 8192}
+        self.assertEqual(200, self.admin_post("/control/resources", resource)[0])
+        self.plane.apply_resource_observation(ResourceStateSnapshot(
+            schema_version=1, identity=identity, observed_at=T_NOW, health=ResourceHealth(status="ok"),
+        ))
+
+        scoped = self.plane.service_issue_client_key({
+            "label": "execution observer", "role": "observer", "observe_execution_client_id": self.client_id,
+        })
+        route_only = self.plane.service_issue_client_key({
+            "label": "decision observer", "role": "observer", "observe_route_client_id": self.client_id,
+        })
+        other_client = self.plane.service_issue_client_key({"label": "unrelated inference client"})
+        unrelated = self.plane.service_issue_client_key({
+            "label": "other client's observer", "role": "observer", "observe_execution_client_id": other_client["client_id"],
+        })
+        provider.enqueue_stream([
+            {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "fixture reply"}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        ])
+        # The control-plane fixture issues deadlines relative to T_NOW.
+        with patch("scarcity_router.providers.openai_http_adapter.datetime", wraps=datetime) as clock:
+            cast(Mock, clock.now).return_value = datetime.fromisoformat(T_NOW)
+            status, response, _ = self.exchange("POST", "/v1/chat/completions", {
+                "model": f"sr-pin:{resource_id}/strata/{STRATA_COMPACT_MODEL}/unconfigured", "stream": True,
+                "messages": [{"role": "user", "content": "synthetic private input"}],
+            }, headers={"Authorization": f"Bearer {self.client_key}"}, with_session=False)
+        self.assertEqual(200, status, response)
+        assert isinstance(response, str)
+        self.assertIn("fixture reply", response)
+        self.assertIn("data: [DONE]", response)
+        request = provider.last_request
+        self.assertEqual("/v1/chat/completions", request.path)
+        self.assertNotIn("authorization", {name.lower() for name in request.headers})
+        self.assertEqual(STRATA_COMPACT_MODEL, cast(dict[str, object], request.json)["model"])
+        first_frame = next(line[6:] for line in response.splitlines() if line.startswith("data: {"))
+        request_id = cast(dict[str, object], json.loads(first_frame))["id"]
+
+        def lookup(key: object, identifier: object = request_id) -> tuple[int, object]:
+            http_status, body, _ = self.exchange("POST", "/observer/v1/execution", {"request_id": identifier},
+                headers={"Authorization": f"Bearer {key}"}, with_session=False)
+            return http_status, body
+
+        self.assertEqual((200, {"schema_version": 1, "request_id": request_id, "executed_target": {
+            "resource_id": resource_id, "provider": "strata", "model": STRATA_COMPACT_MODEL, "variant": "unconfigured",
+        }}), lookup(scoped["api_key"]))
+        self.assertEqual(404, lookup(scoped["api_key"], "chatcmpl-" + "0" * 32)[0])
+        self.assertEqual(400, lookup(scoped["api_key"], "rd-" + "0" * 32)[0])
+        self.assertEqual(401, lookup(self.client_key)[0])
+        for key in (self.observer_key, route_only["api_key"], unrelated["api_key"]):
+            self.assertEqual(404, lookup(key)[0])
+        self.plane.service_revoke_client_key(self.client_id)
+        self.assertEqual(404, lookup(scoped["api_key"])[0])
+        self.plane.service_revoke_client_key(cast(str, scoped["client_id"]))
+        self.assertEqual(401, lookup(scoped["api_key"])[0])
 
     def retain_selected_source_decision(
         self, resource_id: str, identity: ModelIdentity, decision_suffix: str,
