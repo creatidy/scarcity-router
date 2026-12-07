@@ -22,14 +22,17 @@ management; it does not self-review or invoke hidden inference.
    original owner scope; unintegrated D-069A has no authority. Reentry does not reset history. Agent-authored
    comments are transcriptions, not original owner authority. Missing original
    authority is not repaired by a local hash or an agent-written receipt.
-3. Understand/reproduce genuine accepted-scope findings, apply the smallest fix
-   and meaningful deterministic tests. Follow bounded secret-safe recovery; ask
+3. Before deciding how to respond to any outstanding current non-APPROVE review,
+   including on reentry, apply the Architecture Assessment gate below. Only then
+   understand/reproduce genuine accepted-scope findings, apply the smallest fix and
+   meaningful deterministic tests. Follow bounded secret-safe recovery; ask
    only genuine owner-controlled decisions. Run focused checks and working/staged
    whitespace checks under `.kilo/rules/validation.md`. Commit explicit files
    under the owner identity, push the same PR normally and require full CI evidence
    for the exact source/merge tree; use a local full run for diagnosis or missing
    CI proof. Inspect the complete intended/base delta.
-4. If independent review is pending, prepare concise instructions directly: exact
+4. If independent review is pending and no current non-APPROVE assessment is
+   outstanding, prepare concise instructions directly: exact
    Issue/PR acceptance and legitimate owner-decision references, frozen HEAD/base/
    merge-base, complete canonical compact Git diff and changed regions with useful
    context, validation and exact pending gate. Supply changed paths once; do not
@@ -70,10 +73,11 @@ management; it does not self-review or invoke hidden inference.
    separate and do not block APPROVE or require another review. Exit0, labels,
    self-report or tests alone are not approval. Any HEAD/base change invalidates
    approval; do not edit source during an active review.
-8. Validate each reviewer finding against binding acceptance and frozen code before
-   changing source. Group findings by common cause, fix the smallest sufficient issue,
-   and do not auto-implement suggestions. If disagreeing, record concise source/
-   requirement evidence. `REQUEST_CHANGES` is for concrete violations or material
+8. Apply Architecture Assessment before choosing a response to a new valid current
+   non-APPROVE result. Validate each reviewer finding against binding acceptance and
+   frozen code before changing source. Group findings by common cause, fix the
+   smallest sufficient issue, and do not auto-implement suggestions. If disagreeing,
+   record concise source/requirement evidence. `REQUEST_CHANGES` is for concrete violations or material
    supported-scenario risks whose finding names the requirement, trigger, evidence,
    practical consequence and minimal remediation; severity alone never blocks. `COMMENT`
    is for a completed review with an exact material uncertainty/limitation. Tool/session
@@ -82,6 +86,62 @@ management; it does not self-review or invoke hidden inference.
    report STOP_REVISE for actionable findings; report a final `NO_RESULT` as BLOCKED
    and report exhausted technical paths or external/decision blockers honestly. No next
    review is authorized after the effective maximum without a fresh direct owner decision.
+
+## Architecture Assessment
+
+Exact current `APPROVE` bypasses this gate. Missing, malformed, unverified or stale
+review results stay on the existing technical/currentness path and are not sent to
+the architect. For valid current `REQUEST_CHANGES` or `COMMENT`, assess before
+choosing a response, including when `/loop` uses FINISH or after an authorized
+continuation. Verify currentness before dispatch; recover an exact valid recorded
+assessment first on reentry.
+
+Use a fresh, separate, user-visible native Agent Manager session in the same
+designated checkout with the primary `review-architect` profile. The primary context
+remains the only orchestrator. Send original review JSON and ordinal, reviewer
+mandate, selected repo/issue/PR, accepted criteria and owner decisions, frozen
+HEAD/base/merge-base and relevant diff/source/contract pointers. No implementation
+history, private reasoning, or desired outcome. Freeze source: no edits, pushes or
+checkout switches while assessment runs. Use the same native result collection,
+60-minute/60-call limits and one deadline wakeup as steps 5-6; stop a still-busy
+architect at expiry. No owner relay, Task/subagent, model launcher or substitute role.
+
+After return and before reusing a recorded assessment, read the actual local branch
+and HEAD and require a clean checkout on the selected PR branch at the frozen HEAD.
+Re-fetch canonical develop and PR metadata and require the same open/unmerged PR
+targeting develop with the same source branch and exact HEAD/base; recompute the
+merge-base and recheck binding issue/owner acceptance for relevant changes. A
+clean checkout at a different HEAD or branch is stale even when echoed SHAs match.
+On mismatch, discard the assessment for decision-making and apply existing
+stale-candidate recovery; retain history and do not overwrite concurrent changes.
+
+Verify native session identity, role, provenance and terminal JSON, and match the
+echoed ordinal, SHAs and verdict to the exact original review. Check field types,
+dispositions and unique valid references. Require coverage of every original finding
+and every material concern in COMMENT limitations, even if out of mandate; optional
+suggestions are not inputs to adjudicate. Empty assessments are valid only when
+there are no concerns to assess. `NEEDS_EVIDENCE` must name what was verified, the
+unresolved gap and a concrete next check. Technically prevented or incomplete
+coverage is unusable, even with a valid JSON envelope.
+
+Record the concise assessment, provenance and technical attempts in existing
+canonical Issue/PR history beside the original review and ordinal. Reuse only a
+valid assessment bound to that exact review and still-current authorized context.
+Assessment does not consume a whole-PR review ordinal. Missing/unusable assessment
+is a class-A execution issue: apply bounded recovery on the same review, recover an
+already-dispatched session before retrying, and report BLOCKED if authorized paths
+are exhausted. Do not self-assess or spend a new reviewer slot to work around it.
+
+Advice does not change the original verdict or grant authority. Verify cited
+evidence; collect available authorized evidence before acting on disputed or
+unproved concerns. An out-of-mandate or immaterial concern cannot justify a patch.
+An evidenced in-scope defect follows existing remediation gates, including capacity
+for fresh review. For a genuine owner commitment follow the class-B decision
+contract in `.kilo/rules/35-technical-recovery.md`. Never change accepted criteria
+or treat disagreement as approval. A fresh whole-PR review, if warranted, still
+requires remaining ordinal authority and the existing rules. No assessment replaces
+exact independent APPROVE or waives required security, validation or merge gates.
+Unresolved material security or data-integrity findings still block integration.
 
 ## Security And Delivery
 

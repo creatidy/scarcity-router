@@ -265,11 +265,13 @@ assessment. `REQUEST_CHANGES` needs a confirmed requirement violation or materia
 in a supported scenario; each blocker names its requirement, trigger, evidence, practical
 consequence and minimal remediation. A severity label alone is not a blocker. `findings`
 contains blockers only; optional `suggestions` are separate and do not prevent an exact
-APPROVE with empty blocking findings. The author validates and groups findings before
-the smallest fix; suggestions are not applied automatically. `COMMENT` is a completed
-review with a material unresolved assessment gap, not an optional missing check. HEAD/
-base change invalidates approval. Serialize phases; no source edits/switches during an
-active review. Preserve every failed/COMMENT/NO_RESULT ordinal. At the count bound,
+APPROVE with empty blocking findings. Apply `/finish-pr`'s Architecture Assessment
+gate to a valid current non-APPROVE before deciding a response, also on reentry;
+this advice does not consume a whole-PR review ordinal. The author validates and
+groups findings before the smallest fix; suggestions are not applied automatically.
+`COMMENT` is a completed review with a material unresolved assessment gap, not an
+optional missing check. HEAD/base change invalidates approval. Serialize phases; no
+source edits/switches during an active review. Preserve every failed/COMMENT/NO_RESULT ordinal. At the count bound,
 actionable defects yield STOP_REVISE; a final no-result session yields BLOCKED. Do not
 start another reviewer without remaining canonical review authority.
 
