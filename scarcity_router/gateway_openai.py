@@ -313,8 +313,6 @@ def parse_chat_completion_request(document: object) -> ChatCompletionRequest:
     tools: tuple[Mapping[str, object], ...] = ()
     if "tools" in document:
         raw_tools = _v_object_list(document.get("tools"), "tools")
-        if len(raw_tools) > MAX_TOOLS:
-            raise _err("tools exceeds the maximum count", param="tools")
         tools = tuple(
             _parse_tool(tool, index) for index, tool in enumerate(raw_tools)
         )

@@ -143,6 +143,17 @@ class DialectNormalizationTests(unittest.TestCase):
                 with self.assertRaises(GatewayError):
                     _ = parse_chat_request(_body(**extra))
 
+    def test_many_tool_definitions_are_preserved(self) -> None:
+        tools = [
+            {"type": "function", "function": {"name": f"tool_{index}",
+             "parameters": {"type": "object"}}}
+            for index in range(256)
+        ]
+        parsed = parse_chat_request({"model": "deep-coding", "messages": [
+            {"role": "user", "content": "test"},
+        ], "tools": tools})
+        self.assertEqual(len(tools), len(parsed.tools))
+
     def test_echoed_reasoning_output_is_preserved(self) -> None:
         echo: dict[str, object] = {
             "model": "deep-coding",
