@@ -372,6 +372,79 @@ class WorkflowContractTests(unittest.TestCase):
             ["finish-pr.md", "implement-issue.md", "loop.md", "review-pr.md"],
         )
 
+    def test_architecture_assessment_is_required_before_non_approval_response(self) -> None:
+        finish = text(".kilo/command/finish-pr.md")
+        for requirement in (
+            "Exact current `APPROVE` bypasses this gate",
+            "Missing, malformed, unverified or stale review results stay on the existing technical/currentness path",
+            "For valid current `REQUEST_CHANGES` or `COMMENT`, assess before choosing a response",
+            "including on reentry, apply the Architecture Assessment gate below. Only then understand/reproduce",
+            "no current non-APPROVE assessment is outstanding",
+            "native Agent Manager session in the same designated checkout with the primary `review-architect` profile",
+            "No owner relay, Task/subagent, model launcher or substitute role",
+            "Assessment does not consume a whole-PR review ordinal",
+            "Do not self-assess or spend a new reviewer slot to work around it",
+            "No assessment replaces exact independent APPROVE",
+        ):
+            with self.subTest(requirement=requirement):
+                self.assertIn(requirement, finish)
+        self.assertIn("Apply `/finish-pr`'s Architecture Assessment gate", text(".kilo/command/loop.md"))
+        self.assertNotIn("review-architect", text(".kilo/command/review-pr.md"))
+
+    def test_architecture_assessment_rejects_stale_and_incomplete_results(self) -> None:
+        assessment = text(".kilo/command/finish-pr.md").split("## Architecture Assessment", 1)[1]
+        for requirement in (
+            "After return and before reusing a recorded assessment, read the actual local branch and HEAD",
+            "clean checkout on the selected PR branch at the frozen HEAD",
+            "require the same open/unmerged PR targeting develop with the same source branch and exact HEAD/base",
+            "recompute the merge-base",
+            "On mismatch, discard the assessment for decision-making",
+            "Verify native session identity, role, provenance and terminal JSON",
+            "echoed ordinal, SHAs and verdict to the exact original review",
+            "coverage of every original finding and every material concern in COMMENT limitations",
+            "Empty assessments are valid only when there are no concerns to assess",
+            "Technically prevented or incomplete coverage is unusable",
+            "canonical Issue/PR history beside the original review and ordinal",
+            "apply bounded recovery on the same review",
+        ):
+            with self.subTest(requirement=requirement):
+                self.assertIn(requirement, assessment)
+
+    def test_architecture_advice_preserves_evidence_and_existing_authority(self) -> None:
+        architect = text(".kilo/agents/review-architect.md")
+        finish = text(".kilo/command/finish-pr.md")
+        for disposition, role_guard, finish_guard in (
+            ("IN_SCOPE_FIX", "within existing authority and accepted behavior", "capacity for fresh review"),
+            ("NO_MATERIAL_FINDING", "whether it fits the reviewer mandate", "cannot justify a patch"),
+            ("NEEDS_EVIDENCE", "name the unresolved gap and a concrete authorized next check", "before acting on disputed or unproved concerns"),
+            ("OWNER_DECISION_NEEDED", "materially distinct options and consequences", "follow the class-B decision"),
+        ):
+            with self.subTest(disposition=disposition):
+                self.assertIn(disposition, architect)
+                self.assertIn(role_guard, architect.lower())
+                self.assertIn(finish_guard, finish)
+        self.assertIn("historical or hypothetical case is in scope", architect)
+        self.assertIn("Distinguish a local defect from a cross-cutting problem", architect)
+        self.assertIn("Never change accepted criteria", finish)
+
+    def test_architect_profile_allows_only_read_only_evidence_tools(self) -> None:
+        profile = (ROOT / ".kilo/agents/review-architect.md").read_text().split("---", 2)[1]
+        self.assertIn("mode: primary\n", profile)
+        self.assertIn('  "*": deny\n', profile)
+        self.assertIn("external_directory: deny", profile)
+        for pattern in ("**/.env*", "**/.task_progress.md", "**/.git/**", "**/.kilo/agent-manager.json*"):
+            self.assertIn(f'"{pattern}": deny', profile)
+        self.assertEqual(
+            {line for line in profile.splitlines() if line.endswith(": allow")},
+            {
+                '    "*": allow', "  glob: allow", "  grep: allow",
+                '  "forgejo-mcp_get_issue_by_index": allow',
+                '  "forgejo-mcp_list_issue_comments": allow',
+                '  "forgejo-mcp_get_pull_request_by_index": allow',
+                '  "forgejo-mcp_get_pull_request_diff": allow',
+            },
+        )
+
     def test_discovery_and_primary_context_authority(self) -> None:
         loop = text(".kilo/command/loop.md")
         for path in ("AGENTS.md", "README.md", ".kilo/rules/10-task-system.md"):
