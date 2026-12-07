@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 from collections.abc import Callable
 from pathlib import Path
@@ -418,6 +419,22 @@ class AdapterDispatchRejectionTests(unittest.TestCase):
             self.assertNotIn("private detail", str(caught.exception))
         self.assertEqual(0, self.world.worker.received_execute_count)
 
+    def test_codex_bindings_refuse_reasoning_before_dispatch(self) -> None:
+        for adapter_id in ("codex", "codex:source-1"):
+            for stream in (False, True):
+                with self.subTest(adapter_id=adapter_id, stream=stream):
+                    adapter = WorkerBridgedAdapter(
+                        self.world.endpoint, resource_adapter_map={RESOURCE_ID: adapter_id}
+                    )
+                    call = replace(make_call(stream=stream), messages=(
+                        AdapterMessage(role="assistant", content="answer", reasoning="PRIVATE"),
+                    ))
+                    with patch.object(self.world.endpoint, "submit_execute_for_resource") as submit:
+                        with self.assertRaises(AdapterReasoningHistoryUnsupported) as caught:
+                            _ = adapter.execute(call, make_context())
+                    submit.assert_not_called()
+                    self.assertNotIn("PRIVATE", str(caught.exception))
+
     def test_worker_offline_is_permanent_before_dispatch(self) -> None:
         # A fresh endpoint with no connected worker: resource_unbound.
         endpoint = WorkerEndpoint(
@@ -658,6 +675,28 @@ class CoordinatorIntegrationTests(unittest.TestCase):
             "messages": [{"role": "user", "content": "hello"}],
         })
         return request
+
+    def test_codex_reasoning_rejection_reaches_client_without_dispatch(self) -> None:
+        for adapter_id in ("codex", "codex:source-1"):
+            for stream in (False, True):
+                with self.subTest(adapter_id=adapter_id, stream=stream):
+                    adapter = WorkerBridgedAdapter(
+                        self.world.endpoint, resource_adapter_map={RESOURCE_ID: adapter_id}
+                    )
+                    application = make_application(
+                        registry=build_registry(with_worker=True),
+                        cells=build_cells(include_worker=True), adapters=[adapter],
+                    )
+                    request = replace(self._pinned_request(), stream=stream, messages=(
+                        AdapterMessage(role="assistant", content="answer", reasoning="PRIVATE"),
+                    ))
+                    with patch.object(self.world.endpoint, "submit_execute_for_resource") as submit:
+                        with self.assertRaises(GatewayError) as caught:
+                            _ = application.execute(client_id="client-a", request=request)
+                    submit.assert_not_called()
+                    self.assertEqual("reasoning_history_unsupported", caught.exception.code)
+                    self.assertEqual(400, caught.exception.http_status)
+                    self.assertNotIn("PRIVATE", str(caught.exception))
 
     def test_pinned_request_completes_through_the_worker(self) -> None:
         request = self._pinned_request()
