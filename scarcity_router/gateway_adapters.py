@@ -166,10 +166,8 @@ class AdapterMessage:
     message (issue #158): translated per the preset's evidenced response
     shape, transported verbatim, and rendered to the client under the
     documented additive semantics. It is never parsed, never used for
-    routing and never merged into ``content``. The request-history wire
-    builder refuses to forward it — no preset evidences reasoning
-    re-injection, so a request carrying it fails rather than silently
-    drops it.
+    routing and never merged into ``content``. Request history carries
+    this value through to the provider under D-089.
     """
 
     role: str
@@ -566,6 +564,10 @@ class AdapterPermanentError(Exception):
     explicit error and NEVER re-routes or retries on another target
     (D-043).
     """
+
+
+class AdapterReasoningHistoryUnsupported(AdapterPermanentError):
+    """The selected execution path cannot preserve assistant reasoning history."""
 
 
 class AdapterAmbiguousError(Exception):

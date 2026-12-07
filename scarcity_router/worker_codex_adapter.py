@@ -1047,6 +1047,8 @@ def map_conversation(messages: Sequence[AdapterMessage]) -> MappedConversation:
     developer_parts: list[str] = []
     history: list[dict[str, object]] = []
     for message in messages:
+        if message.reasoning is not None:
+            raise CodexIneligible("reasoning_history_unsupported")
         if message.role == "tool" or message.tool_calls or message.tool_call_id:
             raise CodexIneligible("tool_messages_unsupported")
         if message.content is None:

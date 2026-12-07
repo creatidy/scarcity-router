@@ -189,8 +189,6 @@ def _parse(value: object) -> tuple[ResponsesRequest, dict[str, object]]:
         if not isinstance(raw_tools, list):
             raise _invalid("tools")
         tool_values = cast(list[object], raw_tools)
-        if len(tool_values) > MAX_TOOLS:
-            raise _invalid("tools")
         converted: list[dict[str, object]] = []
         for raw in tool_values:
             tool = _object(raw, {"type", "name", "parameters", "strict", "description"}, {"type", "name", "parameters", "strict"}, "tools")

@@ -888,10 +888,11 @@ response carries ONE additive client-facing member —
 `choices[0].delta.reasoning_content` (streaming) — holding the
 backend's opaque reasoning text verbatim. The member is present only
 when reasoning was preserved; ordinary responses are byte-identical to
-the pre-D-064 shape. Reasoning output is response-only: request
-history keeps its closed message key set, so a client echoing
-`reasoning_content` back receives the standard `unknown_parameter`
-400. A reasoning shape a preset does not evidence (including OpenAI-,
+the pre-D-064 shape. Under D-089, request history accepts bounded string
+`reasoning_content` on assistant messages by default and preserves it when
+forwarding; known unsupported provider paths refuse it explicitly. Unknown
+message fields and invalid roles or shapes remain errors. A reasoning output
+shape a preset does not evidence (including OpenAI-,
 Ollama- or generic-preset backends, and structured `reasoning_details`
 everywhere) fails the execution closed with a typed translation error
 instead of silently discarding the text.

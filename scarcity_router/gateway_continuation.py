@@ -162,6 +162,8 @@ def message_fingerprint(messages: Sequence[AdapterMessage]) -> str:
         item: dict[str, object] = {"role": message.role}
         if message.content is not None:
             item["content"] = message.content
+        if message.reasoning is not None:
+            item["reasoning"] = message.reasoning
         if message.tool_call_id is not None:
             item["tool_call_id"] = message.tool_call_id
         if message.name is not None:

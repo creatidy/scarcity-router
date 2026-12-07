@@ -1977,6 +1977,14 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(2, len(mapped.history_items))
         self.assertEqual("u2", mapped.turn_input)
 
+    def test_map_conversation_refuses_reasoning_history(self) -> None:
+        with self.assertRaises(Exception) as caught:
+            _ = map_conversation((
+                AdapterMessage(role="assistant", content="answer", reasoning="private"),
+                AdapterMessage(role="user", content="next"),
+            ))
+        self.assertEqual("reasoning_history_unsupported", str(caught.exception))
+
     def test_structured_schema_bounds(self) -> None:
         schema = {"type": "object"}
         self.assertEqual(

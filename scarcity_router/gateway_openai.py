@@ -106,6 +106,7 @@ MESSAGE_ROLES: frozenset[str] = frozenset({
 MESSAGE_ALLOWED_KEYS: frozenset[str] = frozenset({
     "role",
     "content",
+    "reasoning_content",
     "name",
     "tool_call_id",
     "tool_calls",
@@ -312,8 +313,6 @@ def parse_chat_completion_request(document: object) -> ChatCompletionRequest:
     tools: tuple[Mapping[str, object], ...] = ()
     if "tools" in document:
         raw_tools = _v_object_list(document.get("tools"), "tools")
-        if len(raw_tools) > MAX_TOOLS:
-            raise _err("tools exceeds the maximum count", param="tools")
         tools = tuple(
             _parse_tool(tool, index) for index, tool in enumerate(raw_tools)
         )
@@ -484,6 +483,13 @@ def _parse_message(item: object, index: int) -> AdapterMessage:
             code="unsupported_parameter",
             param="messages",
         )
+    reasoning = item.get("reasoning_content")
+    if "reasoning_content" in item:
+        if role != "assistant" or not isinstance(reasoning, str) or len(reasoning) > 16_777_216:
+            raise _err(
+                "reasoning_content must be a bounded string on an assistant message",
+                param=f"messages[{index}].reasoning_content",
+            )
     raw_content = item.get("content")
     content: str | None = None
     if raw_content is not None:
@@ -547,7 +553,7 @@ def _parse_message(item: object, index: int) -> AdapterMessage:
             _parse_history_tool_call(call, index, call_index)
             for call_index, call in enumerate(cast("list[object]", raw_calls))
         )
-    if role == "assistant" and content is None and not tool_calls:
+    if role == "assistant" and content is None and not tool_calls and reasoning is None:
         raise _err(
             "assistant messages require content or tool_calls",
             param=f"messages[{index}].content",
@@ -558,6 +564,7 @@ def _parse_message(item: object, index: int) -> AdapterMessage:
         tool_calls=tool_calls,
         tool_call_id=tool_call_id if isinstance(tool_call_id, str) else None,
         name=name if isinstance(name, str) else None,
+        reasoning=reasoning if isinstance(reasoning, str) else None,
     )
 
 
@@ -822,6 +829,7 @@ def _parse_stop(value: object) -> object:
 
 def _content_chars(message: AdapterMessage) -> int:
     total = len(message.content) if message.content is not None else 0
+    total += len(message.reasoning) if message.reasoning is not None else 0
     total += len(message.tool_call_id) if message.tool_call_id is not None else 0
     for call in message.tool_calls:
         total += len(call.id) + len(call.name) + len(call.arguments)

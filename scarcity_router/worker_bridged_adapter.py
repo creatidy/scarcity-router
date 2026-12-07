@@ -47,6 +47,7 @@ from .gateway_adapters import (
     AdapterCall,
     AdapterMessage,
     AdapterPermanentError,
+    AdapterReasoningHistoryUnsupported,
     AdapterResult,
     AdapterStreamChunk,
     AdapterTimeoutError,
@@ -160,6 +161,12 @@ class WorkerBridgedAdapter:
             raise AdapterPermanentError(
                 "no local adapter is configured for the selected resource"
             )
+        # Codex's static and source-derived adapter bindings cannot represent
+        # reasoning history. Decide from the trusted binding, not worker notes.
+        if (adapter_id == "codex" or adapter_id.startswith("codex:")) and any(
+            message.reasoning is not None for message in call.messages
+        ):
+            raise AdapterReasoningHistoryUnsupported()
         attempt_id = v_safe_id(self._attempt_id_factory(), "worker_bridged.attempt_id")
         message = ExecuteMessage(
             request_id=context.request_id,
@@ -184,6 +191,8 @@ class WorkerBridgedAdapter:
                 raise AdapterAmbiguousError(
                     "the execute request could not be delivered deterministically"
                 ) from None
+            if exc.code == "reasoning_history_unsupported":
+                raise AdapterReasoningHistoryUnsupported() from None
             if exc.code == "duplicate_attempt":
                 raise AdapterPermanentError(
                     "an attempt with this id is already in flight"

@@ -82,6 +82,7 @@ from .gateway_adapters import (
     AdapterCall,
     AdapterMessage,
     AdapterPermanentError,
+    AdapterReasoningHistoryUnsupported,
     AdapterRegistry,
     AdapterResult,
     AdapterStreamChunk,
@@ -1007,6 +1008,13 @@ class GatewayApplication:
                 code="ambiguous_execution_state",
                 http_status=500,
             ) from None
+        except AdapterReasoningHistoryUnsupported:
+            self._write_audit(state, RESULT_FAILED, ("reasoning_history_unsupported",))
+            raise GatewayError.invalid_request(
+                "the selected execution path cannot preserve assistant reasoning history",
+                code="reasoning_history_unsupported",
+                param="messages",
+            ) from None
         except AdapterPermanentError:
             self._write_audit(state, RESULT_FAILED, ("backend_failure",))
             raise GatewayError.api(
@@ -1213,6 +1221,12 @@ class GatewayApplication:
             )
         final = messages[-1]
         assistant = messages[-2]
+        if assistant.reasoning is not None:
+            raise GatewayError.invalid_request(
+                "the suspended backend cannot preserve assistant reasoning history",
+                code="continuation_mismatch",
+                param=f"messages[{len(messages) - 2}].reasoning_content",
+            )
         if (
             final.role != "tool"
             or final.tool_call_id != record.continuation_token
