@@ -135,6 +135,7 @@ from .routing_core import (
     public_route_document,
     route_request,
     observer_candidate_is_visible,
+    administrator_resource_refusals,
 )
 from .selection_types import ModelCatalog, ModelIdentity
 from .config import resolve_default_selector_policy
@@ -2127,6 +2128,9 @@ class ControlPlane:
         if parts == ["clients"] and method == "GET":
             self._send_json(handler, HTTPStatus.OK, {"clients": self._clients_view()})
             return
+        if parts == ["client-routes"] and method == "GET":
+            self._send_json(handler, HTTPStatus.OK, {"routes": self.client_routes_view()})
+            return
         if parts == ["clients"] and method == "POST":
             document = self._require_json_body(handler)
             self._send_json(handler, HTTPStatus.OK, self.service_issue_client_key(document))
@@ -2530,12 +2534,30 @@ class ControlPlane:
         }
         self._save_config(self._updated(aliases=aliases))
 
+    @_state_locked
     def service_issue_client_key(self, document: Mapping[str, object]) -> dict[str, object]:
         role = document.get("role", "inference")
         if role not in ("inference", "observer"):
             raise ControlHTTPError.invalid_request("role must be inference or observer")
         if role == "observer" and document.get("authorization") is not None:
             raise ControlHTTPError.invalid_request("observer keys cannot have inference authorization")
+        resource_id = document.get("route_resource_id")
+        expected_resource: ResourceIdentity | None = None
+        if resource_id is None and any(key in document for key in ("route_resource_id", "expected_resource", "route_revision")):
+            raise ControlHTTPError.invalid_request("route selection requires route_resource_id")
+        if resource_id is not None:
+            if role != "inference" or document.get("authorization") is not None:
+                raise ControlHTTPError.invalid_request("route selection requires an inference key without an advanced grant")
+            if not isinstance(resource_id, str) or not resource_id:
+                raise ControlHTTPError.invalid_request("route_resource_id must identify a resource")
+            try:
+                expected_resource = ResourceIdentity.from_dict(document.get("expected_resource"))
+            except (ValueError, CapacityValidationError):
+                raise ControlHTTPError.invalid_request("expected_resource must be a current route identity") from None
+            if expected_resource.resource_id != resource_id:
+                raise ControlHTTPError.invalid_request("selected route does not match expected_resource")
+            if not isinstance(document.get("route_revision"), str):
+                raise ControlHTTPError.invalid_request("route_revision is required; refresh the route preview")
         observed_client = document.get("observe_route_client_id")
         if "observe_route_client_id" in document and (
             role != "observer" or not isinstance(observed_client, str)
@@ -2568,6 +2590,19 @@ class ControlPlane:
         ):
             raise ControlHTTPError.conflict(f"client id {client_id!r} already exists")
         authorization = document.get("authorization")
+        if resource_id is not None:
+            application = self.current_application()
+            snapshot = application.registry.registry_snapshot()
+            matches = [entry for entry in snapshot.entries if entry.identity.resource_id == resource_id]
+            if len(matches) != 1 or matches[0].identity != expected_resource:
+                raise ControlHTTPError.invalid_request("selected resource is unavailable; refresh and select a current route")
+            if document.get("route_revision") != self._client_route_revision(self._config, resource_id):
+                raise ControlHTTPError.invalid_request("selected route changed; refresh the route preview")
+            if administrator_resource_refusals(matches[0], application.admin_constraints):
+                raise ControlHTTPError.invalid_request("selected resource is restricted by administrator policy")
+            if not application.adapters.supports_resource(matches[0].identity):
+                raise ControlHTTPError.invalid_request("selected resource has no configured execution adapter")
+            authorization = ClientAuthorization(allowed_resources=(matches[0].identity,)).to_dict()
         if authorization is not None:
             try:
                 grant = ClientAuthorization.from_dict(authorization)
@@ -2855,6 +2890,39 @@ class ControlPlane:
 
     def clients_view(self) -> list[dict[str, object]]:
         return self._clients_view()
+
+    @_state_locked
+    def client_routes_view(self) -> list[dict[str, object]]:
+        application = self.current_application()
+        return [
+            {"identity": entry.identity.to_dict(), "route_revision": self._client_route_revision(
+                self._config, entry.identity.resource_id
+            ), "adapter_configured": application.adapters.supports_resource(entry.identity), "administrator_refusals": list(
+                administrator_resource_refusals(entry, application.admin_constraints)
+            )}
+            for entry in application.registry.registry_snapshot().entries
+        ]
+
+    @staticmethod
+    def _client_route_binding(config: ServerConfiguration, resource_id: str) -> object:
+        resource = config.resource_by_id(resource_id)
+        if resource is not None:
+            provider = config.provider_by_id(resource.endpoint_id) if resource.endpoint_id else None
+            endpoint = None if provider is None else {"adapter_id": provider.adapter_id, "base_url": provider.base_url}
+            return {"identity": resource.registration.identity.to_dict(), "endpoint_id": resource.endpoint_id,
+                    "worker_id": resource.worker_id, "local_adapter_id": resource.local_adapter_id, "endpoint": endpoint}
+        for source in config.sources:
+            if resource_id.startswith(source.source_id + ":"):
+                return source.to_dict()
+        return None
+
+    @classmethod
+    def _client_route_revision(cls, config: ServerConfiguration, resource_id: str) -> str | None:
+        binding = cls._client_route_binding(config, resource_id)
+        if binding is None:
+            return None
+        encoded = json.dumps(binding, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
 
     def workers_view(self) -> list[dict[str, object]]:
         return self._workers_view()
@@ -3238,6 +3306,20 @@ class ControlPlane:
             config, provider_secret_reader=self._store.get_provider_secret
         )
         previous_config = self._config
+        scoped = dict(config.client_authorizations)
+        for client_id, grant in scoped.items():
+            if grant.allowed_resources is None:
+                continue
+            retained = tuple(
+                identity for identity in grant.allowed_resources
+                if self._client_route_binding(previous_config, identity.resource_id) is not None
+                and self._client_route_binding(previous_config, identity.resource_id)
+                == self._client_route_binding(config, identity.resource_id)
+            )
+            if retained != grant.allowed_resources:
+                scoped[client_id] = replace(grant, allowed_resources=retained)
+        if scoped != config.client_authorizations:
+            config = replace(config, client_authorizations=scoped)
         source_wide_invalidations: set[str] = set()
         allowed_model_changes: dict[str, set[str]] = {}
         removed_model_changes: dict[str, set[str]] = {}

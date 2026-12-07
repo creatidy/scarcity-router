@@ -606,6 +606,109 @@ class RemoteBridgeParityTests(ServerHarness):
 
 
 class ClientKeyAdministrationTests(ServerHarness):
+    def test_scoped_grants_do_not_survive_endpoint_replacement(self) -> None:
+        self.onboard()
+        _ = self.plane.service_add_provider(_provider_document(secret=FAKE_PROVIDER_SECRET))
+        _ = self.plane.service_add_resource(_resource_document())
+        preview = self.plane.client_routes_view()[0]
+        issued = self.plane.service_issue_client_key({
+            "label": "scoped", "route_resource_id": "zai-plan-1",
+            "expected_resource": preview["identity"], "route_revision": preview["route_revision"],
+        })
+        client_id = cast(str, issued["client_id"])
+        self.plane.service_remove_provider("zai-http")
+        self.assertEqual((), self.plane.configuration.client_authorizations[client_id].allowed_resources)
+        _ = self.plane.service_add_provider(_provider_document(secret=FAKE_PROVIDER_SECRET))
+        self.assertEqual((), self.plane.configuration.client_authorizations[client_id].allowed_resources)
+        before = len(self.plane.store.list_client_keys())
+        status, _ = self.admin_post("/control/clients", {
+            "label": "stale", "route_resource_id": "zai-plan-1",
+            "expected_resource": preview["identity"], "route_revision": preview["route_revision"],
+        })
+        self.assertEqual(400, status)
+        self.assertEqual(before, len(self.plane.store.list_client_keys()))
+
+    def test_scoped_key_rejects_resource_without_execution_adapter(self) -> None:
+        self.onboard()
+        resource = _resource_document()
+        _ = resource.pop("endpoint_id")
+        self.assertEqual(200, self.admin_post("/control/resources", resource)[0])
+        status, preview = self.admin_get("/control/client-routes")
+        self.assertEqual(200, status)
+        routes = cast("list[dict[str, object]]", cast("dict[str, object]", preview)["routes"])
+        self.assertFalse(routes[0]["adapter_configured"])
+        before = len(self.plane.store.list_client_keys())
+        status, _ = self.admin_post("/control/clients", {
+            "label": "unavailable", "route_resource_id": "zai-plan-1",
+            "expected_resource": routes[0]["identity"], "route_revision": routes[0]["route_revision"],
+        })
+        self.assertEqual(400, status)
+        self.assertEqual(before, len(self.plane.store.list_client_keys()))
+
+    def test_scoped_key_derives_grant_and_rejects_ambiguous_requests(self) -> None:
+        self.onboard()
+        self.assertEqual(200, self.admin_post("/control/providers", _provider_document(secret=FAKE_PROVIDER_SECRET))[0])
+        self.assertEqual(200, self.admin_post("/control/resources", _resource_document())[0])
+        expected = self.plane.current_application().registry.registry_snapshot().entries[0].identity
+        status, preview = self.admin_get("/control/client-routes")
+        self.assertEqual(200, status)
+        routes = cast("list[dict[str, object]]", cast("dict[str, object]", preview)["routes"])
+        self.assertEqual(expected.to_dict(), routes[0]["identity"])
+        revision = routes[0]["route_revision"]
+        before = len(self.plane.store.list_client_keys())
+        invalid: tuple[dict[str, object], ...] = (
+            {"label": "missing", "route_resource_id": "missing"},
+            {"label": "observer", "role": "observer", "route_resource_id": "zai-plan-1"},
+            {"label": "ambiguous", "route_resource_id": "zai-plan-1", "authorization": {}},
+            {"label": "stale", "route_resource_id": "zai-plan-1", "expected_resource": {
+                **expected.to_dict(), "entitlement": "payg_metered"}, "route_revision": revision},
+            {"label": "missing expected", "route_resource_id": "zai-plan-1"},
+            {"label": "orphan expected", "expected_resource": expected.to_dict()},
+            {"label": "null route", "route_resource_id": None},
+            {"label": "orphan revision", "route_revision": revision},
+            {"label": "stale binding", "route_resource_id": "zai-plan-1",
+             "expected_resource": expected.to_dict(), "route_revision": "stale"},
+        )
+        for document in invalid:
+            with self.subTest(document=document):
+                self.assertEqual(400, self.admin_post("/control/clients", document)[0])
+        self.assertEqual(before, len(self.plane.store.list_client_keys()))
+        application = self.plane.current_application()
+        application.admin_constraints = AdministratorConstraints(blocked_resource_ids=("zai-plan-1",))
+        status, preview = self.admin_get("/control/client-routes")
+        self.assertEqual(200, status)
+        blocked = cast("list[dict[str, object]]", cast("dict[str, object]", preview)["routes"])
+        self.assertEqual(["resource_blocked"], blocked[0]["administrator_refusals"])
+        status, _ = self.admin_post("/control/clients", {
+            "label": "blocked", "route_resource_id": "zai-plan-1",
+            "expected_resource": expected.to_dict(), "route_revision": revision,
+        })
+        self.assertEqual(400, status)
+        self.assertEqual(before, len(self.plane.store.list_client_keys()))
+        application.admin_constraints = AdministratorConstraints()
+        status, issued = self.admin_post("/control/clients", {
+            "label": "scoped", "route_resource_id": "zai-plan-1", "expected_resource": expected.to_dict(),
+            "route_revision": revision,
+        })
+        self.assertEqual(200, status)
+        client_id = cast(str, cast("dict[str, object]", issued)["client_id"])
+        grant = self.plane.configuration.client_authorizations[client_id]
+        self.assertEqual((expected,), grant.allowed_resources)
+        self.assertEqual(grant, ClientAuthorization.from_dict(grant.to_dict()))
+        persisted = self.plane.store.load_configuration_document()
+        self.assertIsNotNone(persisted)
+        self.assertEqual(grant, ServerConfiguration.from_document(persisted).client_authorizations[client_id])
+        self.assertEqual(200, self.admin_post("/control/providers", _provider_document(
+            provider_id="other", adapter_id="zai-coding-plan",
+        ))[0])
+        self.assertEqual(grant, self.plane.configuration.client_authorizations[client_id])
+        status, _, _ = self.exchange("DELETE", "/control/resources/zai-plan-1",
+                                     headers=_csrf_headers(self.plane, self.cookie))
+        self.assertEqual(200, status)
+        self.assertEqual((), self.plane.configuration.client_authorizations[client_id].allowed_resources)
+        self.assertEqual(200, self.admin_post("/control/resources", _resource_document())[0])
+        self.assertEqual((), self.plane.configuration.client_authorizations[client_id].allowed_resources)
+
     def test_strict_non_paid_grant_requires_explicit_boolean_and_keeps_old_keys_unchanged(self) -> None:
         self.onboard()
         before = self.plane.configuration.client_authorizations

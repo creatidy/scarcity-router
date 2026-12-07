@@ -600,6 +600,41 @@ class UiMutationFlowTests(ServerHarness):
         )
         self.assertEqual(200, status)
 
+    def test_scoped_inference_key_shows_scope_and_issues_without_json(self) -> None:
+        cookie, csrf = self._session()
+        _ = self.plane.service_add_provider({"provider_id": "local", "adapter_id": "ollama", "base_url": "http://127.0.0.1:12345"})
+        _ = self.plane.service_add_resource(resource_document(
+            "local-model", provider="ollama", model="synthetic", entitlement="local_ungated", endpoint_id="local",
+        ))
+        status, html, _ = _get(self.port, "/admin/clients", cookie)
+        self.assertEqual(200, status)
+        self.assertIn("local-model", html)
+        self.assertIn("ollama / synthetic", html)
+        self.assertIn("local_ungated", html)
+        route = self.plane.client_routes_view()[0]
+        status, _, _ = _form(self.port, "/admin/clients/issue", {
+            "csrf": csrf, "label": "scoped client", "route_resource_id": json.dumps({
+                "identity": route["identity"], "route_revision": route["route_revision"],
+            }),
+        }, cookie)
+        self.assertEqual(200, status)
+        record = next(item for item in self.plane.store.list_client_keys() if item.label == "scoped client")
+        grant = self.plane.configuration.client_authorizations[record.client_id]
+        assert grant.allowed_resources is not None
+        self.assertEqual("local-model", grant.allowed_resources[0].resource_id)
+        self.assertEqual("local_ungated", grant.allowed_resources[0].entitlement)
+
+    def test_scoped_issuance_fails_closed_for_missing_or_invalid_choice(self) -> None:
+        cookie, csrf = self._session()
+        before = len(self.plane.store.list_client_keys())
+        for value in ("", "{}", "not-json"):
+            with self.subTest(value=value):
+                status, _, _ = _form(self.port, "/admin/clients/issue", {
+                    "csrf": csrf, "label": "invalid", "route_resource_id": value,
+                }, cookie)
+                self.assertEqual(400, status)
+        self.assertEqual(before, len(self.plane.store.list_client_keys()))
+
     def test_read_only_connection_issuance_and_revocation(self) -> None:
         cookie, csrf = self._session()
         status, html, _ = _get(self.port, "/admin/clients", cookie)

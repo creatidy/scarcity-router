@@ -1148,6 +1148,36 @@ class DecisionShapeTests(unittest.TestCase):
 
 
 class AuthorizationTests(unittest.TestCase):
+    def test_exact_resource_grant_restricts_selection_and_pin(self) -> None:
+        request = _request()
+        selected = route_request(request).target
+        assert selected is not None
+        identity = selected.resource
+        grant = ClientAuthorization(allowed_resources=(identity,))
+        self.assertEqual(ClientAuthorization.from_dict(grant.to_dict()), grant)
+        invalid_values: tuple[object, ...] = (None, {}, [identity.to_dict(), identity.to_dict()])
+        for invalid in invalid_values:
+            with self.subTest(invalid=invalid), self.assertRaises(RouteContractValidationError):
+                _ = ClientAuthorization.from_dict({"allowed_resources": invalid})
+        decision = route_request(_request(client=grant))
+        assert decision.target is not None
+        self.assertEqual(decision.target.resource, identity)
+        for excluded in decision.target_exclusions:
+            if excluded.resource_id != identity.resource_id and excluded.stage == "authorization":
+                self.assertIn("resource_blocked", excluded.reason_codes)
+        changed = replace(identity, entitlement="unknown")
+        stale = ClientAuthorization(allowed_resources=(changed,))
+        denied = route_request(_request(client=stale))
+        self.assertIn("resource_blocked", _exclusion_by_id(denied)[identity.resource_id].reason_codes)
+        pin = PinnedTarget.from_route_target(selected)
+        self.assertFalse(admit_pinned_target(_request(client=stale), pinned_target=pin).approved)
+        other = (_pin("openai-sub", "openai", "gpt-5.6-luna", "max")
+                 if identity.resource_id != "openai-sub" else _pin("zai-sub", "zai", "glm-5.3", "high"))
+        admission = admit_pinned_target(_request(client=grant), pinned_target=other)
+        self.assertFalse(admission.approved)
+        self.assertIn("resource_blocked", admission.reason_codes)
+        self.assertIsNone(route_request(_request(client=ClientAuthorization(allowed_resources=()))).target)
+
     def test_inference_only_grant_is_strict_and_preserves_legacy_serialization(self) -> None:
         self.assertEqual(ClientAuthorization.from_dict({}).to_dict(), {})
         grant = ClientAuthorization.from_dict({"inference_only": True})

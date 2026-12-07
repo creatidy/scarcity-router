@@ -24,6 +24,7 @@ HTML-escaped.
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, cast
 
 from .control_errors import ControlHTTPError
@@ -976,6 +977,22 @@ def _clients(
             "<tr><td colspan=\"5\" class=\"muted\">No client keys issued "
             + "yet.</td></tr>"
         )
+    route_options = ""
+    for route in plane.client_routes_view():
+        identity = _as_dict(route.get("identity"))
+        refusals = cast("list[str]", route.get("administrator_refusals", []))
+        route_options += (
+            f'<option value="{_esc(json.dumps({"identity": identity, "route_revision": route.get("route_revision")}, sort_keys=True))}"'
+            + (" disabled" if refusals or not route.get("route_revision") or not route.get("adapter_configured") else "") + ">"
+            + f"{_esc(identity.get('provider'))} / {_esc(identity.get('model'))}"
+            + (f" / {_esc(identity['variant'])}" if identity.get("variant") else "")
+            + f" | {_esc(identity.get('channel'))} | {_esc(identity.get('entitlement'))}"
+            + f" | {_esc(identity.get('resource_id'))}"
+            + (f" | blocked by administrator: {_esc(', '.join(reason.replace('_', ' ') for reason in refusals))}" if refusals else "")
+            + (" | binding unavailable" if not route.get("route_revision") else "")
+            + (" | no execution adapter" if not route.get("adapter_configured") else "")
+            + "</option>"
+        )
     body = (
         "<div class=\"notice\">Inference and read-only observer keys have separate access; neither authorizes "
         + "administration. Only the SHA-256 hash of a key is stored; the key "
@@ -990,7 +1007,15 @@ def _clients(
         + "<input type=\"text\" name=\"label\" required>"
         + "<label>Client id (optional; generated when empty)</label>"
         + "<input type=\"text\" name=\"client_id\">"
-        + "<label>Authorization grant JSON (optional; empty = unrestricted)</label>"
+        + '<label for="client-route">Inference scope</label>'
+        + '<p>Choose the exact resource, model, channel and entitlement this key may use. '
+        + 'All other resources and fallback routes are excluded. Administrator policy still applies; '
+        + 'a change to the selected binding requires a new grant.</p>'
+        + '<select id="client-route" name="route_resource_id" required>'
+        + '<option value="" disabled selected>Select a route</option>'
+        + route_options
+        + '<option value="*">All routes (unrestricted, or use advanced JSON below)</option></select>'
+        + "<label>Advanced authorization grant JSON (only with All routes selected)</label>"
         + "<textarea name=\"authorization\" rows=\"3\" "
         + "placeholder='{\"allowed_providers\": [\"zai\"]}'></textarea>"
         + "<button type=\"submit\">Issue key</button></form></fieldset>"
@@ -1027,7 +1052,29 @@ def _clients_issue(
         client_id = (form.get("client_id") or "").strip()
         if client_id:
             document["client_id"] = client_id
+        route_resource_id = (form.get("route_resource_id") or "").strip()
         authorization = (form.get("authorization") or "").strip()
+        if role == "inference" and "route_resource_id" in form and not route_resource_id:
+            raise ControlHTTPError.invalid_request("select an inference scope before issuing a key")
+        if route_resource_id and route_resource_id != "*":
+            from .selection_app import load_strict_json as _load_route
+
+            try:
+                route = _load_route(route_resource_id, label="route")
+            except ValueError:
+                raise ControlHTTPError.invalid_request("invalid route; refresh and select a current route") from None
+            if not isinstance(route, dict):
+                raise ControlHTTPError.invalid_request("invalid route; refresh and select a current route")
+            route_document = cast("dict[str, object]", route)
+            identity = route_document.get("identity")
+            if not isinstance(identity, dict):
+                raise ControlHTTPError.invalid_request("invalid route; refresh and select a current route")
+            selected_id = cast("dict[str, object]", identity).get("resource_id")
+            if not isinstance(selected_id, str) or not selected_id:
+                raise ControlHTTPError.invalid_request("invalid route; refresh and select a current route")
+            document["route_resource_id"] = selected_id
+            document["expected_resource"] = identity
+            document["route_revision"] = route_document.get("route_revision")
         if authorization:
             from .selection_app import load_strict_json as _load
 

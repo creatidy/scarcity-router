@@ -141,7 +141,7 @@ if TYPE_CHECKING:
 
 from .capacity import CapacitySnapshot
 from .eligibility import ExecutionEligibility
-from .errors import RouteContractValidationError
+from .errors import CapacityValidationError, RouteContractValidationError
 from .runtime_version import validate_runtime_version
 from .execution_assurance import ExecutionAssurance, NON_PAID_REFUSAL_CODES
 from .policy import ReplenishmentState
@@ -711,6 +711,7 @@ class ClientAuthorization:
     spend_limit: SpendingLimit | None = None
     inference_only: bool = False
     strict_no_payg: bool = False
+    allowed_resources: tuple[ResourceIdentity, ...] | None = None
 
     _REQUIRED: ClassVar[tuple[str, ...]] = ()
     _OPTIONAL: ClassVar[tuple[str, ...]] = (
@@ -721,11 +722,21 @@ class ClientAuthorization:
         "spend_limit",
         "inference_only",
         "strict_no_payg",
+        "allowed_resources",
     )
 
     def __post_init__(self) -> None:
         _ = _v_bool(self.inference_only, "client_authorization.inference_only")
         _ = _v_bool(self.strict_no_payg, "client_authorization.strict_no_payg")
+        if self.allowed_resources is not None:
+            if self.allowed_resources.__class__ is not tuple:
+                raise RouteContractValidationError("client_authorization.allowed_resources must be a tuple")
+            ids: set[str] = set()
+            for resource in self.allowed_resources:
+                _ = _v_instance_of(resource, ResourceIdentity, "client_authorization.allowed_resources")
+                if resource.resource_id in ids:
+                    raise RouteContractValidationError("client_authorization.allowed_resources has duplicate resource IDs")
+                ids.add(resource.resource_id)
         if self.allowed_providers is not None:
             _ = _v_sorted_safe_ids(
                 self.allowed_providers, "client_authorization.allowed_providers"
@@ -753,6 +764,15 @@ class ClientAuthorization:
     @classmethod
     def from_dict(cls, d: object) -> "ClientAuthorization":
         dd = _v_exact_shape(d, cls._REQUIRED, cls._OPTIONAL, "client_authorization")
+        resources = dd.get("allowed_resources")
+        if "allowed_resources" in dd and not isinstance(resources, list):
+            raise RouteContractValidationError("client_authorization.allowed_resources must be a list")
+        try:
+            allowed_resources = None if resources is None else tuple(
+                ResourceIdentity.from_dict(item) for item in cast("list[object]", resources)
+            )
+        except CapacityValidationError:
+            raise RouteContractValidationError("client_authorization.allowed_resources contains an invalid identity") from None
         return cls(
             allowed_providers=(
                 None
@@ -794,6 +814,7 @@ class ClientAuthorization:
             ),
             inference_only=_v_bool(dd.get("inference_only", False), "client_authorization.inference_only"),
             strict_no_payg=_v_bool(dd.get("strict_no_payg", False), "client_authorization.strict_no_payg"),
+            allowed_resources=allowed_resources,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -812,6 +833,8 @@ class ClientAuthorization:
             out["inference_only"] = True
         if self.strict_no_payg:
             out["strict_no_payg"] = True
+        if self.allowed_resources is not None:
+            out["allowed_resources"] = [resource.to_dict() for resource in self.allowed_resources]
         return out
 
 
@@ -1272,6 +1295,7 @@ class _EffectiveAuthorization:
     blocked_resource_ids: frozenset[str]
     spend_limit: SpendingLimit | None
     strict_no_payg: bool
+    allowed_resources: frozenset[ResourceIdentity] | None
 
 
 def _intersect_optional(
@@ -1334,6 +1358,7 @@ def _effective_authorization(
         | frozenset(client.blocked_resource_ids),
         spend_limit=spend_limit,
         strict_no_payg=client.strict_no_payg,
+        allowed_resources=None if client.allowed_resources is None else frozenset(client.allowed_resources),
     )
 
 
@@ -1475,7 +1500,8 @@ def _authorization_failure_codes(
         and identity.entitlement not in effective.allowed_entitlements
     ):
         codes.append("unauthorized_entitlement")
-    if identity.resource_id in effective.blocked_resource_ids:
+    if (identity.resource_id in effective.blocked_resource_ids
+            or (effective.allowed_resources is not None and identity not in effective.allowed_resources)):
         codes.append("resource_blocked")
     if effective.spend_limit is not None:
         codes.extend(_spend_limit_codes(entry, effective.spend_limit))
@@ -1515,6 +1541,15 @@ def observer_candidate_is_visible(
         and not _authorization_failure_codes(entry, effective, execution_assurances=execution_assurances,
                                              assessed_at=assessed_at)
         for entry in registry_snapshot.entries
+    )
+
+
+def administrator_resource_refusals(
+    entry: ResourceRegistryEntry, admin_constraints: AdministratorConstraints,
+) -> tuple[str, ...]:
+    """Explain whether a resource is permitted by current administrator policy."""
+    return _authorization_failure_codes(
+        entry, _effective_authorization(admin_constraints, ClientAuthorization(), None)
     )
 
 

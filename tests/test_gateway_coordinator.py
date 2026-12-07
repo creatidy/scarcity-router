@@ -65,6 +65,55 @@ _USER_ONLY = {"role": "user", "content": "SECRET-CONTENT-MARKER-XYZ"}
 
 
 class NonStreamingExecutionTests(unittest.TestCase):
+    def test_scoped_key_dispatches_only_selected_resource_without_pin_fallback(self) -> None:
+        adapter = ScriptedAdapter()
+        registry = ResourceRegistry(clock=lambda: canonical(T_EVAL))
+        for entry in build_registry().registry_snapshot(now=canonical(T_EVAL)).entries:
+            entitlement = "local_ungated" if entry.identity.resource_id == "openai-http" else "payg_metered"
+            identity = replace(entry.identity, entitlement=entitlement)
+            registry.register(ResourceRegistration(identity=identity, freshness_ttl_seconds=300, capabilities=entry.capabilities))
+            assert entry.observation is not None
+            registry.apply_snapshot(replace(entry.observation, identity=identity))
+        application = make_application(registry=registry, adapters=[adapter])
+        snapshot = application.registry.registry_snapshot(now=canonical(T_EVAL))
+        allowed = next(entry.identity for entry in snapshot.entries if entry.identity.resource_id == "openai-http")
+        application.client_authorizations = {CLIENT_ID: ClientAuthorization(allowed_resources=(allowed,))}
+        permitted = parse_chat_request({
+            "model": "sr-pin:openai-http/openai/gpt-5.6-luna/max", "messages": [_USER_ONLY],
+        })
+        outcome = application.execute(client_id=CLIENT_ID, request=permitted)
+        self.assertEqual("stop", outcome.finish_reason)
+        self.assertEqual("openai-http", adapter.dispatches[0].resource.resource_id)
+        refused = parse_chat_request({
+            "model": "sr-pin:zai-http/zai/glm-5.3/high", "messages": [_USER_ONLY],
+        })
+        with self.assertRaises(GatewayError) as caught:
+            _ = application.execute(client_id=CLIENT_ID, request=refused)
+        self.assertEqual("unauthorized_target", caught.exception.code)
+        self.assertEqual(1, adapter.dispatch_count)
+
+    def test_scoped_grant_removed_before_dispatch_refuses_execution(self) -> None:
+        adapter = ScriptedAdapter()
+        application = make_application(adapters=[adapter])
+        snapshot = application.registry.registry_snapshot(now=canonical(T_EVAL))
+        allowed = next(entry.identity for entry in snapshot.entries if entry.identity.resource_id == "openai-http")
+        reads = 0
+
+        def current_grant(_client_id: str) -> tuple[ResourceRegistry, AdministratorConstraints, ClientAuthorization, AdapterRegistry]:
+            nonlocal reads
+            reads += 1
+            grant = ClientAuthorization(allowed_resources=(allowed,) if reads == 1 else ())
+            return application.registry, application.admin_constraints, grant, application.adapters
+
+        application.authority_source = current_grant
+        request = parse_chat_request({
+            "model": "sr-pin:openai-http/openai/gpt-5.6-luna/max", "messages": [_USER_ONLY],
+        })
+        with self.assertRaises(GatewayError) as caught:
+            _ = application.execute(client_id=CLIENT_ID, request=request)
+        self.assertEqual("unauthorized_target", caught.exception.code)
+        self.assertEqual(0, adapter.dispatch_count)
+
     def test_dispatch_snapshot_failure_is_typed_secret_safe_and_never_executes(self) -> None:
         adapter = ScriptedAdapter()
         application = make_application(adapters=[adapter])
