@@ -181,6 +181,10 @@ class FingerprintTests(unittest.TestCase):
         self.assertEqual(reference, message_fingerprint(base))
         mutations = (
             (AdapterMessage(role="user", content="HELLO"),) + base[1:],
+            base[:1] + (AdapterMessage(
+                role="assistant", reasoning="changed",
+                tool_calls=(AdapterToolCall(id="a", name="t", arguments="{}"),),
+            ),) + base[2:],
             base[:1]
             + (
                 AdapterMessage(

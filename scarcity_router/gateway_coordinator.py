@@ -1213,6 +1213,12 @@ class GatewayApplication:
             )
         final = messages[-1]
         assistant = messages[-2]
+        if assistant.reasoning is not None:
+            raise GatewayError.invalid_request(
+                "the suspended backend cannot preserve assistant reasoning history",
+                code="continuation_mismatch",
+                param=f"messages[{len(messages) - 2}].reasoning_content",
+            )
         if (
             final.role != "tool"
             or final.tool_call_id != record.continuation_token

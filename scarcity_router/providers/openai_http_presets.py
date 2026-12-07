@@ -218,6 +218,7 @@ DEEPSEEK_PRESET = ProviderPreset(
         # Chat-Prefix-Completion feature on the beta base URL only — the
         # production surface is response-only.
         reasoning_output_policy="reasoning_content",
+        reasoning_history_policy="reject",
         reasoning_value_map={
             "minimal": "low",  # DeepSeek's own documented mapping
             "low": "low",

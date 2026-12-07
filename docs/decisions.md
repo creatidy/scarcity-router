@@ -5231,6 +5231,9 @@ neither is a new live check of the current deployment.
 
 ### D-064 — Provider reasoning output: preserve through one normalized representation or fail closed
 
+- **2026-12-07 amendment:** The response-only history rule in points 4 and 5
+  is superseded by D-089 below. The remaining output, privacy and transport
+  guarantees remain in force.
 - **Status:** Accepted (issue #158; branch `translation/reasoning-output-semantics`; PR #160).
   Numbered D-062 at recording time from the then-current `develop` frontier;
   renumbered to **D-063** after merged PR #159 took D-062 for the
@@ -6962,3 +6965,22 @@ installation prerequisites. Historical evidence and review outcomes remain.
   failure-recovery evidence UNPROVED. Current workflow capabilities and gaps
   must be checked rather than inferred from this policy; this decision does not
   itself change CI, create an issue, or authorize release/deployment.
+
+## D-089: Reasoning History By Default (#283, 2026-12-07)
+
+- **Authority:** Adrian's direct owner decision in this conversation on
+  2026-12-07 changes D-064. This records the decision, not a claim that every
+  provider or client has been verified to support it.
+- **Decision:** Preserve assistant `reasoning_content` in request history by
+  default, without an operator or client opt-in, except for providers known not
+  to support it. Supersede D-064's response-only request-history refusal, not its
+  opaque output, privacy, bounded validation or no-silent-loss guarantees.
+  Translate the normalized field to the provider's corresponding form where
+  necessary. An unsupported or unrepresentable history must fail explicitly,
+  never be discarded, merged into content, or cause an unauthorized route change.
+- **Boundary:** Accept the supported field only on valid assistant messages;
+  keep rejecting unknown fields and malformed shapes. Account for reasoning in
+  applicable bounds and continuation identity. Generation defaults are separate
+  from preserving reasoning already present. Evidence for each actual backend,
+  including the Strata/Kilo tool round trip, must be reported honestly rather
+  than inferred from this default policy.

@@ -349,6 +349,13 @@ class WorkerSession:
         written after being sent (the worker MAY have received it --
         ambiguous).
         """
+        if (self._state.negotiated_version or 0) < 4 and any(
+            item.reasoning is not None for item in message.call.messages
+        ):
+            raise WorkerDispatchError(
+                "reasoning_history_unsupported",
+                "reasoning history requires worker protocol version 4",
+            )
         with self._endpoint._lock:  # pyright: ignore[reportPrivateUsage] - same-program endpoint seam
             if self._state.closed:
                 raise WorkerDispatchError(

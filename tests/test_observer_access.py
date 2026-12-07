@@ -103,6 +103,46 @@ class ObserverAccessTests(ServerHarness):
         first_frame = next(line[6:] for line in response.splitlines() if line.startswith("data: {"))
         request_id = cast(dict[str, object], json.loads(first_frame))["id"]
 
+        provider.enqueue_stream([
+            {"choices": [{"index": 0, "delta": {"reasoning_content": "reason"}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call-test",
+                "type": "function", "function": {"name": "read_marker", "arguments": "{}"}}]},
+                "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+        ])
+        tool = {"type": "function", "function": {"name": "read_marker", "parameters": {"type": "object"}}}
+        initial = {"model": f"sr-pin:{resource_id}/strata/{STRATA_COMPACT_MODEL}/unconfigured",
+                   "stream": True, "tools": [tool], "messages": [{"role": "user", "content": "read"}]}
+        with patch("scarcity_router.providers.openai_http_adapter.datetime", wraps=datetime) as clock:
+            cast(Mock, clock.now).return_value = datetime.fromisoformat(T_NOW)
+            status, streamed, _ = self.exchange("POST", "/v1/chat/completions", initial,
+                headers={"Authorization": f"Bearer {self.client_key}"}, with_session=False)
+        self.assertEqual(200, status, streamed)
+        assert isinstance(streamed, str)
+        self.assertIn('"reasoning_content":"reason"', streamed.replace(" ", ""))
+        self.assertIn("call-test", streamed)
+        provider.enqueue_stream([
+            {"choices": [{"index": 0, "delta": {"content": "completed"}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        ])
+        continued = {**initial, "messages": [
+            {"role": "user", "content": "read"},
+            {"role": "assistant", "content": None, "reasoning_content": "reason", "tool_calls": [
+                {"id": "call-test", "type": "function", "function": {"name": "read_marker", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "call-test", "content": "marker"},
+        ]}
+        with patch("scarcity_router.providers.openai_http_adapter.datetime", wraps=datetime) as clock:
+            cast(Mock, clock.now).return_value = datetime.fromisoformat(T_NOW)
+            status, completed, _ = self.exchange("POST", "/v1/chat/completions", continued,
+                headers={"Authorization": f"Bearer {self.client_key}"}, with_session=False)
+        self.assertEqual(200, status, completed)
+        assert isinstance(completed, str)
+        self.assertIn("completed", completed)
+        sent = cast(dict[str, object], provider.last_request.json)
+        sent_messages = cast(list[dict[str, object]], sent["messages"])
+        self.assertEqual("reason", sent_messages[-2]["reasoning_content"])
+        self.assertEqual("marker", sent_messages[-1]["content"])
+
         def lookup(key: object, identifier: object = request_id) -> tuple[int, object]:
             http_status, body, _ = self.exchange("POST", "/observer/v1/execution", {"request_id": identifier},
                 headers={"Authorization": f"Bearer {key}"}, with_session=False)

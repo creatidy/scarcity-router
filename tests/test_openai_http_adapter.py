@@ -377,6 +377,7 @@ class StreamingTest(AdapterTestCase):
         adapter = make_adapter(make_binding(self.server, STRATA_PRESET, with_credential=False,
                                             wire_model=STRATA_COMPACT_MODEL))
         self.server.enqueue_stream([
+            {"choices": [{"index": 0, "delta": {"reasoning_content": "synthetic reasoning"}}]},
             {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call-marker",
                 "type": "function", "function": {"name": "read_marker", "arguments": "{}"}}]}}]},
             completion_frame(finish_reason="tool_calls"), completion_frame(usage=USAGE),
@@ -385,6 +386,7 @@ class StreamingTest(AdapterTestCase):
         self.assertEqual("tool_calls", first.finish_reason)
         assert first.message is not None
         self.assertEqual("call-marker", first.message.tool_calls[0].id)
+        self.assertEqual("synthetic reasoning", first.message.reasoning)
         self.server.enqueue_stream([completion_frame(text="synthetic marker"), completion_frame(finish_reason="stop")])
         follow_up = replace(initial, messages=initial.messages + (first.message, AdapterMessage(
             role="tool", tool_call_id="call-marker", content="synthetic marker",
@@ -394,6 +396,7 @@ class StreamingTest(AdapterTestCase):
         self.assertEqual("synthetic marker", completed.message.content)
         wire = cast(dict[str, object], self.server.last_request.json)
         messages = cast(list[dict[str, object]], wire["messages"])
+        self.assertEqual("synthetic reasoning", messages[-2]["reasoning_content"])
         self.assertEqual({"role": "tool", "tool_call_id": "call-marker", "content": "synthetic marker"}, messages[-1])
 
 

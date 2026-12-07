@@ -212,6 +212,7 @@ class TranslationPolicy:
     response_format_policy: str
     reasoning_policy: str
     reasoning_output_policy: str = "none"
+    reasoning_history_policy: str = "pass"
     reasoning_value_map: Mapping[str, str] = field(
         default_factory=lambda: dict[str, str]()
     )
@@ -272,6 +273,8 @@ class TranslationPolicy:
             raise ValueError(
                 "translation_policy.reasoning_output_policy: unsupported policy"
             )
+        if self.reasoning_history_policy not in ("pass", "reject"):
+            raise ValueError("translation_policy.reasoning_history_policy: unsupported policy")
         for requested, provider_value in self.reasoning_value_map.items():
             if requested not in REQUEST_EFFORTS:
                 raise ValueError(
@@ -306,15 +309,13 @@ def _wire_message(message: AdapterMessage, policy: TranslationPolicy) -> dict[st
             "preset does not evidence the 'developer' role; the message was "
             + "refused rather than silently rewritten"
         )
-    if message.reasoning is not None:
-        # Reasoning output is response-only (issue #158): no preset
-        # evidences reasoning re-injection into request history, so a
-        # dispatch carrying it is refused rather than silently dropped.
-        raise TranslationError(
-            "reasoning output is response-only; request history carries no "
-            + "evidenced reasoning field"
-        )
     wire: dict[str, object] = {"role": role, "content": message.content}
+    if message.reasoning is not None:
+        if role != "assistant":
+            raise TranslationError("reasoning history requires an assistant message")
+        if policy.reasoning_history_policy == "reject":
+            raise TranslationError("reasoning history is unsupported by this provider preset")
+        wire["reasoning_content"] = message.reasoning
     if message.name is not None:
         wire["name"] = message.name
     if message.tool_call_id is not None:
