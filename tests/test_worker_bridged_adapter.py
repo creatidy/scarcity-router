@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from collections.abc import Callable
 from pathlib import Path
 from typing import cast, override
@@ -40,6 +41,7 @@ from scarcity_router.gateway_adapters import (  # noqa: E402
     AdapterCall,
     AdapterMessage,
     AdapterPermanentError,
+    AdapterReasoningHistoryUnsupported,
     AdapterResult,
     AdapterStreamChunk,
     AdapterTimeoutError,
@@ -62,6 +64,7 @@ from scarcity_router.worker_endpoint import (
     AttemptOutcome,
     PendingAttempt,
     WorkerEndpoint,
+    WorkerDispatchError,
 )
 from scarcity_router.worker_identity_store import WorkerIdentityStore  # noqa: E402
 from scarcity_router.worker_protocol import (  # noqa: E402
@@ -402,6 +405,17 @@ class AdapterDispatchRejectionTests(unittest.TestCase):
         with self.assertRaises(AdapterPermanentError):
             _ = adapter.execute(make_call(), make_context())
         # Nothing was ever sent to the worker.
+        self.assertEqual(0, self.world.worker.received_execute_count)
+
+    def test_unsupported_worker_history_is_typed_before_dispatch(self) -> None:
+        adapter = WorkerBridgedAdapter(self.world.endpoint, resource_adapter_map={RESOURCE_ID: ADAPTER_ID})
+        failure = WorkerDispatchError("reasoning_history_unsupported", "private detail")
+        for stream in (False, True):
+            with self.subTest(stream=stream), patch.object(
+                self.world.endpoint, "submit_execute_for_resource", side_effect=failure
+            ), self.assertRaises(AdapterReasoningHistoryUnsupported) as caught:
+                _ = adapter.execute(make_call(stream=stream), make_context())
+            self.assertNotIn("private detail", str(caught.exception))
         self.assertEqual(0, self.world.worker.received_execute_count)
 
     def test_worker_offline_is_permanent_before_dispatch(self) -> None:

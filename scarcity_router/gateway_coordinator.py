@@ -82,6 +82,7 @@ from .gateway_adapters import (
     AdapterCall,
     AdapterMessage,
     AdapterPermanentError,
+    AdapterReasoningHistoryUnsupported,
     AdapterRegistry,
     AdapterResult,
     AdapterStreamChunk,
@@ -1006,6 +1007,13 @@ class GatewayApplication:
                 + "retried; backend usage may have been consumed",
                 code="ambiguous_execution_state",
                 http_status=500,
+            ) from None
+        except AdapterReasoningHistoryUnsupported:
+            self._write_audit(state, RESULT_FAILED, ("reasoning_history_unsupported",))
+            raise GatewayError.invalid_request(
+                "the selected execution path cannot preserve assistant reasoning history",
+                code="reasoning_history_unsupported",
+                param="messages",
             ) from None
         except AdapterPermanentError:
             self._write_audit(state, RESULT_FAILED, ("backend_failure",))

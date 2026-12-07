@@ -154,6 +154,10 @@ class TranslationError(Exception):
     """
 
 
+class ReasoningHistoryUnsupported(TranslationError):
+    """A preset cannot represent assistant reasoning history."""
+
+
 # ── Translation policy ────────────────────────────────────────────────────────
 
 
@@ -314,7 +318,7 @@ def _wire_message(message: AdapterMessage, policy: TranslationPolicy) -> dict[st
         if role != "assistant":
             raise TranslationError("reasoning history requires an assistant message")
         if policy.reasoning_history_policy == "reject":
-            raise TranslationError("reasoning history is unsupported by this provider preset")
+            raise ReasoningHistoryUnsupported("reasoning history is unsupported by this provider preset")
         wire["reasoning_content"] = message.reasoning
     if message.name is not None:
         wire["name"] = message.name

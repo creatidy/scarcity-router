@@ -47,6 +47,7 @@ from .gateway_adapters import (
     AdapterCall,
     AdapterMessage,
     AdapterPermanentError,
+    AdapterReasoningHistoryUnsupported,
     AdapterResult,
     AdapterStreamChunk,
     AdapterTimeoutError,
@@ -184,6 +185,8 @@ class WorkerBridgedAdapter:
                 raise AdapterAmbiguousError(
                     "the execute request could not be delivered deterministically"
                 ) from None
+            if exc.code == "reasoning_history_unsupported":
+                raise AdapterReasoningHistoryUnsupported() from None
             if exc.code == "duplicate_attempt":
                 raise AdapterPermanentError(
                     "an attempt with this id is already in flight"

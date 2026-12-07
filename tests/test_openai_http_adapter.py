@@ -29,6 +29,7 @@ from scarcity_router.gateway_adapters import (
     CHUNK_USAGE,
     AdapterMessage,
     AdapterPermanentError,
+    AdapterReasoningHistoryUnsupported,
     AdapterRegistry,
     AdapterResult,
     AdapterStreamChunk,
@@ -402,6 +403,19 @@ class StreamingTest(AdapterTestCase):
 
 class TranslationPolicyEnforcementTest(AdapterTestCase):
     """Unevidenced request features are refused BEFORE any byte is sent."""
+
+    def test_deepseek_reasoning_history_is_typed_before_sending(self) -> None:
+        binding = make_binding(self.server, preset("deepseek"), resource_id="deepseek-http")
+        adapter = make_adapter(binding)
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                call = replace(make_call(resource_id="deepseek-http", provider="deepseek",
+                                         model="deepseek-chat", stream=stream),
+                               messages=(AdapterMessage(role="assistant", content="answer",
+                                                        reasoning="SYNTHETIC-PRIVATE"),))
+                with self.assertRaises(AdapterReasoningHistoryUnsupported):
+                    _ = adapter.execute(call, make_context())
+        self.assertEqual(self.server.request_count, 0)
 
     def test_deepseek_preset_refuses_json_schema_before_sending(self) -> None:
         binding = make_binding(

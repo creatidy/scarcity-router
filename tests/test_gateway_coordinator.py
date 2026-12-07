@@ -25,6 +25,7 @@ from unittest.mock import patch
 from scarcity_router.errors import CapacityValidationError
 from scarcity_router.gateway_adapters import (
     AdapterRegistry,
+    AdapterReasoningHistoryUnsupported,
     AdapterStreamChunk,
     ClientDisconnectedError,
 )
@@ -353,6 +354,21 @@ class StreamingLifecycleTests(unittest.TestCase):
 
 
 class FailureSafetyTests(unittest.TestCase):
+    def test_unsupported_history_is_typed_for_streaming_and_nonstreaming(self) -> None:
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                adapter = ScriptedAdapter()
+                application = make_application(adapters=[adapter])
+                request = parse_chat_request({"model": "deep-coding", "stream": stream,
+                    "messages": [{"role": "assistant", "content": "answer",
+                                  "reasoning_content": "SYNTHETIC-PRIVATE"}]})
+                with patch.object(adapter, "execute", side_effect=AdapterReasoningHistoryUnsupported()), \
+                     self.assertRaises(GatewayError) as caught:
+                    _ = application.execute(client_id=CLIENT_ID, request=request)
+                self.assertEqual(caught.exception.http_status, 400)
+                self.assertEqual(caught.exception.code, "reasoning_history_unsupported")
+                self.assertNotIn("SYNTHETIC-PRIVATE", str(caught.exception))
+
     def test_dispatch_failure_fails_closed_without_cross_target_reroute(self) -> None:
         failing = ScriptedAdapter(behavior=permanent_failure_behavior())
         worker = ScriptedAdapter(

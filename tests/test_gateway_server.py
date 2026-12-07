@@ -24,6 +24,7 @@ from typing import cast, override
 from scarcity_router.gateway_adapters import (
     CHUNK_TEXT_DELTA,
     AdapterCall,
+    AdapterReasoningHistoryUnsupported,
     AdapterResult,
     AdapterStreamChunk,
     CallObservation,
@@ -445,6 +446,25 @@ class SurfaceTests(ServerHarness):
         self.assertEqual(response.status, 404)
         payload = cast("dict[str, object]", json.loads(response.read()))
         self.assertEqual(as_dict(payload["error"])["code"], "model_not_found")
+
+    def test_unsupported_reasoning_history_is_a_safe_http_error(self) -> None:
+        def refuse(call: AdapterCall, context: ExecutionContext) -> AdapterResult:
+            _ = call, context
+            raise AdapterReasoningHistoryUnsupported("SYNTHETIC-PRIVATE")
+
+        port = self.make_server(adapters=[ScriptedAdapter(behavior=refuse)])
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                response = self.post_chat(port, {
+                    "model": "deep-coding", "stream": stream,
+                    "messages": [{"role": "assistant", "content": "answer",
+                                  "reasoning_content": "SYNTHETIC-PRIVATE"}],
+                })
+                self.assertEqual(response.status, 400)
+                body = response.read().decode("utf-8")
+                self.assertNotIn("SYNTHETIC-PRIVATE", body)
+                payload = cast("dict[str, object]", json.loads(body))
+                self.assertEqual(as_dict(payload["error"])["code"], "reasoning_history_unsupported")
 
     def test_multi_turn_tool_round_trip_over_http(self) -> None:
         adapter = ScriptedAdapter(behavior=tool_call_behavior())

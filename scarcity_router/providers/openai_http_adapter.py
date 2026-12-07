@@ -87,6 +87,7 @@ from ..gateway_adapters import (
     AdapterAmbiguousError,
     AdapterMessage,
     AdapterPermanentError,
+    AdapterReasoningHistoryUnsupported,
     AdapterResult,
     AdapterStreamChunk,
     AdapterTimeoutError,
@@ -100,6 +101,7 @@ from .openai_http_core import (
     SseStreamParser,
     ToolCallAccumulator,
     TranslationError,
+    ReasoningHistoryUnsupported,
     build_chat_completion_request,
     interpret_stream_frame,
     parse_chat_completion_response,
@@ -323,6 +325,8 @@ class OpenAICompatibleHttpAdapter:
                 binding.preset.policy,
                 wire_model=binding.wire_model,
             )
+        except ReasoningHistoryUnsupported:
+            raise AdapterReasoningHistoryUnsupported() from None
         except TranslationError as exc:
             raise AdapterPermanentError(str(exc)) from None
         payload = json.dumps(request_body, allow_nan=False).encode("utf-8")

@@ -566,6 +566,10 @@ class AdapterPermanentError(Exception):
     """
 
 
+class AdapterReasoningHistoryUnsupported(AdapterPermanentError):
+    """The selected execution path cannot preserve assistant reasoning history."""
+
+
 class AdapterAmbiguousError(Exception):
     """The adapter cannot tell whether the backend consumed the request.
 
