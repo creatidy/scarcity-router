@@ -249,6 +249,18 @@ class SourceRegistry:
     def has_source(self, source_id: str) -> bool:
         return source_id in self._sources
 
+    def accepts_source_inventory(self, worker_id: str, inventory: SourceInventory) -> bool:
+        state = self._sources.get(inventory.source_id)
+        return bool(
+            state is not None and worker_id == state.config.worker_id
+            and inventory.kind == state.config.kind
+            and inventory.adapter_id == f"{_ADAPTER_PREFIX_BY_KIND[state.config.kind]}:{state.config.source_id}"
+        )
+
+    def authenticated_miss_count(self, source_id: str, model: str) -> int:
+        state = self._sources.get(source_id)
+        return 0 if state is None else state.miss_counts.get(model, 0)
+
     # ── the adoption path ─────────────────────────────────────────────
 
     def apply_inventory(self, inventory: ModelInventoryReport) -> tuple[AdoptionDecision, ...]:
@@ -262,11 +274,7 @@ class SourceRegistry:
         decisions: list[AdoptionDecision] = []
         for source_inventory in inventory.sources:
             state = self._sources.get(source_inventory.source_id)
-            if (state is None or inventory.worker_id != state.config.worker_id
-                    or source_inventory.kind != state.config.kind
-                    or source_inventory.adapter_id != (
-                        f"{_ADAPTER_PREFIX_BY_KIND[state.config.kind]}:{state.config.source_id}"
-                    )):
+            if state is None or not self.accepts_source_inventory(inventory.worker_id, source_inventory):
                 continue
             state.inventory = source_inventory
             decisions.extend(self._decide(state, source_inventory))

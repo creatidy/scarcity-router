@@ -613,6 +613,7 @@ class AuditRetention:
 
 _EMPTY_ALIAS_BINDINGS: Mapping[str, ClientRoutingProfile] = MappingProxyType({})
 _EMPTY_CLIENT_GRANTS: Mapping[str, ClientAuthorization] = MappingProxyType({})
+_EMPTY_SCOPED_SOURCE_MISSES: Mapping[str, int] = MappingProxyType({})
 
 
 @dataclass(frozen=True)
@@ -635,6 +636,7 @@ class ServerConfiguration:
     audit_retention: AuditRetention = field(default_factory=AuditRetention)
     pairing_code_ttl_seconds: int = _DEFAULT_PAIRING_CODE_TTL_SECONDS
     session_ttl_seconds: int = _DEFAULT_SESSION_TTL_SECONDS
+    scoped_source_misses: Mapping[str, int] = field(default=_EMPTY_SCOPED_SOURCE_MISSES)
 
     def __post_init__(self) -> None:
         if self.pairing_code_ttl_seconds < 1:
@@ -678,6 +680,15 @@ class ServerConfiguration:
         for client_id, grant in self.client_authorizations.items():
             _ = v_safe_id(client_id, "server_config.client_authorization")
             _instance_of(grant, ClientAuthorization)
+        scoped_source_ids = {
+            resource.resource_id for grant in self.client_authorizations.values()
+            for resource in (grant.allowed_resources or ()) if resource.channel == "worker_bridged"
+        }
+        for resource_id, misses in self.scoped_source_misses.items():
+            _ = v_safe_id(resource_id, "server_config.scoped_source_misses")
+            _ = v_int(misses, "server_config.scoped_source_misses", lo=1)
+            if misses > 2 or resource_id not in scoped_source_ids:
+                raise ServerConfigError("scoped source misses must refer to an active scoped grant and be below retirement")
 
     @classmethod
     def neutral(cls) -> "ServerConfiguration":
@@ -696,6 +707,7 @@ class ServerConfiguration:
                 "sources",
                 "aliases",
                 "client_authorizations",
+                "scoped_source_misses",
                 "admin_constraints",
                 "limits",
                 "audit_retention",
@@ -745,12 +757,20 @@ class ServerConfiguration:
             authorizations[v_safe_id(client_id, "server_configuration.client_id")] = (
                 ClientAuthorization.from_dict(raw)
             )
+        raw_misses = dd.get("scoped_source_misses", {})
+        misses = {
+            v_safe_id(resource_id, "server_configuration.scoped_source_misses"): v_int(
+                value, "server_configuration.scoped_source_misses", lo=1
+            )
+            for resource_id, value in v_str_object_mapping(raw_misses, "server_configuration.scoped_source_misses").items()
+        }
         return cls(
             providers=providers,
             resources=resources,
             sources=sources,
             aliases=aliases,
             client_authorizations=authorizations,
+            scoped_source_misses=misses,
             admin_constraints=(
                 AdministratorConstraints.from_dict(dd["admin_constraints"])
                 if "admin_constraints" in dd
@@ -804,6 +824,8 @@ class ServerConfiguration:
                 client_id: grant.to_dict()
                 for client_id, grant in self.client_authorizations.items()
             }
+        if self.scoped_source_misses:
+            document["scoped_source_misses"] = dict(self.scoped_source_misses)
         if self.admin_constraints.to_dict():
             document["admin_constraints"] = self.admin_constraints.to_dict()
         if self.limits.to_dict() != GatewayLimits().to_dict():

@@ -665,6 +665,114 @@ class ClientKeyAdministrationTests(ServerHarness):
         self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
         self.assertEqual((), self.plane._current_execution_authority(self.client_id)[2].allowed_resources)  # pyright: ignore[reportPrivateUsage]
 
+    def test_scoped_missing_model_counts_survive_repeated_restarts_and_deny_reappearance(self) -> None:
+        present, missing, worker, resource_id = self._prepare_scoped_source()
+        legacy_grants = dict(self.plane.configuration.client_authorizations)
+        legacy_grants["legacy-client"] = ClientAuthorization()
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(replace(self.plane.configuration, client_authorizations=legacy_grants))  # pyright: ignore[reportPrivateUsage]
+        self._restart_with_data()
+        for expected in (1, 2):
+            with patch.object(self.plane, "_worker_id_exists", return_value=True):
+                _ = self.plane.apply_combined_worker_report(worker, (missing,))
+            self.assertEqual(expected, self.plane.configuration.scoped_source_misses[resource_id])
+            self.assertTrue(self.plane.configuration.client_authorizations[self.client_id].allowed_resources)
+            self._restart_with_data()
+            self.assertEqual(expected, self.plane.configuration.scoped_source_misses[resource_id])
+        before_retirement = self.plane.store.current_observer_resource_epoch()
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(worker, (missing,))
+            self.assertGreater(self.plane.store.current_observer_resource_epoch(), before_retirement)
+            _ = self.plane.apply_combined_worker_report(worker, (present,))
+        self.assertEqual((), self.plane.configuration.client_authorizations[self.client_id].allowed_resources)
+        self.assertEqual(ClientAuthorization(), self.plane.configuration.client_authorizations["legacy-client"])
+        self.assertNotIn(resource_id, self.plane.configuration.scoped_source_misses)
+        self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+        self._restart_with_data()
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(worker, (present,))
+        self.assertEqual((), self.plane._current_execution_authority(self.client_id)[2].allowed_resources)  # pyright: ignore[reportPrivateUsage]
+
+    def test_scoped_removed_effort_after_restart_stays_denied(self) -> None:
+        present, _missing, worker, resource_id = self._prepare_scoped_source()
+        self._restart_with_data()
+        changed = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
+            source_id="owned", adapter_id="codex:owned", kind="codex_subscription",
+            observed_at=canonical(T_EVAL), auth_state="authenticated", runtime_name="codex", runtime_version="1",
+            models=(DiscoveredModel("model", ("low",)),),
+        ),))
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(worker, (changed,))
+            _ = self.plane.apply_combined_worker_report(worker, (present,))
+        self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+        self.assertEqual((), self.plane.configuration.client_authorizations[self.client_id].allowed_resources)
+        self._restart_with_data()
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(worker, (present,))
+        self.assertEqual((), self.plane._current_execution_authority(self.client_id)[2].allowed_resources)  # pyright: ignore[reportPrivateUsage]
+
+    def test_new_scoped_grant_inherits_existing_authenticated_misses(self) -> None:
+        _present, missing, worker, resource_id = self._prepare_scoped_source()
+        grant = self.plane.configuration.client_authorizations[self.client_id]
+        grants = dict(self.plane.configuration.client_authorizations)
+        del grants[self.client_id]
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(replace(self.plane.configuration, client_authorizations=grants))  # pyright: ignore[reportPrivateUsage]
+            for _ in range(2):
+                _ = self.plane.apply_combined_worker_report(worker, (missing,))
+            self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+            grants = dict(self.plane.configuration.client_authorizations)
+            grants[self.client_id] = grant
+            self.plane._save_config(replace(self.plane.configuration, client_authorizations=grants))  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(2, self.plane.configuration.scoped_source_misses[resource_id])
+        self._restart_with_data()
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(worker, (missing,))
+        self.assertEqual((), self.plane.configuration.client_authorizations[self.client_id].allowed_resources)
+
+    def test_scoped_miss_count_ignores_unverified_and_resets_on_presence(self) -> None:
+        present, missing, worker, resource_id = self._prepare_scoped_source()
+        unavailable = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
+            source_id="owned", adapter_id="codex:owned", kind="codex_subscription",
+            observed_at=canonical(T_EVAL), auth_state="unverified", runtime_name="codex", runtime_version="1", models=(),
+        ),))
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(worker, (missing,))
+            _ = self.plane.service_add_provider(_provider_document(provider_id="unrelated"))
+            for _ in range(3):
+                _ = self.plane.apply_combined_worker_report(worker, (unavailable,))
+        self.assertEqual(1, self.plane.configuration.scoped_source_misses[resource_id])
+        self._restart_with_data()
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(worker, (present,))
+        self.assertNotIn(resource_id, self.plane.configuration.scoped_source_misses)
+        self.assertTrue(self.plane.configuration.client_authorizations[self.client_id].allowed_resources)
+
+    def test_scoped_miss_metadata_is_bounded_by_existing_grants(self) -> None:
+        _present, _missing, _worker, resource_id = self._prepare_scoped_source()
+        for invalid in ({resource_id: 0}, {resource_id: 3}, {"unknown:model:high": 1}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                _ = replace(self.plane.configuration, scoped_source_misses=invalid)
+
+    def test_scoped_missing_count_publication_failure_rolls_back(self) -> None:
+        _present, missing, worker, resource_id = self._prepare_scoped_source()
+        persisted = self.plane.store.load_configuration_document()
+        connection = self.plane.store._connection  # pyright: ignore[reportPrivateUsage]
+
+        def deny_event_insert(action: int, name: str | None, _a: str | None, _b: str | None, _c: str | None) -> int:
+            return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_INSERT and name == "producer_events" else sqlite3.SQLITE_OK
+
+        connection.set_authorizer(deny_event_insert)
+        try:
+            with patch.object(self.plane, "_worker_id_exists", return_value=True):
+                with self.assertRaises(ServerStoreError):
+                    _ = self.plane.apply_combined_worker_report(worker, (missing,))
+        finally:
+            connection.set_authorizer(None)
+        self.assertEqual(persisted, self.plane.store.load_configuration_document())
+        self.assertNotIn(resource_id, self.plane.configuration.scoped_source_misses)
+        self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+
     def test_scoped_source_survives_temporary_unavailability_and_restart_rederivation(self) -> None:
         present, _missing, worker, resource_id = self._prepare_scoped_source()
         before = self.plane.configuration.client_authorizations[self.client_id]

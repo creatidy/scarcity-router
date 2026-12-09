@@ -75,12 +75,21 @@ resource-lifecycle change, refresh the preview before issuing a key, even if the
 displayed fields appear unchanged. This may also require refreshing after an
 unrelated configuration change; it never broadens an existing grant.
 
+For source-backed scoped grants, the configuration retains only the bounded
+authenticated-miss counts needed to preserve retirement decisions across
+restarts. These counts apply solely to identities already in scoped grants; they
+are not an inventory or evidence of current availability. Three consecutive
+authenticated missing-model reports retire the scope; unverified reports do not
+count, while an authenticated report with the unchanged model resets the count.
+Removing an advertised effort from a still-present model invalidates that exact
+effort scope when the source adopts the remaining supported efforts.
+
 Removing or materially rebinding a selected resource, its endpoint, or its source
 permanently removes it from the scoped grant; a replacement requires a new key.
 Disabling and re-enabling an unchanged resource does not broaden the grant. An
 empty stored `allowed_resources` list authorizes no resources, while omission
-preserves legacy unrestricted behavior. Older readers reject this additive grant
-field, so do not downlevel a server with scoped keys. The one-time key display,
+preserves legacy unrestricted behavior. Older readers reject the additive grant
+and lifecycle fields, so do not downlevel a server with scoped keys. The one-time key display,
 hashed storage and revocation behavior remain unchanged.
 
 Console/CLI consume Router-owned authorized state and forward commands to

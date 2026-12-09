@@ -111,7 +111,7 @@ from .machine_api import (
 from .capacity import CapacityDiagnostic, CapacitySnapshot
 from .eligibility import ExecutionEligibility
 from .execution_assurance import ExecutionAssurance
-from .execution_sources import PLAN_LANE_VARIANT, SourceRegistry, add_configured_resources
+from .execution_sources import PLAN_LANE_VARIANT, RETIRE_AFTER_MISSES, SourceRegistry, add_configured_resources
 from .model_inventory import AUTH_UNPROBEABLE_KINDS, ModelInventoryReport, is_source_resource_id
 from .observer_contract import is_execution_request_id, is_route_decision_id, project_route_decision, project_snapshot
 from .resource_state import (
@@ -125,6 +125,7 @@ from .resource_state import (
     ResourceStateSnapshot,
     WorkerStateReport,
 )
+from .selection_types import REASONING_EFFORTS
 from .routing_core import (
     RouteDecision,
     AdministratorConstraints,
@@ -735,8 +736,9 @@ class ControlPlane:
         }
         if pending_scoped_invalidations is not None:
             pending_scoped_invalidations.update(scoped_invalidated)
-        elif scoped_invalidated:
-            updated = self._without_scoped_resources(self._config, scoped_invalidated)
+        else:
+            updated = self._reconcile_scoped_source_misses(self._config, (inventory,))
+            updated = self._without_scoped_resources(updated, scoped_invalidated)
             if updated != self._config:
                 self._save_config(updated)
         reported_source_ids = {source.source_id for source in inventory.sources}
@@ -876,8 +878,14 @@ class ControlPlane:
                     reported_at=report.reported_at, resources=applied,
                 )
                 self._apply_worker_report(accepted)
-                updated_config = self._without_scoped_resources(self._config, pending_scoped_invalidations)
+                updated_config = self._reconcile_scoped_source_misses(self._config, inventories)
+                updated_config = self._without_scoped_resources(updated_config, pending_scoped_invalidations)
                 if updated_config != self._config:
+                    before_scoped = {resource.resource_id for grant in self._config.client_authorizations.values()
+                                     for resource in (grant.allowed_resources or ())}
+                    after_scoped = {resource.resource_id for grant in updated_config.client_authorizations.values()
+                                    for resource in (grant.allowed_resources or ())}
+                    pending_observer_invalidations.update(before_scoped - after_scoped)
                     self._config = updated_config
                     self._rebuild_application()
                 self._publish_producer_change(
@@ -2955,8 +2963,49 @@ class ControlPlane:
             if retained != grant.allowed_resources:
                 authorizations[client_id] = replace(grant, allowed_resources=retained)
         return config if authorizations == config.client_authorizations else replace(
-            config, client_authorizations=authorizations
+            config, client_authorizations=authorizations,
+            scoped_source_misses={key: value for key, value in config.scoped_source_misses.items() if key not in resource_ids},
         )
+
+    def _reconcile_scoped_source_misses(
+        self, config: ServerConfiguration, inventories: tuple[ModelInventoryReport, ...],
+    ) -> ServerConfiguration:
+        """Retain authenticated miss counts only for identities in scoped grants."""
+        tracked: dict[str, set[ResourceIdentity]] = {}
+        for grant in config.client_authorizations.values():
+            for identity in grant.allowed_resources or ():
+                if identity.channel == "worker_bridged" and is_source_resource_id(identity.resource_id):
+                    tracked.setdefault(identity.resource_id, set()).add(identity)
+        misses = dict(config.scoped_source_misses)
+        invalidated: set[str] = set()
+        for inventory in inventories:
+            for source in inventory.sources:
+                if source.auth_state != "authenticated" or not self._source_registry.accepts_source_inventory(
+                    inventory.worker_id, source
+                ):
+                    continue
+                models = {model.slug: model for model in source.models}
+                for resource_id, identities in tracked.items():
+                    if resource_id.partition(":")[0] != source.source_id:
+                        continue
+                    if any(identity.model not in models for identity in identities):
+                        count = misses.get(resource_id, 0) + 1
+                        if count >= RETIRE_AFTER_MISSES:
+                            invalidated.add(resource_id)
+                            _ = misses.pop(resource_id, None)
+                        else:
+                            misses[resource_id] = count
+                        continue
+                    _ = misses.pop(resource_id, None)
+                    for identity in identities:
+                        efforts = models[identity.model].reasoning_efforts
+                        if (identity.variant is not None and any(effort in REASONING_EFFORTS for effort in efforts)
+                                and identity.variant not in efforts):
+                            invalidated.add(resource_id)
+                            break
+        updated = self._without_scoped_resources(config, invalidated)
+        misses = {key: value for key, value in misses.items() if key not in invalidated}
+        return updated if misses == updated.scoped_source_misses else replace(updated, scoped_source_misses=misses)
 
     @staticmethod
     def _client_route_binding(config: ServerConfiguration, resource_id: str) -> object:
@@ -3300,6 +3349,9 @@ class ControlPlane:
         session_ttl_seconds: int | None = None,
     ) -> ServerConfiguration:
         """One configuration record with the given fields replaced."""
+        grants = self._config.client_authorizations if client_authorizations is None else client_authorizations
+        scoped_ids = {resource.resource_id for grant in grants.values() for resource in (grant.allowed_resources or ())
+                      if resource.channel == "worker_bridged"}
         return ServerConfiguration(
             providers=(
                 self._config.providers if providers is None else providers
@@ -3309,11 +3361,8 @@ class ControlPlane:
             ),
             sources=(self._config.sources if sources is None else sources),
             aliases=self._config.aliases if aliases is None else aliases,
-            client_authorizations=(
-                self._config.client_authorizations
-                if client_authorizations is None
-                else client_authorizations
-            ),
+            client_authorizations=grants,
+            scoped_source_misses={key: value for key, value in self._config.scoped_source_misses.items() if key in scoped_ids},
             admin_constraints=(
                 self._config.admin_constraints
                 if admin_constraints is None
@@ -3376,7 +3425,21 @@ class ControlPlane:
             if retained != grant.allowed_resources:
                 scoped[client_id] = replace(grant, allowed_resources=retained)
         if scoped != config.client_authorizations:
-            config = replace(config, client_authorizations=scoped)
+            scoped_ids = {resource.resource_id for grant in scoped.values() for resource in (grant.allowed_resources or ())
+                          if resource.channel == "worker_bridged"}
+            config = replace(config, client_authorizations=scoped,
+                             scoped_source_misses={key: value for key, value in config.scoped_source_misses.items()
+                                                   if key in scoped_ids})
+        misses = dict(config.scoped_source_misses)
+        for grant in config.client_authorizations.values():
+            for identity in grant.allowed_resources or ():
+                if identity.channel != "worker_bridged":
+                    continue
+                count = self._source_registry.authenticated_miss_count(identity.resource_id.partition(":")[0], identity.model)
+                if count > misses.get(identity.resource_id, 0):
+                    misses[identity.resource_id] = count
+        if misses != config.scoped_source_misses:
+            config = replace(config, scoped_source_misses=misses)
         source_wide_invalidations: set[str] = set()
         allowed_model_changes: dict[str, set[str]] = {}
         removed_model_changes: dict[str, set[str]] = {}
