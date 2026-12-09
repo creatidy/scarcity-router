@@ -638,6 +638,54 @@ class ClientKeyAdministrationTests(ServerHarness):
             self.plane._save_config(replace(self.plane.configuration, client_authorizations=grants))  # pyright: ignore[reportPrivateUsage]
         return present, missing, worker, identity.resource_id
 
+    def test_scoped_source_survives_unrelated_model_policy_changes(self) -> None:
+        present, _missing, worker, resource_id = self._prepare_scoped_source()
+        grant = self.plane.configuration.client_authorizations[self.client_id]
+        evidence = {
+            "model": "other", "variant": "high", "runtime_version": "1.0.0", "input_tokens": 4096,
+            "evidence_ref": "local:test-attestation", "verified_at": "2026-09-01T00:00:00.000Z",
+            "valid_until": "2026-10-01T00:00:00.000Z",
+        }
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane.service_set_source_model_policy("owned", {"allowed_models": ["model", "other"]})
+            self.plane.service_set_source_model_policy("owned", {
+                "allowed_models": ["model", "other"], "context_evidence": [evidence],
+            })
+        self.assertEqual(grant, self.plane._current_execution_authority(self.client_id)[2])  # pyright: ignore[reportPrivateUsage]
+        self._restart_with_data()
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(worker, (present,))
+        self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+        self.assertEqual(grant, self.plane._current_execution_authority(self.client_id)[2])  # pyright: ignore[reportPrivateUsage]
+
+    def test_scoped_source_model_removal_and_readdition_stays_denied(self) -> None:
+        present, _missing, worker, resource_id = self._prepare_scoped_source()
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane.service_set_source_model_policy("owned", {"allowed_models": []})
+            self.plane.service_set_source_model_policy("owned", {"allowed_models": ["model"]})
+            _ = self.plane.apply_combined_worker_report(worker, (present,))
+        self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+        self.assertEqual((), self.plane._current_execution_authority(self.client_id)[2].allowed_resources)  # pyright: ignore[reportPrivateUsage]
+        self._restart_with_data()
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(worker, (present,))
+        self.assertEqual((), self.plane._current_execution_authority(self.client_id)[2].allowed_resources)  # pyright: ignore[reportPrivateUsage]
+
+    def test_scoped_source_rebinding_stays_denied_after_restart(self) -> None:
+        present, _missing, worker, _resource_id = self._prepare_scoped_source()
+        source = self.plane.configuration.source_by_id("owned")
+        assert source is not None
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(replace(  # pyright: ignore[reportPrivateUsage]
+                self.plane.configuration, sources=(replace(source, quota_pool_id="different-pool"),),
+            ))
+            self.plane._save_config(replace(self.plane.configuration, sources=(source,)))  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual((), self.plane.configuration.client_authorizations[self.client_id].allowed_resources)
+        self._restart_with_data()
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(worker, (present,))
+        self.assertEqual((), self.plane._current_execution_authority(self.client_id)[2].allowed_resources)  # pyright: ignore[reportPrivateUsage]
+
     def test_scoped_source_retirement_remains_denied_after_reappearance_and_restart(self) -> None:
         present, missing, worker, resource_id = self._prepare_scoped_source()
         preview = self.plane.client_routes_view()[0]

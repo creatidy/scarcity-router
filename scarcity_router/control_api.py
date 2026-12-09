@@ -3008,7 +3008,9 @@ class ControlPlane:
         return updated if misses == updated.scoped_source_misses else replace(updated, scoped_source_misses=misses)
 
     @staticmethod
-    def _client_route_binding(config: ServerConfiguration, resource_id: str) -> object:
+    def _client_route_binding(
+        config: ServerConfiguration, resource_id: str, identity: ResourceIdentity | None = None,
+    ) -> object:
         resource = config.resource_by_id(resource_id)
         if resource is not None:
             provider = config.provider_by_id(resource.endpoint_id) if resource.endpoint_id else None
@@ -3017,6 +3019,16 @@ class ControlPlane:
                     "worker_id": resource.worker_id, "local_adapter_id": resource.local_adapter_id, "endpoint": endpoint}
         for source in config.sources:
             if resource_id.startswith(source.source_id + ":"):
+                if identity is not None:
+                    variant = PLAN_LANE_VARIANT if identity.variant is None else identity.variant
+                    source = replace(
+                        source,
+                        allowed_models=tuple(model for model in source.allowed_models if model == identity.model),
+                        context_evidence=tuple(
+                            item for item in source.context_evidence
+                            if item.model == identity.model and item.variant == variant
+                        ),
+                    )
                 return source.to_dict()
         return None
 
@@ -3418,9 +3430,9 @@ class ControlPlane:
                 continue
             retained = tuple(
                 identity for identity in grant.allowed_resources
-                if self._client_route_binding(previous_config, identity.resource_id) is not None
-                and self._client_route_binding(previous_config, identity.resource_id)
-                == self._client_route_binding(config, identity.resource_id)
+                if self._client_route_binding(previous_config, identity.resource_id, identity) is not None
+                and self._client_route_binding(previous_config, identity.resource_id, identity)
+                == self._client_route_binding(config, identity.resource_id, identity)
             )
             if retained != grant.allowed_resources:
                 scoped[client_id] = replace(grant, allowed_resources=retained)
