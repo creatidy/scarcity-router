@@ -111,7 +111,7 @@ from .machine_api import (
 from .capacity import CapacityDiagnostic, CapacitySnapshot
 from .eligibility import ExecutionEligibility
 from .execution_assurance import ExecutionAssurance
-from .execution_sources import PLAN_LANE_VARIANT, SourceRegistry, add_configured_resources
+from .execution_sources import PLAN_LANE_VARIANT, RETIRE_AFTER_MISSES, SourceRegistry, add_configured_resources
 from .model_inventory import AUTH_UNPROBEABLE_KINDS, ModelInventoryReport, is_source_resource_id
 from .observer_contract import is_execution_request_id, is_route_decision_id, project_route_decision, project_snapshot
 from .resource_state import (
@@ -125,6 +125,7 @@ from .resource_state import (
     ResourceStateSnapshot,
     WorkerStateReport,
 )
+from .selection_types import REASONING_EFFORTS
 from .routing_core import (
     RouteDecision,
     AdministratorConstraints,
@@ -135,6 +136,7 @@ from .routing_core import (
     public_route_document,
     route_request,
     observer_candidate_is_visible,
+    administrator_resource_refusals,
 )
 from .selection_types import ModelCatalog, ModelIdentity
 from .config import resolve_default_selector_policy
@@ -701,6 +703,7 @@ class ControlPlane:
     @_producer_write
     def _apply_source_inventory(
         self, inventory: ModelInventoryReport, *, pending_observer_invalidations: set[str] | None = None,
+        pending_scoped_invalidations: set[str] | None = None,
     ) -> None:
         """The endpoint's validated inventory sink (D-053).
 
@@ -722,8 +725,22 @@ class ControlPlane:
         changed_derived = {resource_id for resource_id in (prior_registrations.keys() | current_registrations.keys())
                            if (_source_registration_incarnation_document(prior_registrations[resource_id])
                                if resource_id in prior_registrations else None)
-                           != (_source_registration_incarnation_document(current_registrations[resource_id])
-                               if resource_id in current_registrations else None)}
+                            != (_source_registration_incarnation_document(current_registrations[resource_id])
+                                if resource_id in current_registrations else None)}
+        authenticated_sources = {source.source_id for source in inventory.sources if source.auth_state == "authenticated"}
+        scoped_invalidated = {
+            resource_id for resource_id, prior in prior_registrations.items()
+            if resource_id.partition(":")[0] in authenticated_sources
+            and (resource_id not in current_registrations
+                 or current_registrations[resource_id].identity != prior.identity)
+        }
+        if pending_scoped_invalidations is not None:
+            pending_scoped_invalidations.update(scoped_invalidated)
+        else:
+            updated = self._reconcile_scoped_source_misses(self._config, (inventory,))
+            updated = self._without_scoped_resources(updated, scoped_invalidated)
+            if updated != self._config:
+                self._save_config(updated)
         reported_source_ids = {source.source_id for source in inventory.sources}
         retained_incarnations = self._store.observer_source_resource_incarnations(
             tuple(sorted(reported_source_ids))
@@ -808,6 +825,7 @@ class ControlPlane:
         with self._state_lock:
             self._publish_producer_change()
             old_sources = self._source_registry
+            old_config = self._config
             old_observations = self._observations
             old_application = self._application
             old_adapters = self._adapters
@@ -816,6 +834,7 @@ class ControlPlane:
             self._observations = dict(old_observations)
             self._publication_depth += 1
             pending_observer_invalidations: set[str] = set()
+            pending_scoped_invalidations: set[str] = set()
             try:
                 source_ids: set[str] = set()
                 for inventory in inventories:
@@ -835,7 +854,8 @@ class ControlPlane:
                     if inventory.worker_id != report.worker_id:
                         raise ValueError("inventory worker does not match report")
                     self._apply_source_inventory(inventory,
-                        pending_observer_invalidations=pending_observer_invalidations)
+                        pending_observer_invalidations=pending_observer_invalidations,
+                        pending_scoped_invalidations=pending_scoped_invalidations)
                 if not inventories:
                     assert old_application is not None
                     staged = copy.copy(old_application)
@@ -858,12 +878,24 @@ class ControlPlane:
                     reported_at=report.reported_at, resources=applied,
                 )
                 self._apply_worker_report(accepted)
+                updated_config = self._reconcile_scoped_source_misses(self._config, inventories)
+                updated_config = self._without_scoped_resources(updated_config, pending_scoped_invalidations)
+                if updated_config != self._config:
+                    before_scoped = {resource.resource_id for grant in self._config.client_authorizations.values()
+                                     for resource in (grant.allowed_resources or ())}
+                    after_scoped = {resource.resource_id for grant in updated_config.client_authorizations.values()
+                                    for resource in (grant.allowed_resources or ())}
+                    pending_observer_invalidations.update(before_scoped - after_scoped)
+                    self._config = updated_config
+                    self._rebuild_application()
                 self._publish_producer_change(
-                    observer_resource_ids=tuple(sorted(pending_observer_invalidations))
+                    observer_resource_ids=tuple(sorted(pending_observer_invalidations)),
+                    configuration_document=(self._config.to_document() if self._config != old_config else None),
                 )
                 return accepted
             except Exception:
                 self._source_registry = old_sources
+                self._config = old_config
                 self._observations = old_observations
                 self._application = old_application
                 self._adapters = old_adapters
@@ -973,14 +1005,23 @@ class ControlPlane:
     def _producer_cursor(self, sequence: int, payload: str) -> ProducerCursor:
         return ProducerCursor(self._producer_epoch, sequence, hashlib.sha256(payload.encode("utf-8")).hexdigest())
 
-    def _publish_producer_change(self, *, observer_resource_ids: tuple[str, ...] = ()) -> None:
+    def _publish_producer_change(
+        self, *, observer_resource_ids: tuple[str, ...] = (),
+        configuration_document: Mapping[str, object] | None = None,
+    ) -> None:
         if self._producer_faulted:
             raise ServerStoreError("producer requires restart after publication failure")
         try:
             self._store.check_producer_position(self._producer_epoch, self._producer_sequence)
             payload, semantic = self._producer_document()
-            if semantic != self._producer_semantic:
-                if observer_resource_ids:
+            if semantic != self._producer_semantic or configuration_document is not None:
+                if configuration_document is not None:
+                    sequence = self._store.append_producer_event(
+                        self._producer_epoch, payload, observer_resource_ids=observer_resource_ids,
+                        configuration_document=configuration_document,
+                        configuration_updated_at=format_utc(self._clock()),
+                    )
+                elif observer_resource_ids:
                     sequence = self._store.append_producer_event(
                         self._producer_epoch, payload, observer_resource_ids=observer_resource_ids,
                     )
@@ -2127,6 +2168,9 @@ class ControlPlane:
         if parts == ["clients"] and method == "GET":
             self._send_json(handler, HTTPStatus.OK, {"clients": self._clients_view()})
             return
+        if parts == ["client-routes"] and method == "GET":
+            self._send_json(handler, HTTPStatus.OK, {"routes": self.client_routes_view()})
+            return
         if parts == ["clients"] and method == "POST":
             document = self._require_json_body(handler)
             self._send_json(handler, HTTPStatus.OK, self.service_issue_client_key(document))
@@ -2213,6 +2257,7 @@ class ControlPlane:
     def service_logout(self, token: str) -> None:
         self._store.delete_session(hash_token(token))
 
+    @_state_locked
     def service_add_provider(self, document: Mapping[str, object]) -> str:
         try:
             provider = ProviderEndpointConfig.from_dict(
@@ -2254,6 +2299,7 @@ class ControlPlane:
             raise ControlHTTPError.invalid_request(str(exc)) from None
         return provider.provider_id
 
+    @_state_locked
     def service_remove_provider(self, provider_id: str) -> None:
         if self._config.provider_by_id(provider_id) is None:
             raise ControlHTTPError.not_found("unknown provider")
@@ -2353,6 +2399,7 @@ class ControlPlane:
             raise ControlHTTPError.invalid_request(str(exc)) from None
         return source.source_id
 
+    @_state_locked
     def service_remove_source(self, source_id: str) -> None:
         if self._config.source_by_id(source_id) is None:
             raise ControlHTTPError.not_found("unknown source")
@@ -2361,6 +2408,7 @@ class ControlPlane:
         )
         self._save_config(self._updated(sources=sources))
 
+    @_state_locked
     def service_set_source_model_policy(
         self, source_id: str, document: Mapping[str, object]
     ) -> None:
@@ -2466,6 +2514,7 @@ class ControlPlane:
             )
         return out
 
+    @_state_locked
     def service_remove_resource(self, resource_id: str) -> None:
         if self._config.resource_by_id(resource_id) is None:
             raise ControlHTTPError.not_found("unknown resource")
@@ -2476,6 +2525,7 @@ class ControlPlane:
         )
         self._save_config(self._updated(resources=resources))
 
+    @_state_locked
     def service_set_resource_enabled(self, resource_id: str, enabled: bool) -> None:
         if self._config.resource_by_id(resource_id) is None:
             raise ControlHTTPError.not_found("unknown resource")
@@ -2499,6 +2549,7 @@ class ControlPlane:
             # previously composed state.
             raise ControlHTTPError.invalid_request(str(exc)) from None
 
+    @_state_locked
     def service_put_alias(self, alias: str, document: Mapping[str, object]) -> None:
         try:
             _ = v_safe_id(alias, "alias")
@@ -2520,6 +2571,7 @@ class ControlPlane:
         aliases[alias] = profile
         self._save_config(self._updated(aliases=aliases))
 
+    @_state_locked
     def service_delete_alias(self, alias: str) -> None:
         if alias not in self._config.aliases:
             raise ControlHTTPError.not_found("unknown alias")
@@ -2530,12 +2582,30 @@ class ControlPlane:
         }
         self._save_config(self._updated(aliases=aliases))
 
+    @_state_locked
     def service_issue_client_key(self, document: Mapping[str, object]) -> dict[str, object]:
         role = document.get("role", "inference")
         if role not in ("inference", "observer"):
             raise ControlHTTPError.invalid_request("role must be inference or observer")
         if role == "observer" and document.get("authorization") is not None:
             raise ControlHTTPError.invalid_request("observer keys cannot have inference authorization")
+        resource_id = document.get("route_resource_id")
+        expected_resource: ResourceIdentity | None = None
+        if resource_id is None and any(key in document for key in ("route_resource_id", "expected_resource", "route_revision")):
+            raise ControlHTTPError.invalid_request("route selection requires route_resource_id")
+        if resource_id is not None:
+            if role != "inference" or document.get("authorization") is not None:
+                raise ControlHTTPError.invalid_request("route selection requires an inference key without an advanced grant")
+            if not isinstance(resource_id, str) or not resource_id:
+                raise ControlHTTPError.invalid_request("route_resource_id must identify a resource")
+            try:
+                expected_resource = ResourceIdentity.from_dict(document.get("expected_resource"))
+            except (ValueError, CapacityValidationError):
+                raise ControlHTTPError.invalid_request("expected_resource must be a current route identity") from None
+            if expected_resource.resource_id != resource_id:
+                raise ControlHTTPError.invalid_request("selected route does not match expected_resource")
+            if not isinstance(document.get("route_revision"), str):
+                raise ControlHTTPError.invalid_request("route_revision is required; refresh the route preview")
         observed_client = document.get("observe_route_client_id")
         if "observe_route_client_id" in document and (
             role != "observer" or not isinstance(observed_client, str)
@@ -2568,6 +2638,19 @@ class ControlPlane:
         ):
             raise ControlHTTPError.conflict(f"client id {client_id!r} already exists")
         authorization = document.get("authorization")
+        if resource_id is not None:
+            application = self.current_application()
+            snapshot = application.registry.registry_snapshot()
+            matches = [entry for entry in snapshot.entries if entry.identity.resource_id == resource_id]
+            if len(matches) != 1 or matches[0].identity != expected_resource:
+                raise ControlHTTPError.invalid_request("selected resource is unavailable; refresh and select a current route")
+            if document.get("route_revision") != self._client_route_revision(self._config, resource_id):
+                raise ControlHTTPError.invalid_request("selected route changed; refresh the route preview")
+            if administrator_resource_refusals(matches[0], application.admin_constraints):
+                raise ControlHTTPError.invalid_request("selected resource is restricted by administrator policy")
+            if not application.adapters.supports_resource(matches[0].identity):
+                raise ControlHTTPError.invalid_request("selected resource has no configured execution adapter")
+            authorization = ClientAuthorization(allowed_resources=(matches[0].identity,)).to_dict()
         if authorization is not None:
             try:
                 grant = ClientAuthorization.from_dict(authorization)
@@ -2855,6 +2938,109 @@ class ControlPlane:
 
     def clients_view(self) -> list[dict[str, object]]:
         return self._clients_view()
+
+    @_state_locked
+    def client_routes_view(self) -> list[dict[str, object]]:
+        application = self.current_application()
+        return [
+            {"identity": entry.identity.to_dict(), "route_revision": self._client_route_revision(
+                self._config, entry.identity.resource_id
+            ), "adapter_configured": application.adapters.supports_resource(entry.identity), "administrator_refusals": list(
+                administrator_resource_refusals(entry, application.admin_constraints)
+            )}
+            for entry in application.registry.registry_snapshot().entries
+        ]
+
+    @staticmethod
+    def _without_scoped_resources(config: ServerConfiguration, resource_ids: set[str]) -> ServerConfiguration:
+        if not resource_ids:
+            return config
+        authorizations = dict(config.client_authorizations)
+        for client_id, grant in authorizations.items():
+            if grant.allowed_resources is None:
+                continue
+            retained = tuple(identity for identity in grant.allowed_resources if identity.resource_id not in resource_ids)
+            if retained != grant.allowed_resources:
+                authorizations[client_id] = replace(grant, allowed_resources=retained)
+        return config if authorizations == config.client_authorizations else replace(
+            config, client_authorizations=authorizations,
+            scoped_source_misses={key: value for key, value in config.scoped_source_misses.items() if key not in resource_ids},
+        )
+
+    def _reconcile_scoped_source_misses(
+        self, config: ServerConfiguration, inventories: tuple[ModelInventoryReport, ...],
+    ) -> ServerConfiguration:
+        """Retain authenticated miss counts only for identities in scoped grants."""
+        tracked: dict[str, set[ResourceIdentity]] = {}
+        for grant in config.client_authorizations.values():
+            for identity in grant.allowed_resources or ():
+                if identity.channel == "worker_bridged" and is_source_resource_id(identity.resource_id):
+                    tracked.setdefault(identity.resource_id, set()).add(identity)
+        misses = dict(config.scoped_source_misses)
+        invalidated: set[str] = set()
+        for inventory in inventories:
+            for source in inventory.sources:
+                if source.auth_state != "authenticated" or not self._source_registry.accepts_source_inventory(
+                    inventory.worker_id, source
+                ):
+                    continue
+                models = {model.slug: model for model in source.models}
+                for resource_id, identities in tracked.items():
+                    if resource_id.partition(":")[0] != source.source_id:
+                        continue
+                    if any(identity.model not in models for identity in identities):
+                        count = misses.get(resource_id, 0) + 1
+                        if count >= RETIRE_AFTER_MISSES:
+                            invalidated.add(resource_id)
+                            _ = misses.pop(resource_id, None)
+                        else:
+                            misses[resource_id] = count
+                        continue
+                    _ = misses.pop(resource_id, None)
+                    for identity in identities:
+                        efforts = models[identity.model].reasoning_efforts
+                        if (identity.variant is not None and any(effort in REASONING_EFFORTS for effort in efforts)
+                                and identity.variant not in efforts):
+                            invalidated.add(resource_id)
+                            break
+        updated = self._without_scoped_resources(config, invalidated)
+        misses = {key: value for key, value in misses.items() if key not in invalidated}
+        return updated if misses == updated.scoped_source_misses else replace(updated, scoped_source_misses=misses)
+
+    @staticmethod
+    def _client_route_binding(
+        config: ServerConfiguration, resource_id: str, identity: ResourceIdentity | None = None,
+    ) -> object:
+        resource = config.resource_by_id(resource_id)
+        if resource is not None:
+            provider = config.provider_by_id(resource.endpoint_id) if resource.endpoint_id else None
+            endpoint = None if provider is None else {"adapter_id": provider.adapter_id, "base_url": provider.base_url}
+            return {"identity": resource.registration.identity.to_dict(), "endpoint_id": resource.endpoint_id,
+                    "worker_id": resource.worker_id, "local_adapter_id": resource.local_adapter_id, "endpoint": endpoint}
+        for source in config.sources:
+            if resource_id.startswith(source.source_id + ":"):
+                if identity is not None:
+                    variant = PLAN_LANE_VARIANT if identity.variant is None else identity.variant
+                    source = replace(
+                        source,
+                        allowed_models=tuple(model for model in source.allowed_models if model == identity.model),
+                        context_evidence=tuple(
+                            item for item in source.context_evidence
+                            if item.model == identity.model and item.variant == variant
+                        ),
+                    )
+                return source.to_dict()
+        return None
+
+    def _client_route_revision(self, config: ServerConfiguration, resource_id: str) -> str | None:
+        binding = self._client_route_binding(config, resource_id)
+        if binding is None:
+            return None
+        encoded = json.dumps(
+            {"binding": binding, "lifecycle_epoch": self._store.current_observer_resource_epoch()},
+            sort_keys=True, separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
 
     def workers_view(self) -> list[dict[str, object]]:
         return self._workers_view()
@@ -3175,6 +3361,9 @@ class ControlPlane:
         session_ttl_seconds: int | None = None,
     ) -> ServerConfiguration:
         """One configuration record with the given fields replaced."""
+        grants = self._config.client_authorizations if client_authorizations is None else client_authorizations
+        scoped_ids = {resource.resource_id for grant in grants.values() for resource in (grant.allowed_resources or ())
+                      if resource.channel == "worker_bridged"}
         return ServerConfiguration(
             providers=(
                 self._config.providers if providers is None else providers
@@ -3184,11 +3373,8 @@ class ControlPlane:
             ),
             sources=(self._config.sources if sources is None else sources),
             aliases=self._config.aliases if aliases is None else aliases,
-            client_authorizations=(
-                self._config.client_authorizations
-                if client_authorizations is None
-                else client_authorizations
-            ),
+            client_authorizations=grants,
+            scoped_source_misses={key: value for key, value in self._config.scoped_source_misses.items() if key in scoped_ids},
             admin_constraints=(
                 self._config.admin_constraints
                 if admin_constraints is None
@@ -3238,6 +3424,34 @@ class ControlPlane:
             config, provider_secret_reader=self._store.get_provider_secret
         )
         previous_config = self._config
+        scoped = dict(config.client_authorizations)
+        for client_id, grant in scoped.items():
+            if grant.allowed_resources is None:
+                continue
+            retained = tuple(
+                identity for identity in grant.allowed_resources
+                if self._client_route_binding(previous_config, identity.resource_id, identity) is not None
+                and self._client_route_binding(previous_config, identity.resource_id, identity)
+                == self._client_route_binding(config, identity.resource_id, identity)
+            )
+            if retained != grant.allowed_resources:
+                scoped[client_id] = replace(grant, allowed_resources=retained)
+        if scoped != config.client_authorizations:
+            scoped_ids = {resource.resource_id for grant in scoped.values() for resource in (grant.allowed_resources or ())
+                          if resource.channel == "worker_bridged"}
+            config = replace(config, client_authorizations=scoped,
+                             scoped_source_misses={key: value for key, value in config.scoped_source_misses.items()
+                                                   if key in scoped_ids})
+        misses = dict(config.scoped_source_misses)
+        for grant in config.client_authorizations.values():
+            for identity in grant.allowed_resources or ():
+                if identity.channel != "worker_bridged":
+                    continue
+                count = self._source_registry.authenticated_miss_count(identity.resource_id.partition(":")[0], identity.model)
+                if count > misses.get(identity.resource_id, 0):
+                    misses[identity.resource_id] = count
+        if misses != config.scoped_source_misses:
+            config = replace(config, scoped_source_misses=misses)
         source_wide_invalidations: set[str] = set()
         allowed_model_changes: dict[str, set[str]] = {}
         removed_model_changes: dict[str, set[str]] = {}

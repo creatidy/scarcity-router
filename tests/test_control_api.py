@@ -16,6 +16,7 @@ import hashlib
 import copy
 import http.client
 import json
+import sqlite3
 import threading
 import unittest
 from collections.abc import Callable
@@ -40,6 +41,7 @@ from scarcity_router.machine_api import (
 )
 from scarcity_router.remote import RemoteScarcityClient, RemoteServerConfig
 from scarcity_router.server_config import ResourceConfig, ServerConfiguration, SourceConfig
+from scarcity_router.server_store import ServerStoreError
 from scarcity_router.status import collect_status
 
 from tests.openai_http_fixtures import ScriptedProviderServer
@@ -606,6 +608,462 @@ class RemoteBridgeParityTests(ServerHarness):
 
 
 class ClientKeyAdministrationTests(ServerHarness):
+    def _restart_with_data(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=10)
+        self.plane.store.close()
+        self.plane: ControlPlane = self.make_plane(self.data_dir)
+        self._start_server()
+
+    def _prepare_scoped_source(self) -> tuple[ModelInventoryReport, ModelInventoryReport, WorkerStateReport, str]:
+        self.onboard()
+        source = SourceConfig("owned", "codex_subscription", "Synthetic", "worker-1", allowed_models=("model",))
+        def inventory(models: tuple[DiscoveredModel, ...], auth: str = "authenticated") -> ModelInventoryReport:
+            return ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
+                source_id="owned", adapter_id="codex:owned", kind="codex_subscription",
+                observed_at=canonical(T_EVAL), auth_state=auth, runtime_name="codex", runtime_version="1",
+                models=models,
+            ),))
+        present = inventory((DiscoveredModel("model", ("high",)),))
+        missing = inventory(())
+        worker = WorkerStateReport(schema_version=1, worker_id="worker-1", reported_at=canonical(T_EVAL), resources=())
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(replace(self.plane.configuration, sources=(source,)))  # pyright: ignore[reportPrivateUsage]
+            _ = self.plane.apply_combined_worker_report(worker, (present,))
+            entries = self.plane.current_application().registry.registry_snapshot().entries
+            identity = next(entry.identity for entry in entries if entry.identity.resource_id == "owned:model:high")
+            grants = dict(self.plane.configuration.client_authorizations)
+            grants[self.client_id] = ClientAuthorization(allowed_resources=(identity,))
+            self.plane._save_config(replace(self.plane.configuration, client_authorizations=grants))  # pyright: ignore[reportPrivateUsage]
+        return present, missing, worker, identity.resource_id
+
+    def test_scoped_source_survives_unrelated_model_policy_changes(self) -> None:
+        present, _missing, worker, resource_id = self._prepare_scoped_source()
+        grant = self.plane.configuration.client_authorizations[self.client_id]
+        evidence = {
+            "model": "other", "variant": "high", "runtime_version": "1.0.0", "input_tokens": 4096,
+            "evidence_ref": "local:test-attestation", "verified_at": "2026-09-01T00:00:00.000Z",
+            "valid_until": "2026-10-01T00:00:00.000Z",
+        }
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane.service_set_source_model_policy("owned", {"allowed_models": ["model", "other"]})
+            self.plane.service_set_source_model_policy("owned", {
+                "allowed_models": ["model", "other"], "context_evidence": [evidence],
+            })
+        self.assertEqual(grant, self.plane._current_execution_authority(self.client_id)[2])  # pyright: ignore[reportPrivateUsage]
+        self._restart_with_data()
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(worker, (present,))
+        self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+        self.assertEqual(grant, self.plane._current_execution_authority(self.client_id)[2])  # pyright: ignore[reportPrivateUsage]
+
+    def test_scoped_source_model_removal_and_readdition_stays_denied(self) -> None:
+        present, _missing, worker, resource_id = self._prepare_scoped_source()
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane.service_set_source_model_policy("owned", {"allowed_models": []})
+            self.plane.service_set_source_model_policy("owned", {"allowed_models": ["model"]})
+            _ = self.plane.apply_combined_worker_report(worker, (present,))
+        self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+        self.assertEqual((), self.plane._current_execution_authority(self.client_id)[2].allowed_resources)  # pyright: ignore[reportPrivateUsage]
+        self._restart_with_data()
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(worker, (present,))
+        self.assertEqual((), self.plane._current_execution_authority(self.client_id)[2].allowed_resources)  # pyright: ignore[reportPrivateUsage]
+
+    def test_scoped_source_rebinding_stays_denied_after_restart(self) -> None:
+        present, _missing, worker, _resource_id = self._prepare_scoped_source()
+        source = self.plane.configuration.source_by_id("owned")
+        assert source is not None
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(replace(  # pyright: ignore[reportPrivateUsage]
+                self.plane.configuration, sources=(replace(source, quota_pool_id="different-pool"),),
+            ))
+            self.plane._save_config(replace(self.plane.configuration, sources=(source,)))  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual((), self.plane.configuration.client_authorizations[self.client_id].allowed_resources)
+        self._restart_with_data()
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(worker, (present,))
+        self.assertEqual((), self.plane._current_execution_authority(self.client_id)[2].allowed_resources)  # pyright: ignore[reportPrivateUsage]
+
+    def test_scoped_source_retirement_remains_denied_after_reappearance_and_restart(self) -> None:
+        present, missing, worker, resource_id = self._prepare_scoped_source()
+        preview = self.plane.client_routes_view()[0]
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            for _ in range(2):
+                _ = self.plane.apply_combined_worker_report(worker, (missing,))
+                self.assertTrue(self.plane.configuration.client_authorizations[self.client_id].allowed_resources)
+            _ = self.plane.apply_combined_worker_report(worker, (missing,))
+            self.assertFalse(self.plane.current_application().registry.is_registered(resource_id))
+            self.assertEqual((), self.plane.configuration.client_authorizations[self.client_id].allowed_resources)
+            _ = self.plane.apply_combined_worker_report(worker, (present,))
+        self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+        self.assertEqual((), self.plane._current_execution_authority(self.client_id)[2].allowed_resources)  # pyright: ignore[reportPrivateUsage]
+        after = self.plane.client_routes_view()[0]
+        self.assertEqual(preview["identity"], after["identity"])
+        self.assertNotEqual(preview["route_revision"], after["route_revision"])
+        with self.assertRaisesRegex(ControlHTTPError, "selected route changed"):
+            _ = self.plane.service_issue_client_key({
+                "label": "stale source", "route_resource_id": resource_id,
+                "expected_resource": preview["identity"], "route_revision": preview["route_revision"],
+            })
+        self._restart_with_data()
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(worker, (present,))
+        self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+        self.assertEqual((), self.plane._current_execution_authority(self.client_id)[2].allowed_resources)  # pyright: ignore[reportPrivateUsage]
+
+    def test_scoped_missing_model_counts_survive_repeated_restarts_and_deny_reappearance(self) -> None:
+        present, missing, worker, resource_id = self._prepare_scoped_source()
+        legacy_grants = dict(self.plane.configuration.client_authorizations)
+        legacy_grants["legacy-client"] = ClientAuthorization()
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(replace(self.plane.configuration, client_authorizations=legacy_grants))  # pyright: ignore[reportPrivateUsage]
+        self._restart_with_data()
+        for expected in (1, 2):
+            with patch.object(self.plane, "_worker_id_exists", return_value=True):
+                _ = self.plane.apply_combined_worker_report(worker, (missing,))
+            self.assertEqual(expected, self.plane.configuration.scoped_source_misses[resource_id])
+            self.assertTrue(self.plane.configuration.client_authorizations[self.client_id].allowed_resources)
+            self._restart_with_data()
+            self.assertEqual(expected, self.plane.configuration.scoped_source_misses[resource_id])
+        before_retirement = self.plane.store.current_observer_resource_epoch()
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(worker, (missing,))
+            self.assertGreater(self.plane.store.current_observer_resource_epoch(), before_retirement)
+            _ = self.plane.apply_combined_worker_report(worker, (present,))
+        self.assertEqual((), self.plane.configuration.client_authorizations[self.client_id].allowed_resources)
+        self.assertEqual(ClientAuthorization(), self.plane.configuration.client_authorizations["legacy-client"])
+        self.assertNotIn(resource_id, self.plane.configuration.scoped_source_misses)
+        self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+        self._restart_with_data()
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(worker, (present,))
+        self.assertEqual((), self.plane._current_execution_authority(self.client_id)[2].allowed_resources)  # pyright: ignore[reportPrivateUsage]
+
+    def test_scoped_removed_effort_after_restart_stays_denied(self) -> None:
+        present, _missing, worker, resource_id = self._prepare_scoped_source()
+        self._restart_with_data()
+        changed = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
+            source_id="owned", adapter_id="codex:owned", kind="codex_subscription",
+            observed_at=canonical(T_EVAL), auth_state="authenticated", runtime_name="codex", runtime_version="1",
+            models=(DiscoveredModel("model", ("low",)),),
+        ),))
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(worker, (changed,))
+            _ = self.plane.apply_combined_worker_report(worker, (present,))
+        self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+        self.assertEqual((), self.plane.configuration.client_authorizations[self.client_id].allowed_resources)
+        self._restart_with_data()
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(worker, (present,))
+        self.assertEqual((), self.plane._current_execution_authority(self.client_id)[2].allowed_resources)  # pyright: ignore[reportPrivateUsage]
+
+    def test_new_scoped_grant_inherits_existing_authenticated_misses(self) -> None:
+        _present, missing, worker, resource_id = self._prepare_scoped_source()
+        grant = self.plane.configuration.client_authorizations[self.client_id]
+        grants = dict(self.plane.configuration.client_authorizations)
+        del grants[self.client_id]
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            self.plane._save_config(replace(self.plane.configuration, client_authorizations=grants))  # pyright: ignore[reportPrivateUsage]
+            for _ in range(2):
+                _ = self.plane.apply_combined_worker_report(worker, (missing,))
+            self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+            grants = dict(self.plane.configuration.client_authorizations)
+            grants[self.client_id] = grant
+            self.plane._save_config(replace(self.plane.configuration, client_authorizations=grants))  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(2, self.plane.configuration.scoped_source_misses[resource_id])
+        self._restart_with_data()
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(worker, (missing,))
+        self.assertEqual((), self.plane.configuration.client_authorizations[self.client_id].allowed_resources)
+
+    def test_scoped_miss_count_ignores_unverified_and_resets_on_presence(self) -> None:
+        present, missing, worker, resource_id = self._prepare_scoped_source()
+        unavailable = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
+            source_id="owned", adapter_id="codex:owned", kind="codex_subscription",
+            observed_at=canonical(T_EVAL), auth_state="unverified", runtime_name="codex", runtime_version="1", models=(),
+        ),))
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(worker, (missing,))
+            _ = self.plane.service_add_provider(_provider_document(provider_id="unrelated"))
+            for _ in range(3):
+                _ = self.plane.apply_combined_worker_report(worker, (unavailable,))
+        self.assertEqual(1, self.plane.configuration.scoped_source_misses[resource_id])
+        self._restart_with_data()
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(worker, (present,))
+        self.assertNotIn(resource_id, self.plane.configuration.scoped_source_misses)
+        self.assertTrue(self.plane.configuration.client_authorizations[self.client_id].allowed_resources)
+
+    def test_scoped_miss_metadata_is_bounded_by_existing_grants(self) -> None:
+        _present, _missing, _worker, resource_id = self._prepare_scoped_source()
+        for invalid in ({resource_id: 0}, {resource_id: 3}, {"unknown:model:high": 1}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                _ = replace(self.plane.configuration, scoped_source_misses=invalid)
+
+    def test_scoped_missing_count_publication_failure_rolls_back(self) -> None:
+        _present, missing, worker, resource_id = self._prepare_scoped_source()
+        persisted = self.plane.store.load_configuration_document()
+        connection = self.plane.store._connection  # pyright: ignore[reportPrivateUsage]
+
+        def deny_event_insert(action: int, name: str | None, _a: str | None, _b: str | None, _c: str | None) -> int:
+            return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_INSERT and name == "producer_events" else sqlite3.SQLITE_OK
+
+        connection.set_authorizer(deny_event_insert)
+        try:
+            with patch.object(self.plane, "_worker_id_exists", return_value=True):
+                with self.assertRaises(ServerStoreError):
+                    _ = self.plane.apply_combined_worker_report(worker, (missing,))
+        finally:
+            connection.set_authorizer(None)
+        self.assertEqual(persisted, self.plane.store.load_configuration_document())
+        self.assertNotIn(resource_id, self.plane.configuration.scoped_source_misses)
+        self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+
+    def test_scoped_source_survives_temporary_unavailability_and_restart_rederivation(self) -> None:
+        present, _missing, worker, resource_id = self._prepare_scoped_source()
+        before = self.plane.configuration.client_authorizations[self.client_id]
+        unavailable = ModelInventoryReport(worker_id="worker-1", sources=(SourceInventory(
+            source_id="owned", adapter_id="codex:owned", kind="codex_subscription",
+            observed_at=canonical(T_EVAL), auth_state="unverified", runtime_name="codex", runtime_version="1", models=(),
+        ),))
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            for _ in range(3):
+                _ = self.plane.apply_combined_worker_report(worker, (unavailable,))
+            _ = self.plane.apply_combined_worker_report(worker, (present,))
+        self.assertEqual(before, self.plane.configuration.client_authorizations[self.client_id])
+        self._restart_with_data()
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            _ = self.plane.apply_combined_worker_report(worker, (present,))
+        self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+        self.assertEqual(before, self.plane._current_execution_authority(self.client_id)[2])  # pyright: ignore[reportPrivateUsage]
+
+    def test_failed_retirement_publication_rolls_back_scoped_grant(self) -> None:
+        _present, missing, worker, resource_id = self._prepare_scoped_source()
+        with patch.object(self.plane, "_worker_id_exists", return_value=True):
+            for _ in range(2):
+                _ = self.plane.apply_combined_worker_report(worker, (missing,))
+            before = self.plane.configuration.client_authorizations[self.client_id]
+            persisted = self.plane.store.load_configuration_document()
+            invalidate = self.plane.store._invalidate_observer_routes_in_transaction  # pyright: ignore[reportPrivateUsage]
+
+            def invalidate_then_fail(resources: set[str]) -> None:
+                invalidate(resources)
+                raise sqlite3.OperationalError("synthetic failure after configuration update")
+
+            with patch.object(self.plane.store, "_invalidate_observer_routes_in_transaction", side_effect=invalidate_then_fail):
+                with self.assertRaises(ServerStoreError):
+                    _ = self.plane.apply_combined_worker_report(worker, (missing,))
+        self.assertEqual(before, self.plane.configuration.client_authorizations[self.client_id])
+        self.assertEqual(persisted, self.plane.store.load_configuration_document())
+        self.assertTrue(self.plane.current_application().registry.is_registered(resource_id))
+
+    def test_scoped_issuance_serializes_configuration_mutation(self) -> None:
+        self.onboard()
+        provider = ScriptedProviderServer()
+        provider.start()
+        self.addCleanup(provider.stop)
+        _ = self.plane.service_add_provider(_provider_document(base_url=provider.origin, secret=FAKE_PROVIDER_SECRET))
+        for resource_id, entitlement in (("zai-plan-1", "subscription_included"), ("zai-plan-2", "payg_metered")):
+            document = _resource_document()
+            registration = cast("dict[str, object]", document["registration"])
+            identity = cast("dict[str, object]", registration["identity"])
+            identity.update({"resource_id": resource_id, "model": "glm-5.3", "entitlement": entitlement})
+            registration["capabilities"] = {"context_limit_tokens": 272_000}
+            _ = self.plane.service_add_resource(document)
+        preview = next(route for route in self.plane.client_routes_view()
+                       if cast("dict[str, object]", route["identity"])["resource_id"] == "zai-plan-1")
+        entered, release, provider_started, provider_done = (threading.Event() for _ in range(4))
+        issued_ids: list[str] = []
+        errors: list[BaseException] = []
+        original_save = self.plane._save_config  # pyright: ignore[reportPrivateUsage]
+
+        def delayed_save(config: ServerConfiguration) -> None:
+            if threading.current_thread().name == "scoped-issuer":
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("synthetic issuance barrier timed out")
+            original_save(config)
+
+        def issue() -> None:
+            try:
+                result = self.plane.service_issue_client_key({
+                    "label": "concurrent scope", "route_resource_id": "zai-plan-1",
+                    "expected_resource": preview["identity"], "route_revision": preview["route_revision"],
+                })
+                issued_ids.append(cast(str, result["client_id"]))
+            except BaseException as exc:
+                errors.append(exc)
+
+        def add_provider() -> None:
+            provider_started.set()
+            try:
+                _ = self.plane.service_add_provider(_provider_document(provider_id="other"))
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                provider_done.set()
+
+        with patch.object(self.plane, "_save_config", side_effect=delayed_save):
+            issuer = threading.Thread(target=issue, name="scoped-issuer")
+            provider_thread = threading.Thread(target=add_provider, name="provider-mutator")
+            issuer.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                provider_thread.start()
+                self.assertTrue(provider_started.wait(5))
+                self.assertFalse(provider_done.wait(0.1), "configuration mutation bypassed the state lock")
+            finally:
+                release.set()
+                issuer.join(5)
+                if provider_thread.ident is not None:
+                    provider_thread.join(5)
+        self.assertFalse(issuer.is_alive())
+        self.assertFalse(provider_thread.is_alive())
+        self.assertEqual([], errors)
+        self.assertEqual(1, len(issued_ids))
+        client_id = issued_ids[0]
+        grant = self.plane.configuration.client_authorizations[client_id]
+        self.assertEqual("zai-plan-1", grant.allowed_resources[0].resource_id if grant.allowed_resources else None)
+        document = self.plane.store.load_configuration_document()
+        self.assertIsNotNone(document)
+        self.assertEqual(grant, ServerConfiguration.from_document(document).client_authorizations[client_id])
+        self.assertEqual(grant, self.plane._current_execution_authority(client_id)[2])  # pyright: ignore[reportPrivateUsage]
+        self._restart_with_data()
+        self.assertEqual(grant, self.plane._current_execution_authority(client_id)[2])  # pyright: ignore[reportPrivateUsage]
+        request = parse_chat_request({
+            "model": "sr-pin:zai-plan-2/zai/glm-5.3/unconfigured",
+            "messages": [{"role": "user", "content": "synthetic alternate target"}],
+        })
+        with self.assertRaises(GatewayError) as caught:
+            _ = self.plane.current_application().execute(client_id=client_id, request=request)
+        self.assertEqual("unauthorized_target", caught.exception.code)
+        self.assertEqual(0, provider.request_count)
+
+    def test_identical_resource_recreation_invalidates_old_preview(self) -> None:
+        self.onboard()
+        _ = self.plane.service_add_provider(_provider_document(secret=FAKE_PROVIDER_SECRET))
+        resource = _resource_document()
+        _ = self.plane.service_add_resource(resource)
+        before = self.plane.client_routes_view()[0]
+        self.plane.service_remove_resource("zai-plan-1")
+        _ = self.plane.service_add_resource(resource)
+        self._restart_with_data()
+        after = self.plane.client_routes_view()[0]
+        self.assertEqual(before["identity"], after["identity"])
+        self.assertNotEqual(before["route_revision"], after["route_revision"])
+        count = len(self.plane.store.list_client_keys())
+        status, _ = self.admin_post("/control/clients", {
+            "label": "stale", "route_resource_id": "zai-plan-1",
+            "expected_resource": before["identity"], "route_revision": before["route_revision"],
+        })
+        self.assertEqual(400, status)
+        self.assertEqual(count, len(self.plane.store.list_client_keys()))
+
+    def test_scoped_grants_do_not_survive_endpoint_replacement(self) -> None:
+        self.onboard()
+        _ = self.plane.service_add_provider(_provider_document(secret=FAKE_PROVIDER_SECRET))
+        _ = self.plane.service_add_resource(_resource_document())
+        preview = self.plane.client_routes_view()[0]
+        issued = self.plane.service_issue_client_key({
+            "label": "scoped", "route_resource_id": "zai-plan-1",
+            "expected_resource": preview["identity"], "route_revision": preview["route_revision"],
+        })
+        client_id = cast(str, issued["client_id"])
+        self.plane.service_remove_provider("zai-http")
+        self.assertEqual((), self.plane.configuration.client_authorizations[client_id].allowed_resources)
+        _ = self.plane.service_add_provider(_provider_document(secret=FAKE_PROVIDER_SECRET))
+        self.assertEqual((), self.plane.configuration.client_authorizations[client_id].allowed_resources)
+        before = len(self.plane.store.list_client_keys())
+        status, _ = self.admin_post("/control/clients", {
+            "label": "stale", "route_resource_id": "zai-plan-1",
+            "expected_resource": preview["identity"], "route_revision": preview["route_revision"],
+        })
+        self.assertEqual(400, status)
+        self.assertEqual(before, len(self.plane.store.list_client_keys()))
+
+    def test_scoped_key_rejects_resource_without_execution_adapter(self) -> None:
+        self.onboard()
+        resource = _resource_document()
+        _ = resource.pop("endpoint_id")
+        self.assertEqual(200, self.admin_post("/control/resources", resource)[0])
+        status, preview = self.admin_get("/control/client-routes")
+        self.assertEqual(200, status)
+        routes = cast("list[dict[str, object]]", cast("dict[str, object]", preview)["routes"])
+        self.assertFalse(routes[0]["adapter_configured"])
+        before = len(self.plane.store.list_client_keys())
+        status, _ = self.admin_post("/control/clients", {
+            "label": "unavailable", "route_resource_id": "zai-plan-1",
+            "expected_resource": routes[0]["identity"], "route_revision": routes[0]["route_revision"],
+        })
+        self.assertEqual(400, status)
+        self.assertEqual(before, len(self.plane.store.list_client_keys()))
+
+    def test_scoped_key_derives_grant_and_rejects_ambiguous_requests(self) -> None:
+        self.onboard()
+        self.assertEqual(200, self.admin_post("/control/providers", _provider_document(secret=FAKE_PROVIDER_SECRET))[0])
+        self.assertEqual(200, self.admin_post("/control/resources", _resource_document())[0])
+        expected = self.plane.current_application().registry.registry_snapshot().entries[0].identity
+        status, preview = self.admin_get("/control/client-routes")
+        self.assertEqual(200, status)
+        routes = cast("list[dict[str, object]]", cast("dict[str, object]", preview)["routes"])
+        self.assertEqual(expected.to_dict(), routes[0]["identity"])
+        revision = routes[0]["route_revision"]
+        before = len(self.plane.store.list_client_keys())
+        invalid: tuple[dict[str, object], ...] = (
+            {"label": "missing", "route_resource_id": "missing"},
+            {"label": "observer", "role": "observer", "route_resource_id": "zai-plan-1"},
+            {"label": "ambiguous", "route_resource_id": "zai-plan-1", "authorization": {}},
+            {"label": "stale", "route_resource_id": "zai-plan-1", "expected_resource": {
+                **expected.to_dict(), "entitlement": "payg_metered"}, "route_revision": revision},
+            {"label": "missing expected", "route_resource_id": "zai-plan-1"},
+            {"label": "orphan expected", "expected_resource": expected.to_dict()},
+            {"label": "null route", "route_resource_id": None},
+            {"label": "orphan revision", "route_revision": revision},
+            {"label": "stale binding", "route_resource_id": "zai-plan-1",
+             "expected_resource": expected.to_dict(), "route_revision": "stale"},
+        )
+        for document in invalid:
+            with self.subTest(document=document):
+                self.assertEqual(400, self.admin_post("/control/clients", document)[0])
+        self.assertEqual(before, len(self.plane.store.list_client_keys()))
+        application = self.plane.current_application()
+        application.admin_constraints = AdministratorConstraints(blocked_resource_ids=("zai-plan-1",))
+        status, preview = self.admin_get("/control/client-routes")
+        self.assertEqual(200, status)
+        blocked = cast("list[dict[str, object]]", cast("dict[str, object]", preview)["routes"])
+        self.assertEqual(["resource_blocked"], blocked[0]["administrator_refusals"])
+        status, _ = self.admin_post("/control/clients", {
+            "label": "blocked", "route_resource_id": "zai-plan-1",
+            "expected_resource": expected.to_dict(), "route_revision": revision,
+        })
+        self.assertEqual(400, status)
+        self.assertEqual(before, len(self.plane.store.list_client_keys()))
+        application.admin_constraints = AdministratorConstraints()
+        status, issued = self.admin_post("/control/clients", {
+            "label": "scoped", "route_resource_id": "zai-plan-1", "expected_resource": expected.to_dict(),
+            "route_revision": revision,
+        })
+        self.assertEqual(200, status)
+        client_id = cast(str, cast("dict[str, object]", issued)["client_id"])
+        grant = self.plane.configuration.client_authorizations[client_id]
+        self.assertEqual((expected,), grant.allowed_resources)
+        self.assertEqual(grant, ClientAuthorization.from_dict(grant.to_dict()))
+        persisted = self.plane.store.load_configuration_document()
+        self.assertIsNotNone(persisted)
+        self.assertEqual(grant, ServerConfiguration.from_document(persisted).client_authorizations[client_id])
+        self.assertEqual(200, self.admin_post("/control/providers", _provider_document(
+            provider_id="other", adapter_id="zai-coding-plan",
+        ))[0])
+        self.assertEqual(grant, self.plane.configuration.client_authorizations[client_id])
+        status, _, _ = self.exchange("DELETE", "/control/resources/zai-plan-1",
+                                     headers=_csrf_headers(self.plane, self.cookie))
+        self.assertEqual(200, status)
+        self.assertEqual((), self.plane.configuration.client_authorizations[client_id].allowed_resources)
+        self.assertEqual(200, self.admin_post("/control/resources", _resource_document())[0])
+        self.assertEqual((), self.plane.configuration.client_authorizations[client_id].allowed_resources)
+
     def test_strict_non_paid_grant_requires_explicit_boolean_and_keeps_old_keys_unchanged(self) -> None:
         self.onboard()
         before = self.plane.configuration.client_authorizations

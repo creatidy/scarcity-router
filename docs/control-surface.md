@@ -57,6 +57,41 @@ issuing the restricted key. Existing legacy keys/worker flags are unchanged,
 not automatically relabeled or migrated. See D-073 and the authority matrix in
 `architecture.md`; replacement/retirement acceptance remains separately gated.
 
+For route-scoped client access, the Clients page lists current registered
+resources with model, channel, entitlement and administrator-policy refusals.
+Choose a permitted resource before issuing the key; choosing All routes is an
+explicit unrestricted or advanced-JSON path. The equivalent administrator API
+reads `GET /control/client-routes`, then sends the selected `identity` as
+`expected_resource`, its `resource_id` as `route_resource_id`, and its
+`route_revision` in `POST /control/clients` with a label. A stale identity or
+binding, incomplete structured selection, mixed advanced grant or administrator refusal is
+rejected before key issuance. The grant permits only that exact resource identity
+and intersects with existing administrator constraints. It does not assert that a
+local or subscription entitlement is independently verified non-paid execution;
+`strict_no_payg` has its separate evidence requirements.
+
+Route previews include a durable lifecycle generation. After a configuration or
+resource-lifecycle change, refresh the preview before issuing a key, even if the
+displayed fields appear unchanged. This may also require refreshing after an
+unrelated configuration change; it never broadens an existing grant.
+
+For source-backed scoped grants, the configuration retains only the bounded
+authenticated-miss counts needed to preserve retirement decisions across
+restarts. These counts apply solely to identities already in scoped grants; they
+are not an inventory or evidence of current availability. Three consecutive
+authenticated missing-model reports retire the scope; unverified reports do not
+count, while an authenticated report with the unchanged model resets the count.
+Removing an advertised effort from a still-present model invalidates that exact
+effort scope when the source adopts the remaining supported efforts.
+
+Removing or materially rebinding a selected resource, its endpoint, or its source
+permanently removes it from the scoped grant; a replacement requires a new key.
+Disabling and re-enabling an unchanged resource does not broaden the grant. An
+empty stored `allowed_resources` list authorizes no resources, while omission
+preserves legacy unrestricted behavior. Older readers reject the additive grant
+and lifecycle fields, so do not downlevel a server with scoped keys. The one-time key display,
+hashed storage and revocation behavior remain unchanged.
+
 Console/CLI consume Router-owned authorized state and forward commands to
 Router; they must not read its SQLite state, carry a copied inventory/ranker
 or bypass administrator/inference-client/worker boundaries. Reuse/link this
@@ -393,6 +428,7 @@ required, CSRF on mutations):
 | `/control/aliases` | GET | list routing aliases |
 | `/control/aliases/{alias}` | PUT / DELETE | bind/unbind an alias to an EXISTING task profile (D-042) |
 | `/control/clients` | GET / POST | list clients / issue a key (plaintext returned exactly once) |
+| `/control/client-routes` | GET | preview registered resource identities, route revisions and administrator refusals for scoped issuance |
 | `/control/clients/{id}` | DELETE | revoke a key (effective immediately, no redeployment) |
 | `/control/workers` | GET | list worker devices (M05 pairing store) with real connection state |
 | `/control/workers/pairing-codes` | POST | issue a one-time pairing code (shown once; redeemed over the M05 protocol handshake) |
