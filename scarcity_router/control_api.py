@@ -702,6 +702,7 @@ class ControlPlane:
     @_producer_write
     def _apply_source_inventory(
         self, inventory: ModelInventoryReport, *, pending_observer_invalidations: set[str] | None = None,
+        pending_scoped_invalidations: set[str] | None = None,
     ) -> None:
         """The endpoint's validated inventory sink (D-053).
 
@@ -723,8 +724,21 @@ class ControlPlane:
         changed_derived = {resource_id for resource_id in (prior_registrations.keys() | current_registrations.keys())
                            if (_source_registration_incarnation_document(prior_registrations[resource_id])
                                if resource_id in prior_registrations else None)
-                           != (_source_registration_incarnation_document(current_registrations[resource_id])
-                               if resource_id in current_registrations else None)}
+                            != (_source_registration_incarnation_document(current_registrations[resource_id])
+                                if resource_id in current_registrations else None)}
+        authenticated_sources = {source.source_id for source in inventory.sources if source.auth_state == "authenticated"}
+        scoped_invalidated = {
+            resource_id for resource_id, prior in prior_registrations.items()
+            if resource_id.partition(":")[0] in authenticated_sources
+            and (resource_id not in current_registrations
+                 or current_registrations[resource_id].identity != prior.identity)
+        }
+        if pending_scoped_invalidations is not None:
+            pending_scoped_invalidations.update(scoped_invalidated)
+        elif scoped_invalidated:
+            updated = self._without_scoped_resources(self._config, scoped_invalidated)
+            if updated != self._config:
+                self._save_config(updated)
         reported_source_ids = {source.source_id for source in inventory.sources}
         retained_incarnations = self._store.observer_source_resource_incarnations(
             tuple(sorted(reported_source_ids))
@@ -809,6 +823,7 @@ class ControlPlane:
         with self._state_lock:
             self._publish_producer_change()
             old_sources = self._source_registry
+            old_config = self._config
             old_observations = self._observations
             old_application = self._application
             old_adapters = self._adapters
@@ -817,6 +832,7 @@ class ControlPlane:
             self._observations = dict(old_observations)
             self._publication_depth += 1
             pending_observer_invalidations: set[str] = set()
+            pending_scoped_invalidations: set[str] = set()
             try:
                 source_ids: set[str] = set()
                 for inventory in inventories:
@@ -836,7 +852,8 @@ class ControlPlane:
                     if inventory.worker_id != report.worker_id:
                         raise ValueError("inventory worker does not match report")
                     self._apply_source_inventory(inventory,
-                        pending_observer_invalidations=pending_observer_invalidations)
+                        pending_observer_invalidations=pending_observer_invalidations,
+                        pending_scoped_invalidations=pending_scoped_invalidations)
                 if not inventories:
                     assert old_application is not None
                     staged = copy.copy(old_application)
@@ -859,12 +876,18 @@ class ControlPlane:
                     reported_at=report.reported_at, resources=applied,
                 )
                 self._apply_worker_report(accepted)
+                updated_config = self._without_scoped_resources(self._config, pending_scoped_invalidations)
+                if updated_config != self._config:
+                    self._config = updated_config
+                    self._rebuild_application()
                 self._publish_producer_change(
-                    observer_resource_ids=tuple(sorted(pending_observer_invalidations))
+                    observer_resource_ids=tuple(sorted(pending_observer_invalidations)),
+                    configuration_document=(self._config.to_document() if self._config != old_config else None),
                 )
                 return accepted
             except Exception:
                 self._source_registry = old_sources
+                self._config = old_config
                 self._observations = old_observations
                 self._application = old_application
                 self._adapters = old_adapters
@@ -974,14 +997,23 @@ class ControlPlane:
     def _producer_cursor(self, sequence: int, payload: str) -> ProducerCursor:
         return ProducerCursor(self._producer_epoch, sequence, hashlib.sha256(payload.encode("utf-8")).hexdigest())
 
-    def _publish_producer_change(self, *, observer_resource_ids: tuple[str, ...] = ()) -> None:
+    def _publish_producer_change(
+        self, *, observer_resource_ids: tuple[str, ...] = (),
+        configuration_document: Mapping[str, object] | None = None,
+    ) -> None:
         if self._producer_faulted:
             raise ServerStoreError("producer requires restart after publication failure")
         try:
             self._store.check_producer_position(self._producer_epoch, self._producer_sequence)
             payload, semantic = self._producer_document()
-            if semantic != self._producer_semantic:
-                if observer_resource_ids:
+            if semantic != self._producer_semantic or configuration_document is not None:
+                if configuration_document is not None:
+                    sequence = self._store.append_producer_event(
+                        self._producer_epoch, payload, observer_resource_ids=observer_resource_ids,
+                        configuration_document=configuration_document,
+                        configuration_updated_at=format_utc(self._clock()),
+                    )
+                elif observer_resource_ids:
                     sequence = self._store.append_producer_event(
                         self._producer_epoch, payload, observer_resource_ids=observer_resource_ids,
                     )
@@ -2217,6 +2249,7 @@ class ControlPlane:
     def service_logout(self, token: str) -> None:
         self._store.delete_session(hash_token(token))
 
+    @_state_locked
     def service_add_provider(self, document: Mapping[str, object]) -> str:
         try:
             provider = ProviderEndpointConfig.from_dict(
@@ -2258,6 +2291,7 @@ class ControlPlane:
             raise ControlHTTPError.invalid_request(str(exc)) from None
         return provider.provider_id
 
+    @_state_locked
     def service_remove_provider(self, provider_id: str) -> None:
         if self._config.provider_by_id(provider_id) is None:
             raise ControlHTTPError.not_found("unknown provider")
@@ -2357,6 +2391,7 @@ class ControlPlane:
             raise ControlHTTPError.invalid_request(str(exc)) from None
         return source.source_id
 
+    @_state_locked
     def service_remove_source(self, source_id: str) -> None:
         if self._config.source_by_id(source_id) is None:
             raise ControlHTTPError.not_found("unknown source")
@@ -2365,6 +2400,7 @@ class ControlPlane:
         )
         self._save_config(self._updated(sources=sources))
 
+    @_state_locked
     def service_set_source_model_policy(
         self, source_id: str, document: Mapping[str, object]
     ) -> None:
@@ -2470,6 +2506,7 @@ class ControlPlane:
             )
         return out
 
+    @_state_locked
     def service_remove_resource(self, resource_id: str) -> None:
         if self._config.resource_by_id(resource_id) is None:
             raise ControlHTTPError.not_found("unknown resource")
@@ -2480,6 +2517,7 @@ class ControlPlane:
         )
         self._save_config(self._updated(resources=resources))
 
+    @_state_locked
     def service_set_resource_enabled(self, resource_id: str, enabled: bool) -> None:
         if self._config.resource_by_id(resource_id) is None:
             raise ControlHTTPError.not_found("unknown resource")
@@ -2503,6 +2541,7 @@ class ControlPlane:
             # previously composed state.
             raise ControlHTTPError.invalid_request(str(exc)) from None
 
+    @_state_locked
     def service_put_alias(self, alias: str, document: Mapping[str, object]) -> None:
         try:
             _ = v_safe_id(alias, "alias")
@@ -2524,6 +2563,7 @@ class ControlPlane:
         aliases[alias] = profile
         self._save_config(self._updated(aliases=aliases))
 
+    @_state_locked
     def service_delete_alias(self, alias: str) -> None:
         if alias not in self._config.aliases:
             raise ControlHTTPError.not_found("unknown alias")
@@ -2904,6 +2944,21 @@ class ControlPlane:
         ]
 
     @staticmethod
+    def _without_scoped_resources(config: ServerConfiguration, resource_ids: set[str]) -> ServerConfiguration:
+        if not resource_ids:
+            return config
+        authorizations = dict(config.client_authorizations)
+        for client_id, grant in authorizations.items():
+            if grant.allowed_resources is None:
+                continue
+            retained = tuple(identity for identity in grant.allowed_resources if identity.resource_id not in resource_ids)
+            if retained != grant.allowed_resources:
+                authorizations[client_id] = replace(grant, allowed_resources=retained)
+        return config if authorizations == config.client_authorizations else replace(
+            config, client_authorizations=authorizations
+        )
+
+    @staticmethod
     def _client_route_binding(config: ServerConfiguration, resource_id: str) -> object:
         resource = config.resource_by_id(resource_id)
         if resource is not None:
@@ -2916,12 +2971,14 @@ class ControlPlane:
                 return source.to_dict()
         return None
 
-    @classmethod
-    def _client_route_revision(cls, config: ServerConfiguration, resource_id: str) -> str | None:
-        binding = cls._client_route_binding(config, resource_id)
+    def _client_route_revision(self, config: ServerConfiguration, resource_id: str) -> str | None:
+        binding = self._client_route_binding(config, resource_id)
         if binding is None:
             return None
-        encoded = json.dumps(binding, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        encoded = json.dumps(
+            {"binding": binding, "lifecycle_epoch": self._store.current_observer_resource_epoch()},
+            sort_keys=True, separators=(",", ":"),
+        ).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()
 
     def workers_view(self) -> list[dict[str, object]]:

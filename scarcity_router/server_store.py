@@ -1262,10 +1262,17 @@ class ServerStore:
 
     def append_producer_event(
         self, epoch: str, payload: str, *, observer_resource_ids: tuple[str, ...] = (),
+        configuration_document: Mapping[str, object] | None = None,
+        configuration_updated_at: str | None = None,
     ) -> int:
-        """Atomically append a bounded event and invalidate changed observer resources."""
+        """Atomically publish an event, optional configuration and observer invalidations."""
         if type(payload) is not str or len(payload.encode("utf-8")) > _PRODUCER_RECORD_BYTES:
             raise ServerStoreError("producer event exceeds storage bound")
+        if (configuration_document is None) != (configuration_updated_at is None):
+            raise ServerStoreError("configuration publication requires a document and timestamp")
+        encoded = None if configuration_document is None else json.dumps(
+            dict(configuration_document), sort_keys=True, allow_nan=False
+        )
         changed_resources = {v_safe_id(item, "store.resource_id") for item in observer_resource_ids}
         with self._lock:
             try:
@@ -1273,6 +1280,12 @@ class ServerStore:
                 row = _fetch_row(self._connection, "SELECT epoch, sequence FROM producer_stream WHERE id = 1")
                 if row is None or row["epoch"] != epoch:
                     raise ServerStoreError("producer epoch no longer current")
+                if encoded is not None:
+                    _ = self._connection.execute(
+                        "INSERT INTO server_configuration (id, document, updated_at) VALUES (1, ?, ?) "
+                        + "ON CONFLICT(id) DO UPDATE SET document = excluded.document, updated_at = excluded.updated_at",
+                        (encoded, configuration_updated_at),
+                    )
                 sequence = cast(int, row["sequence"]) + 1
                 _ = self._connection.execute(
                     "INSERT INTO producer_events (sequence, epoch, payload) VALUES (?, ?, ?)",

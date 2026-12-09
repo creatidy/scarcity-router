@@ -70,6 +70,11 @@ and intersects with existing administrator constraints. It does not assert that 
 local or subscription entitlement is independently verified non-paid execution;
 `strict_no_payg` has its separate evidence requirements.
 
+Route previews include a durable lifecycle generation. After a configuration or
+resource-lifecycle change, refresh the preview before issuing a key, even if the
+displayed fields appear unchanged. This may also require refreshing after an
+unrelated configuration change; it never broadens an existing grant.
+
 Removing or materially rebinding a selected resource, its endpoint, or its source
 permanently removes it from the scoped grant; a replacement requires a new key.
 Disabling and re-enabling an unchanged resource does not broaden the grant. An
