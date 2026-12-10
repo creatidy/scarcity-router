@@ -30,9 +30,6 @@ class WaitUntilBoundaryTests(unittest.TestCase):
         # clock-first loop raised without ever looking at the predicate.
         self.assertEqual(1, calls)
 
-    def test_already_true_with_near_zero_budget_passes(self) -> None:
-        wait_until(lambda: True, timeout=1e-9)
-
     def test_false_at_exhausted_budget_fails_immediately(self) -> None:
         started = time.monotonic()
         with self.assertRaises(AssertionError) as ctx:

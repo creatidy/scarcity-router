@@ -28,7 +28,7 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.shared.memory import create_client_server_memory_streams
 from mcp.types import CallToolResult, JSONRPCRequest, TextContent, Tool
 
-from scarcity_router import CapacityDiagnostic, CapacitySnapshot, CapacityWindow, TaskRequirement
+from scarcity_router import CapacityDiagnostic, CapacitySnapshot, CapacityWindow, TaskRequirement, get_version
 from scarcity_router.cli import main as cli_main
 from scarcity_router.machine_api import (
     invalid_request_payload,
@@ -205,10 +205,10 @@ async def _mcp_call_async(
 
 
 async def _mcp_discover_async(
-    application: ApplicationDependencies | None = None,
-) -> tuple[list[str], dict[str, object]]:
+    application: ApplicationDependencies,
+) -> tuple[mcp_types.InitializeResult, list[Tool]]:
     server = build_server(application)
-    result: tuple[list[str], dict[str, object]] | None = None
+    result: tuple[mcp_types.InitializeResult, list[Tool]] | None = None
     async with create_client_server_memory_streams() as (
         client_streams,
         server_streams,
@@ -227,12 +227,7 @@ async def _mcp_discover_async(
                     ) as client:
                         initialization = await client.initialize()
                         tools = await client.list_tools()
-                        names = [tool.name for tool in tools.tools]
-                        capabilities = cast(
-                            dict[str, object],
-                            initialization.capabilities.model_dump(exclude_none=True),
-                        )
-                        result = names, capabilities
+                        result = initialization, list(tools.tools)
             finally:
                 tasks.cancel_scope.cancel()
     if result is None:
@@ -254,34 +249,6 @@ async def _stdio_subprocess_discover_async() -> list[str]:
                 tools = await client.list_tools()
                 names = [tool.name for tool in tools.tools]
     return names
-
-
-async def _mcp_tools_async(application: ApplicationDependencies) -> list[Tool]:
-    server = build_server(application)
-    result: list[Tool] | None = None
-    async with create_client_server_memory_streams() as (
-        client_streams,
-        server_streams,
-    ):
-        async with anyio.create_task_group() as tasks:
-            _ = tasks.start_soon(
-                server.run,
-                server_streams[0],
-                server_streams[1],
-                server.create_initialization_options(),
-            )
-            try:
-                async with ClientSession(
-                    *client_streams, read_timeout_seconds=5
-                ) as client:
-                    _ = await client.initialize()
-                    tools = await client.list_tools()
-                    result = list(tools.tools)
-            finally:
-                tasks.cancel_scope.cancel()
-    if result is None:
-        raise AssertionError("MCP tool discovery did not return")
-    return result
 
 
 class _RestHarness:
@@ -347,12 +314,6 @@ class McpTestCase(unittest.TestCase):
             None if arguments is None else dict(arguments),
         )
 
-    def _discover(
-        self,
-        application: ApplicationDependencies | None = None,
-    ) -> tuple[list[str], dict[str, object]]:
-        return anyio.run(_mcp_discover_async, application)
-
     def _cli_json(
         self, application: ApplicationDependencies, arguments: list[str]
     ) -> object:
@@ -391,17 +352,19 @@ class RuntimeInventoryMcpTests(McpTestCase):
 
 
 class DiscoveryTests(McpTestCase):
-    def test_exact_tools_and_no_extra_capabilities(self) -> None:
-        names, capabilities = self._discover(self._application())
-        self.assertEqual(list(MCP_TOOL_NAMES), names)
+    def test_discovery_advertises_identity_capabilities_and_tool_contracts(self) -> None:
+        initialization, tools = anyio.run(_mcp_discover_async, self._application())
+        self.assertEqual("scarcity-router", initialization.server_info.name)
+        self.assertEqual(get_version(), initialization.server_info.version)
+        self.assertEqual(list(MCP_TOOL_NAMES), [tool.name for tool in tools])
+        capabilities = cast(
+            dict[str, object], initialization.capabilities.model_dump(exclude_none=True)
+        )
         self.assertIsNone(capabilities.get("resources"))
         self.assertIsNone(capabilities.get("prompts"))
         self.assertEqual({"list_changed": False}, capabilities["tools"])
 
-    def test_tool_descriptions_and_advertised_fields(self) -> None:
-        tools = anyio.run(_mcp_tools_async, self._application())
         by_name = {tool.name: tool for tool in tools}
-        self.assertEqual(set(MCP_TOOL_NAMES), set(by_name))
         for tool in by_name.values():
             description = cast(str, tool.description)
             self.assertIn("Scarcity Router machine-interface contract v1", description)

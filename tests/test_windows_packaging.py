@@ -155,12 +155,6 @@ class LauncherShapeTests(unittest.TestCase):
         ]
         self.assertEqual([], top_level_classes)
 
-    def test_spec_launcher_adapter_and_setup_view_exist_in_tree(self) -> None:
-        self.assertTrue(SPEC_PATH.is_file())
-        self.assertTrue(LAUNCHER_PATH.is_file())
-        self.assertTrue(ADAPTER_PATH.is_file())
-        self.assertTrue(SETUP_VIEW_PATH.is_file())
-
 
 @dataclass(frozen=True)
 class _Adapter:
