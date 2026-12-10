@@ -397,6 +397,38 @@ Python type checking uses the repo-managed `basedpyright` through `uv`; plain
 the underlying diagnostic. Tests must be deterministic, behavior-focused and
 independent of live provider quota.
 
+### Testing policy
+
+- Write the minimum sufficient set of tests. Each must protect against a
+  plausible defect, regression or violation of an established contract. Test
+  observable behavior, requirements, invariants, state transitions and meaningful
+  failures, not incidental implementation or private details. Tests do not set
+  product requirements; approved contracts take precedence. Do not test
+  hypothetical requirements or unsupported use cases.
+- Do not test static docs, Markdown formatting, configuration literals, cron
+  expressions, dependencies or framework behavior unless they represent an
+  explicit, meaningful system contract. Do not mirror production logic in test
+  assertions or rely on mocks that primarily verify setup or call order rather
+  than the relevant outcome.
+- Use the strongest relevant evidence at a reasonable maintenance cost: unit,
+  integration or end-to-end testing, schema validation, static analysis or another
+  existing check. Extend or reuse existing verification first. Do not add test
+  infrastructure, dependencies, fixtures or abstractions without a demonstrated
+  need. Preserve distinct evidence boundaries and meaningful assertions when
+  consolidating under D-088.
+- Review tests for necessity, independence, reliability and maintenance cost,
+  not just whether they pass. Coverage percentages and counts of tests, passed
+  cases or assertions do not establish correctness by themselves. Removing
+  redundant or low-value tests is an improvement when meaningful evidence remains.
+
+Before adding a test, answer all four questions; do not add it if any answer is
+unsatisfactory:
+
+1. What plausible defect would this test detect?
+2. Why would that defect matter?
+3. Does an existing verification mechanism already detect it?
+4. Is this the simplest reliable way to detect it?
+
 ## Decision and licensing discipline
 
 Do not invent answers for unresolved issues. Record alternatives and the

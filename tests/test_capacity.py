@@ -163,33 +163,6 @@ class ValidSnapshots(unittest.TestCase):
         self.assertEqual(len(time_window), 1)
         self.assertEqual(time_window[0].window_id, None)
 
-    def test_3_known_used_zero(self) -> None:
-        payload = openai_healthy()
-        w = _windows(payload)[0]
-        w["used_percent"] = 0
-        w["remaining_percent"] = 100
-        snap = CapacitySnapshot.from_dict(_clone(payload))
-        self.assertEqual(snap.windows[0].used_percent, 0)
-        self.assertEqual(snap.windows[0].remaining_percent, 100)
-
-    def test_5_known_remaining_zero(self) -> None:
-        payload = openai_healthy()
-        w = _windows(payload)[0]
-        w["used_percent"] = 100
-        w["remaining_percent"] = 0
-        snap = CapacitySnapshot.from_dict(_clone(payload))
-        self.assertEqual(snap.windows[0].used_percent, 100)
-        self.assertEqual(snap.windows[0].remaining_percent, 0)
-
-    def test_6_percentage_pair_omitted(self) -> None:
-        payload = openai_healthy()
-        w = _windows(payload)[0]
-        _ = w.pop("used_percent")
-        _ = w.pop("remaining_percent")
-        snap = CapacitySnapshot.from_dict(_clone(payload))
-        self.assertIsNone(snap.windows[0].used_percent)
-        self.assertIsNone(snap.windows[0].remaining_percent)
-
     def test_7_canonical_timestamps(self) -> None:
         payload = openai_healthy()
         payload["retrieved_at"] = "2026-09-01T22:49:51.250Z"
@@ -212,101 +185,65 @@ class ValidSnapshots(unittest.TestCase):
 
 
 class DistinctPercentageStates(unittest.TestCase):
-    """The three percentage states are distinct and all first-class."""
-
-    def test_known_zero_used(self) -> None:
-        snap = CapacitySnapshot.from_dict(_clone(openai_healthy()))
-        w = CapacityWindow(resource="tokens", kind="five_hour", duration_seconds=18_000,
-                           used_percent=0, remaining_percent=100)
-        snap2 = CapacitySnapshot(
-            schema_version=snap.schema_version,
-            provider=snap.provider,
-            source=snap.source,
-            retrieved_at=snap.retrieved_at,
-            status="ok",
-            windows=(w,),
-            diagnostics=snap.diagnostics,
-        )
-        self.assertEqual((snap2.windows[0].used_percent, snap2.windows[0].remaining_percent), (0, 100))
-        d = snap2.windows[0].to_dict()
-        self.assertEqual(d["used_percent"], 0)
-        self.assertEqual(d["remaining_percent"], 100)
-
-    def test_known_exhausted(self) -> None:
-        w = CapacityWindow(resource="tokens", kind="weekly", duration_seconds=604_800,
-                           used_percent=100, remaining_percent=0)
-        d = w.to_dict()
-        self.assertEqual(d["used_percent"], 100)
-        self.assertEqual(d["remaining_percent"], 0)
-
-    def test_omitted_pair(self) -> None:
-        w = CapacityWindow(resource="tokens", kind="unknown")
-        d = w.to_dict()
-        self.assertNotIn("used_percent", d)
-        self.assertNotIn("remaining_percent", d)
-
-    def test_three_states_are_distinguishable_after_round_trip(self) -> None:
-        zero_used = CapacityWindow.from_dict({"resource": "tokens", "kind": "five_hour",
-                                              "duration_seconds": 18_000,
-                                              "used_percent": 0, "remaining_percent": 100})
-        exhausted = CapacityWindow.from_dict({"resource": "tokens", "kind": "weekly",
-                                              "duration_seconds": 604_800,
-                                              "used_percent": 100, "remaining_percent": 0})
-        omitted = CapacityWindow.from_dict({"resource": "tokens", "kind": "unknown"})
-
-        a = zero_used.to_dict()
-        b = exhausted.to_dict()
-        c = omitted.to_dict()
-
-        self.assertEqual(a["used_percent"], 0)
-        self.assertEqual(a["remaining_percent"], 100)
-        self.assertEqual(b["used_percent"], 100)
-        self.assertEqual(b["remaining_percent"], 0)
-        self.assertNotIn("used_percent", c)
-        self.assertNotIn("remaining_percent", c)
-
-        # Serialized shapes differ from one another.
-        self.assertNotEqual(json.dumps(a, sort_keys=True), json.dumps(b, sort_keys=True))
-        self.assertNotEqual(json.dumps(a, sort_keys=True), json.dumps(c, sort_keys=True))
-        self.assertNotEqual(json.dumps(b, sort_keys=True), json.dumps(c, sort_keys=True))
+    def test_unused_exhausted_and_unknown_survive_snapshot_round_trip(self) -> None:
+        # Keep the window kind constant so only the percentage pair can
+        # distinguish unused, exhausted and unknown capacity on the wire.
+        for kind, duration, used, remaining in (
+            ("five_hour", 18_000, 0, 100),
+            ("five_hour", 18_000, 100, 0),
+            ("five_hour", 18_000, None, None),
+            ("weekly", 604_800, 100, 0),
+            ("unknown", None, None, None),
+        ):
+            with self.subTest(kind=kind, used=used, remaining=remaining):
+                original = CapacityWindow(
+                    resource="tokens", kind=kind, duration_seconds=duration,
+                    used_percent=used, remaining_percent=remaining,
+                )
+                document = _window(kind=kind, duration_seconds=duration, used=used,
+                                   remaining=remaining, resets_at=None)
+                self.assertEqual(document, original.to_dict())
+                payload = openai_healthy()
+                payload["windows"] = [document]
+                parsed = CapacitySnapshot.from_dict(_clone(payload))
+                self.assertEqual((used, remaining), (
+                    parsed.windows[0].used_percent, parsed.windows[0].remaining_percent,
+                ))
+                serialized = _windows(parsed.to_dict())[0]
+                self.assertEqual(document, serialized)
+                for key, expected in (("used_percent", used), ("remaining_percent", remaining)):
+                    if expected is not None:
+                        self.assertIs(type(serialized[key]), int)
+                reparsed = CapacitySnapshot.from_dict(_clone(parsed.to_dict()))
+                self.assertEqual(parsed, reparsed)
+                for actual, expected in (
+                    (reparsed.windows[0].used_percent, used),
+                    (reparsed.windows[0].remaining_percent, remaining),
+                ):
+                    self.assertIs(type(actual), type(expected))
 
 
 class FailSafeStates(unittest.TestCase):
     """Failure statuses must carry an empty windows array and their code."""
 
-    def test_unavailable(self) -> None:
-        p = _clone(openai_healthy())
-        p["provider"] = "openai"
-        p["status"] = "unavailable"
-        p["windows"] = []
-        p["diagnostics"] = [{"code": "source_unavailable"}]
-        snap = CapacitySnapshot.from_dict(p)
-        self.assertEqual(snap.windows, ())
-        self.assertEqual(snap.diagnostics[0].code, "source_unavailable")
-
-    def test_auth_required(self) -> None:
-        p = _clone(openai_healthy())
-        p["status"] = "auth_required"
-        p["windows"] = []
-        p["diagnostics"] = [{"code": "auth_required"}]
-        snap = CapacitySnapshot.from_dict(p)
-        self.assertEqual(snap.windows, ())
-
-    def test_unsupported(self) -> None:
-        p = _clone(openai_healthy())
-        p["status"] = "unsupported"
-        p["windows"] = []
-        p["diagnostics"] = [{"code": "unsupported_source"}]
-        snap = CapacitySnapshot.from_dict(p)
-        self.assertEqual(snap.windows, ())
-
-    def test_schema_changed(self) -> None:
-        p = _clone(openai_healthy())
-        p["status"] = "schema_changed"
-        p["windows"] = []
-        p["diagnostics"] = [{"code": "schema_changed"}]
-        snap = CapacitySnapshot.from_dict(p)
-        self.assertEqual(snap.windows, ())
+    def test_failure_statuses_refuse_windows_but_preserve_diagnostics(self) -> None:
+        for status, code in (
+            ("unavailable", "source_unavailable"),
+            ("auth_required", "auth_required"),
+            ("unsupported", "unsupported_source"),
+            ("schema_changed", "schema_changed"),
+        ):
+            with self.subTest(status=status):
+                payload = openai_healthy()
+                payload["status"] = status
+                payload["diagnostics"] = [{"code": code}]
+                with self.assertRaises(CapacityValidationError):
+                    _ = CapacitySnapshot.from_dict(_clone(payload))
+                payload["windows"] = []
+                parsed = CapacitySnapshot.from_dict(_clone(payload))
+                self.assertEqual(status, parsed.status)
+                self.assertEqual((), parsed.windows)
+                self.assertEqual([code], [diagnostic.code for diagnostic in parsed.diagnostics])
 
     def test_unknown_status_allows_windows(self) -> None:
         p = openai_healthy()
@@ -317,33 +254,6 @@ class FailSafeStates(unittest.TestCase):
 
 
 class SerializationShape(unittest.TestCase):
-    def test_no_nulls_in_serialized(self) -> None:
-        snap = CapacitySnapshot.from_dict(_clone(zai_healthy()))
-        s = snap.to_dict()
-        text = json.dumps(s)
-        self.assertNotIn("None", text)
-
-    def test_zero_percentages_survive(self) -> None:
-        w = CapacityWindow.from_dict({
-            "resource": "tokens",
-            "kind": "five_hour",
-            "duration_seconds": 18_000,
-            "used_percent": 0,
-            "remaining_percent": 100,
-        })
-        d = w.to_dict()
-        self.assertEqual(d["used_percent"], 0)
-        # Distinguish int 0 from bool False explicitly by type identity.
-        self.assertIs(type(d["used_percent"]), int)
-        self.assertNotIsInstance(d["used_percent"], bool)
-        self.assertEqual(
-            cast(int, d["used_percent"]) + cast(int, d["remaining_percent"]), 100
-        )
-        # Re-parsing preserves the integer shape exactly.
-        w2 = CapacityWindow.from_dict(d)
-        self.assertIs(type(w2.used_percent), int)
-        self.assertNotIsInstance(w2.used_percent, bool)
-
     def test_enum_values_serialize_exactly(self) -> None:
         snap = CapacitySnapshot.from_dict(_clone(openai_healthy()))
         s = snap.to_dict()
@@ -564,31 +474,6 @@ class InvalidSnapshots(unittest.TestCase):
     def test_07f_invalid_calendar_date(self) -> None:
         p = openai_healthy()
         p["retrieved_at"] = "2026-02-30T00:00:00.000Z"
-        self.assert_rejected(p)
-
-    def test_08_windows_on_auth_required(self) -> None:
-        p = openai_healthy()
-        p["status"] = "auth_required"
-        # keep windows; must be rejected
-        p["diagnostics"] = [{"code": "auth_required"}]
-        self.assert_rejected(p)
-
-    def test_08b_windows_on_unsupported(self) -> None:
-        p = openai_healthy()
-        p["status"] = "unsupported"
-        p["diagnostics"] = [{"code": "unsupported_source"}]
-        self.assert_rejected(p)
-
-    def test_08c_windows_on_schema_changed(self) -> None:
-        p = openai_healthy()
-        p["status"] = "schema_changed"
-        p["diagnostics"] = [{"code": "schema_changed"}]
-        self.assert_rejected(p)
-
-    def test_08d_windows_on_unavailable(self) -> None:
-        p = openai_healthy()
-        p["status"] = "unavailable"
-        p["diagnostics"] = [{"code": "source_unavailable"}]
         self.assert_rejected(p)
 
     def test_10_unsafe_identifier_uppercase(self) -> None:
