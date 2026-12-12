@@ -172,6 +172,7 @@ class ResourceBinding:
     origin: ProviderOrigin
     credential: ProviderCredential | None = None
     wire_model: str | None = None
+    strata_reasoning_effort: str | None = None
 
     def __post_init__(self) -> None:
         _ = v_safe_id(self.resource_id, "resource_binding.resource_id")
@@ -199,6 +200,10 @@ class ResourceBinding:
             raise ValueError("Strata Compact requires a literal loopback origin, exact wire model and no provider credential")
         if self.wire_model is not None:
             _ = v_text(self.wire_model, "resource_binding.wire_model", max_len=512)
+        if self.strata_reasoning_effort is not None and (
+            self.preset != STRATA_PRESET or self.strata_reasoning_effort not in self.preset.policy.reasoning_value_map
+        ):
+            raise ValueError("resource_binding: invalid Strata reasoning attestation")
 
 
 # ── Discovery / health results (Ollama native endpoints) ─────────────────────
@@ -268,6 +273,13 @@ class OpenAICompatibleHttpAdapter:
         return (binding.preset.preset_id, binding.origin.origin, binding.wire_model or "",
                 binding.preset.policy.endpoint_path)
 
+    def strata_binding(self, resource_id: str) -> tuple[str, ...] | None:
+        binding = self._bindings.get(resource_id)
+        if binding is None or binding.preset != STRATA_PRESET:
+            return None
+        return (binding.preset.preset_id, binding.origin.origin, binding.wire_model or "",
+                binding.strata_reasoning_effort or "")
+
     def __init__(
         self,
         bindings: Mapping[str, ResourceBinding] | None = None,
@@ -319,6 +331,8 @@ class OpenAICompatibleHttpAdapter:
                 + f"'{call.resource.resource_id}'"
             )
         started_at = _canonical_now()
+        if binding.preset == STRATA_PRESET and call.reasoning_effort != binding.strata_reasoning_effort:
+            raise AdapterPermanentError("requested Strata reasoning does not match the live resource binding")
         try:
             request_body = build_chat_completion_request(
                 call,

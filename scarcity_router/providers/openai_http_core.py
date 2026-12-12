@@ -64,11 +64,12 @@ from ..gateway_adapters import (
     AdapterToolCall,
 )
 from ..gateway_contracts import UsageTokens
+from ..selection_types import REASONING_EFFORTS
 
 # ── Frozen vocabularies ───────────────────────────────────────────────────────
 
-#: The reasoning-effort values execution surface v1 accepts (M03 parser).
-REQUEST_EFFORTS: frozenset[str] = frozenset({"minimal", "low", "medium", "high"})
+#: Catalog efforts plus the legacy wire-only spelling supported by some presets.
+REQUEST_EFFORTS: frozenset[str] = frozenset((*REASONING_EFFORTS, "minimal"))
 
 #: The closed ``reasoning_output_policy`` vocabulary (issue #158): which
 #: reasoning-output response shape the preset's evidence documents.

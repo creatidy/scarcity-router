@@ -261,6 +261,7 @@ class ChatCompletionRequest:
     generation_params: Mapping[str, object] | None = None
     metadata: Mapping[str, str] | None = None
     execution_requirements: ExecutableRequirements | None = None
+    thinking_disabled_asserted: bool = False
 
 
 def parse_chat_completion_request(document: object) -> ChatCompletionRequest:
@@ -356,7 +357,7 @@ def parse_chat_completion_request(document: object) -> ChatCompletionRequest:
                 param="reasoning_effort",
             )
         reasoning_effort = raw_effort
-    reasoning_effort = _normalize_reasoning_dialects(document, reasoning_effort)
+    reasoning_effort, thinking_disabled_asserted = _normalize_reasoning_dialects(document, reasoning_effort)
 
     requested_output = _parse_output_limit(document)
 
@@ -461,6 +462,7 @@ def parse_chat_completion_request(document: object) -> ChatCompletionRequest:
         tool_choice=tool_choice,
         response_format=response_format,
         reasoning_effort=reasoning_effort,
+        thinking_disabled_asserted=thinking_disabled_asserted,
         generation_params=generation,
         metadata=metadata,
         execution_requirements=execution_requirements,
@@ -668,7 +670,7 @@ _CONFLICT_CODE = "conflicting_reasoning_parameters"
 
 def _normalize_reasoning_dialects(
     document: Mapping[str, object], canonical_effort: str | None
-) -> str | None:
+) -> tuple[str | None, bool]:
     """Fold the evidenced reasoning-dialect forms into one canonical intent.
 
     The bounded compatibility layer (child #135 of program #132): the
@@ -682,7 +684,7 @@ def _normalize_reasoning_dialects(
     - the two effort-bearing forms must agree — a contradiction is the
       typed 400 ``conflicting_reasoning_parameters``;
     - enable/disable forms are consistency ASSERTIONS, never effort
-      selectors: ``enabled`` alongside an explicit effort is consistent,
+      selectors: ``enabled`` alongside an explicit non-off effort is consistent,
       a disabled flag alongside any effort is a conflict, contradictory
       flags conflict;
     - an enabled assertion with no effort anywhere fails explicitly
@@ -776,6 +778,12 @@ def _normalize_reasoning_dialects(
             param="thinking",
         )
     enabled = thinking_enabled if thinking_enabled is not None else enable_thinking
+    if effort == "none" and enabled is True:
+        raise _err(
+            "an enabled reasoning flag conflicts with reasoning_effort 'none'",
+            code=_CONFLICT_CODE,
+            param="reasoning_effort",
+        )
     if effort is not None and enabled is False:
         raise _err(
             "a disabled reasoning flag conflicts with an explicit reasoning effort",
@@ -788,7 +796,7 @@ def _normalize_reasoning_dialects(
             code="reasoning_effort_required",
             param="reasoning_effort",
         )
-    return effort
+    return effort, enabled is False
 
 
 def _parse_output_limit(document: Mapping[str, object]) -> int | None:

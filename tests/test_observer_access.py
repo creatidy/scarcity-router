@@ -17,6 +17,7 @@ from unittest.mock import Mock, patch
 
 from scarcity_router.control_api import ControlPlane, ProducerEvent, ProducerEventSnapshot, ProducerReplay
 from scarcity_router.errors import CapacityValidationError
+from scarcity_router.gateway_adapters import AdapterRegistry
 from scarcity_router.gateway_contracts import hash_client_key
 from scarcity_router.capacity import CapacityWindow
 from scarcity_router.model_inventory import DiscoveredModel, ModelInventoryReport, SourceInventory
@@ -65,7 +66,9 @@ class ObserverAccessTests(ServerHarness):
         resource = resource_document(resource_id, provider="strata", model=STRATA_COMPACT_MODEL,
                                      entitlement="local_ungated", endpoint_id="strata")
         registration = cast(dict[str, object], resource["registration"])
-        registration["capabilities"] = {"context_limit_tokens": 8192}
+        # Synthetic operator limits, not claims about the Strata runtime.
+        registration["capabilities"] = {"context_limit_tokens": 8192, "output_limit_tokens": 4096,
+                                        "output_limit_control": True}
         self.assertEqual(200, self.admin_post("/control/resources", resource)[0])
         self.plane.apply_resource_observation(ResourceStateSnapshot(
             schema_version=1, identity=identity, observed_at=T_NOW, health=ResourceHealth(status="ok"),
@@ -86,12 +89,14 @@ class ObserverAccessTests(ServerHarness):
             {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
         ])
         # The control-plane fixture issues deadlines relative to T_NOW.
+        pin = f"sr-pin:{resource_id}/strata/{STRATA_COMPACT_MODEL}/unconfigured"
+        at_limits = {"model": pin, "stream": True, "messages": [{"role": "user", "content": "a" * (8192 * 4)}],
+                     "max_completion_tokens": 4096}
+        headers = {"Authorization": f"Bearer {self.client_key}"}
         with patch("scarcity_router.providers.openai_http_adapter.datetime", wraps=datetime) as clock:
             cast(Mock, clock.now).return_value = datetime.fromisoformat(T_NOW)
-            status, response, _ = self.exchange("POST", "/v1/chat/completions", {
-                "model": f"sr-pin:{resource_id}/strata/{STRATA_COMPACT_MODEL}/unconfigured", "stream": True,
-                "messages": [{"role": "user", "content": "synthetic private input"}],
-            }, headers={"Authorization": f"Bearer {self.client_key}"}, with_session=False)
+            status, response, _ = self.exchange("POST", "/v1/chat/completions", at_limits,
+                                                headers=headers, with_session=False)
         self.assertEqual(200, status, response)
         assert isinstance(response, str)
         self.assertIn("fixture reply", response)
@@ -99,7 +104,19 @@ class ObserverAccessTests(ServerHarness):
         request = provider.last_request
         self.assertEqual("/v1/chat/completions", request.path)
         self.assertNotIn("authorization", {name.lower() for name in request.headers})
-        self.assertEqual(STRATA_COMPACT_MODEL, cast(dict[str, object], request.json)["model"])
+        self.assertEqual({**at_limits, "model": STRATA_COMPACT_MODEL, "stream_options": {"include_usage": True}},
+                         request.json)
+        for override, code in (
+            ({"messages": [{"role": "user", "content": "a" * (8192 * 4 + 1)}]}, "context_limit_insufficient"),
+            ({"max_completion_tokens": 4097}, "output_limit_insufficient"),
+            ({"reasoning_effort": "high"}, "reasoning_effort_unverified"),
+        ):
+            with self.subTest(code=code):
+                refused, error, _ = self.exchange("POST", "/v1/chat/completions", {**at_limits, **override},
+                                                  headers=headers, with_session=False)
+                self.assertEqual(400, refused, error)
+                self.assertEqual(code, cast(dict[str, dict[str, object]], error)["error"]["code"])
+                self.assertIs(request, provider.last_request)
         first_frame = next(line[6:] for line in response.splitlines() if line.startswith("data: {"))
         request_id = cast(dict[str, object], json.loads(first_frame))["id"]
 
@@ -161,6 +178,205 @@ class ObserverAccessTests(ServerHarness):
         self.assertEqual(404, lookup(scoped["api_key"])[0])
         self.plane.service_revoke_client_key(cast(str, scoped["client_id"]))
         self.assertEqual(401, lookup(scoped["api_key"])[0])
+
+    def test_strata_reasoning_attestation_is_bound_to_the_exact_resource(self) -> None:
+        provider = ScriptedProviderServer()
+        provider.start()
+        self.addCleanup(provider.stop)
+        self.assertEqual(200, self.admin_post("/control/providers", {
+            "provider_id": "strata", "adapter_id": "strata-local", "base_url": provider.origin,
+        })[0])
+        for resource_id, build in (("default", None), ("unverified", None), ("verified", "0.1.75.2"), ("other-build", "0.1.75.3")):
+            resource = resource_document(resource_id, provider="strata", model=STRATA_COMPACT_MODEL,
+                                         entitlement="local_ungated", endpoint_id="strata")
+            registration = cast(dict[str, object], resource["registration"])
+            identity = cast(dict[str, object], registration["identity"])
+            if resource_id != "default":
+                identity["variant"] = "none"
+            registration["capabilities"] = {"context_limit_tokens": 8192}
+            if build is not None:
+                resource["strata_reasoning_build"] = build
+            status, body = self.admin_post("/control/resources", resource)
+            self.assertEqual(400 if resource_id == "other-build" else 200, status, body)
+            if status == 200:
+                self.plane.apply_resource_observation(ResourceStateSnapshot(
+                    schema_version=1, identity=ResourceIdentity.from_dict(identity), observed_at=T_NOW,
+                    health=ResourceHealth(status="ok"),
+                ))
+
+        headers = {"Authorization": f"Bearer {self.client_key}"}
+        for assertion in ({"enable_thinking": True}, {"thinking": {"type": "enabled"}}):
+            status, body, _ = self.exchange("POST", "/v1/chat/completions", {
+                "model": f"sr-pin:verified/strata/{STRATA_COMPACT_MODEL}/none", "stream": True,
+                "reasoning_effort": "none", "messages": [{"role": "user", "content": "fixture input"}],
+                **assertion,
+            }, headers=headers, with_session=False)
+            self.assertEqual(400, status, body)
+            self.assertEqual("conflicting_reasoning_parameters", cast(dict[str, dict[str, object]], body)["error"]["code"])
+        self.assertFalse(provider.requests)
+        high = resource_document("verified-high", provider="strata", model=STRATA_COMPACT_MODEL,
+                                 entitlement="local_ungated", endpoint_id="strata")
+        high_registration = cast(dict[str, object], high["registration"])
+        high_registration["identity"] = {**identity, "resource_id": "verified-high", "variant": "high"}
+        high_registration["capabilities"] = {"context_limit_tokens": 8192}
+        high["strata_reasoning_build"] = "0.1.75.2"
+        self.assertEqual("verified-high", self.plane.service_add_resource(high))
+        self.plane.apply_resource_observation(ResourceStateSnapshot(
+            schema_version=1, identity=ResourceIdentity.from_dict(high_registration["identity"]),
+            observed_at=T_NOW, health=ResourceHealth(status="ok"),
+        ))
+        for suffix in ("", "~high"):
+            for assertion in ({"enable_thinking": False}, {"thinking": {"type": "disabled"}}):
+                status, body, _ = self.exchange("POST", "/v1/chat/completions", {
+                    "model": f"sr-pin:verified-high/strata/{STRATA_COMPACT_MODEL}/high{suffix}",
+                    "stream": True, "messages": [{"role": "user", "content": "fixture input"}], **assertion,
+                }, headers=headers, with_session=False)
+                self.assertEqual(400, status, body)
+                self.assertEqual("conflicting_reasoning_parameters", cast(dict[str, dict[str, object]], body)["error"]["code"])
+        self.assertFalse(provider.requests)
+        unauthorized = self.plane.service_issue_client_key({
+            "label": "other provider", "authorization": ClientAuthorization(allowed_providers=("openai",)).to_dict(),
+        })
+        for effort in ("none", "high"):
+            status, body, _ = self.exchange("POST", "/v1/chat/completions", {
+                "model": f"sr-pin:verified/strata/{STRATA_COMPACT_MODEL}/none", "stream": True,
+                "reasoning_effort": effort, "messages": [{"role": "user", "content": "fixture input"}],
+            }, headers={"Authorization": f"Bearer {unauthorized['api_key']}"}, with_session=False)
+            self.assertEqual(403, status, body)
+            self.assertEqual("unauthorized_target", cast(dict[str, dict[str, object]], body)["error"]["code"])
+
+        original_binding = AdapterRegistry.strata_binding
+        replacement_endpoint = ScriptedProviderServer()
+        replacement_endpoint.start()
+        self.addCleanup(replacement_endpoint.stop)
+        verified_reads = 0
+
+        def reconfigured(registry: AdapterRegistry, identity: ResourceIdentity) -> tuple[str, ...] | None:
+            nonlocal verified_reads
+            binding = original_binding(registry, identity)
+            if identity.resource_id == "verified" and binding is not None:
+                verified_reads += 1
+                if verified_reads > 1:
+                    preset, _origin, model, effort = binding
+                    return preset, replacement_endpoint.origin, model, effort
+            return binding
+
+        with patch.object(AdapterRegistry, "strata_binding", reconfigured):
+            status, body, _ = self.exchange("POST", "/v1/chat/completions", {
+                "model": f"sr-pin:verified/strata/{STRATA_COMPACT_MODEL}/none", "stream": True,
+                "reasoning_effort": "none", "messages": [{"role": "user", "content": "fixture input"}],
+            }, headers=headers, with_session=False)
+        self.assertEqual(503, status, body)
+        self.assertEqual("strata_binding_changed", cast(dict[str, dict[str, object]], body)["error"]["code"])
+        self.assertFalse(provider.requests)
+        self.assertFalse(replacement_endpoint.requests)
+        legacy_pin = f"sr-pin:unverified/strata/{STRATA_COMPACT_MODEL}/none"
+        status, body, _ = self.exchange("POST", "/v1/route", {
+            "schema_version": 1, "model": legacy_pin,
+            "requirement": {"task_level": "L0", "capability_minima": {}, "hard_constraints": {}},
+            "binding": {},
+        }, headers=headers, with_session=False)
+        self.assertEqual(200, status, body)
+        execution = cast(dict[str, dict[str, object]], body)["execution"]
+        context = cast(dict[str, object], execution["execution_requirements"])
+        self.assertIsNone(context["reasoning_effort"])
+        # Re-publish the same resource ID and variant with new build evidence.
+        self.plane.service_remove_resource("unverified")
+        attested = resource_document("unverified", provider="strata", model=STRATA_COMPACT_MODEL,
+                                     entitlement="local_ungated", endpoint_id="strata")
+        registration = cast(dict[str, object], attested["registration"])
+        registration["identity"] = {**identity, "resource_id": "unverified"}
+        registration["capabilities"] = {"context_limit_tokens": 8192}
+        attested["strata_reasoning_build"] = "0.1.75.2"
+        self.assertEqual("unverified", self.plane.service_add_resource(attested))
+        self.plane.apply_resource_observation(ResourceStateSnapshot(
+            schema_version=1, identity=ResourceIdentity.from_dict(registration["identity"]), observed_at=T_NOW,
+            health=ResourceHealth(status="ok"),
+        ))
+        status, body, _ = self.exchange("POST", "/v1/chat/completions", {
+            "model": execution["model"], "execution_requirements": context,
+            "messages": [{"role": "user", "content": "fixture input"}],
+        }, headers=headers, with_session=False)
+        self.assertEqual(400, status, body)
+        self.assertEqual("execution_requirements_invalid", cast(dict[str, dict[str, object]], body)["error"]["code"])
+        self.assertFalse(provider.requests)
+        self.plane.service_remove_resource("unverified")
+        del attested["strata_reasoning_build"]
+        self.assertEqual("unverified", self.plane.service_add_resource(attested))
+        self.plane.apply_resource_observation(ResourceStateSnapshot(
+            schema_version=1, identity=ResourceIdentity.from_dict(registration["identity"]), observed_at=T_NOW,
+            health=ResourceHealth(status="ok"),
+        ))
+        scoped = self.plane.service_issue_client_key({
+            "label": "unattested sibling only", "authorization": ClientAuthorization(allowed_resources=(
+                ResourceIdentity.from_dict({**identity, "resource_id": "unverified"}),
+            )).to_dict(),
+        })
+        scoped_headers = {"Authorization": f"Bearer {scoped['api_key']}"}
+        status, body, _ = self.exchange("GET", "/v1/models", headers=scoped_headers, with_session=False)
+        self.assertEqual(200, status, body)
+        models = cast(dict[str, list[dict[str, object]]], body)["data"]
+        compact = next(model for model in models if model["id"] == STRATA_COMPACT_MODEL)
+        self.assertEqual([], cast(dict[str, object], compact["x_scarcity_router"])["reasoning_efforts"])
+        for model, requires_controls, eligible in (
+            (STRATA_COMPACT_MODEL, False, True),
+            (STRATA_COMPACT_MODEL, True, False),
+            (f"sr-pin:unverified/strata/{STRATA_COMPACT_MODEL}/none", True, False),
+            (f"sr-pin:verified/strata/{STRATA_COMPACT_MODEL}/none", True, True),
+        ):
+            status, body, _ = self.exchange("POST", "/v1/route", {
+                "schema_version": 1, "model": model,
+                "requirement": {"task_level": "L0", "capability_minima": {}, "hard_constraints": {}},
+                "binding": {"explicit_variant": "none", "requires_reasoning_controls": requires_controls},
+            }, headers=headers, with_session=False)
+            self.assertEqual(200, status, body)
+            execution = cast(dict[str, dict[str, object] | None], body)["execution"]
+            self.assertEqual(eligible, execution is not None, body)
+            if execution is not None:
+                self.assertIn("sr-pin:unverified/" if not requires_controls else "sr-pin:verified/",
+                              cast(str, execution["model"]))
+        sent = None
+        for resource_id, effort, allowed in (("verified", "none", True), ("unverified", "none", False),
+                                             ("verified", "high", False), ("verified", None, True),
+                                              (None, None, True), (None, "none", False)):
+            if resource_id == "verified" and effort is None:
+                self.plane.service_set_resource_enabled("verified", False)
+                self.plane.service_set_resource_enabled("verified", True)
+                document = self.plane.store.load_configuration_document()
+                assert document is not None
+                resources = cast(list[dict[str, object]], document["resources"])
+                self.assertEqual(["0.1.75.2", "0.1.75.2"],
+                                 [r["strata_reasoning_build"] for r in resources if "strata_reasoning_build" in r])
+                self.plane.apply_resource_observation(ResourceStateSnapshot(
+                    schema_version=1, identity=ResourceIdentity.from_dict({**identity, "resource_id": "verified"}),
+                    observed_at=T_NOW, health=ResourceHealth(status="ok"),
+                ))
+            if allowed:
+                provider.enqueue_stream([
+                    {"choices": [{"index": 0, "delta": {"content": "fixture reply"}, "finish_reason": None}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                ])
+            with patch("scarcity_router.providers.openai_http_adapter.datetime", wraps=datetime) as clock:
+                cast(Mock, clock.now).return_value = datetime.fromisoformat(T_NOW)
+                status, body, _ = self.exchange("POST", "/v1/chat/completions", {
+                    "model": STRATA_COMPACT_MODEL if resource_id is None else f"sr-pin:{resource_id}/strata/{STRATA_COMPACT_MODEL}/none",
+                    "stream": True, **({"reasoning_effort": effort} if effort is not None else {}),
+                    **({"enable_thinking": False} if resource_id is None and effort is None else {}),
+                    "messages": [{"role": "user", "content": "fixture input"}],
+                }, headers=scoped_headers if resource_id is None else headers, with_session=False)
+            if allowed:
+                self.assertEqual(200, status, body)
+                wire = cast(dict[str, object], provider.last_request.json)
+                if resource_id is None:
+                    self.assertNotIn("reasoning_effort", wire)
+                else:
+                    self.assertEqual("none", wire["reasoning_effort"])
+                sent = provider.last_request
+            else:
+                self.assertEqual(400, status, body)
+                self.assertEqual("compatibility_unknown" if resource_id is None else "reasoning_effort_unverified",
+                                 cast(dict[str, dict[str, object]], body)["error"]["code"])
+                self.assertIs(sent, provider.last_request)
 
     def test_execution_only_observer_cannot_use_legacy_observer_endpoints(self) -> None:
         grant = {"label": "execution observer", "role": "observer", "observe_execution_client_id": self.client_id}

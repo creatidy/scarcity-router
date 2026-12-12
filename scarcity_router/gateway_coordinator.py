@@ -423,6 +423,7 @@ def _authorized_logical_entries(
     catalog: ModelCatalog, snapshot: RegistrySnapshot,
     administrator: AdministratorConstraints, grant: ClientAuthorization,
     adapters: AdapterRegistry, at: datetime,
+    excluded_ids: frozenset[str] | None = None,
 ) -> tuple[ModelCatalogEntry, ...]:
     """Project invocation evidence from resources authorized for this caller."""
     effective = _effective_authorization(administrator, grant, None)
@@ -430,7 +431,7 @@ def _authorized_logical_entries(
     result: list[ModelCatalogEntry] = []
     for resource in snapshot.entries:
         identity = resource.identity
-        if (not adapters.supports_resource(identity)
+        if ((excluded_ids is not None and identity.resource_id in excluded_ids) or not adapters.supports_resource(identity)
                 or _authorization_failure_codes(resource, effective, execution_assurances=assurances, assessed_at=at)):
             continue
         for entry in catalog.entries:
@@ -447,6 +448,31 @@ def _authorized_logical_entries(
                 ))
             result.append(entry)
     return tuple(result)
+
+
+def _pin_only_strata_entries(catalog: ModelCatalog) -> tuple[ModelCatalogEntry, ...]:
+    return tuple(entry for entry in catalog.entries
+                 if entry.identity.provider == "strata" and entry.reasoning_effort is not None
+                 and catalog.catalog_version is None)
+
+
+def _public_catalog(catalog: ModelCatalog, snapshot: RegistrySnapshot) -> tuple[ModelCatalog, frozenset[str]]:
+    attested = {entry.identity: frozenset(entry.capacity_binding_resources or ())
+                for entry in _pin_only_strata_entries(catalog)}
+    if not attested:
+        return catalog, frozenset()
+    pin_only = frozenset(resource_id for ids in attested.values() for resource_id in ids)
+    unattested = {(entry.identity.provider, entry.identity.model, entry.identity.variant)
+                  for entry in snapshot.entries if entry.identity.resource_id not in pin_only}
+    return replace(catalog, entries=tuple(
+        entry if entry.identity not in attested else replace(
+            entry, reasoning_effort=None, capacity_binding_resources=None,
+            hard_properties=replace(entry.hard_properties, supports_reasoning_mode=None),
+        )
+        for entry in catalog.entries if entry.identity not in attested or (
+            entry.identity.provider, entry.identity.model, entry.identity.variant
+        ) in unattested
+    )), pin_only
 
 
 def _variant_hard_limits(
@@ -857,9 +883,10 @@ class GatewayApplication:
             self._admission_authority if self._admission_authority is not None else self._current_authority(client_id)
         )
         snapshot = registry.registry_snapshot(now=canonical_instant(at))
-        entries = _authorized_logical_entries(self.catalog, snapshot, administrator, grant, adapters, at)
+        public_catalog, pin_only_ids = _public_catalog(self.catalog, snapshot)
+        entries = _authorized_logical_entries(public_catalog, snapshot, administrator, grant, adapters, at, pin_only_ids)
         permitted = {entry.identity for entry in entries}
-        catalog = ModelCatalog(None, None, tuple(entry for entry in self.catalog.entries if entry.identity in permitted))
+        catalog = replace(public_catalog, entries=tuple(entry for entry in public_catalog.entries if entry.identity in permitted))
         return resolve_model_string(model, self.aliases, catalog)
 
     def _current_authority(
@@ -901,7 +928,8 @@ class GatewayApplication:
                 entry, effective, execution_assurances=assurances, assessed_at=now
             )
         )
-        return exposed_logical_models(view.catalog, registry, view.limits, permitted)
+        public_catalog, pin_only_ids = _public_catalog(view.catalog, snapshot)
+        return exposed_logical_models(public_catalog, registry, view.limits, permitted - pin_only_ids)
 
     def _published_executable_view(self, client_id: str) -> GatewayApplication:
         if self.application_source is None:
@@ -1787,27 +1815,22 @@ class GatewayApplication:
             ) from None
         state.registry_revision = registry_snapshot.revision
         state.registry_generated_at = registry_snapshot.generated_at
+        state.strata_bindings = {
+            entry.identity.resource_id: binding for entry in registry_snapshot.entries
+            if (binding := adapters.strata_binding(entry.identity)) is not None
+        }
         explicit_model = resolved.explicit_model if resolved.kind == LOGICAL_KIND else None
         explicit_variant = None
-        admission_catalog = self.catalog
+        admission_catalog, pin_only_ids = ((self.catalog, frozenset[str]()) if resolved.pinned_target is not None
+                                           else _public_catalog(self.catalog, registry_snapshot))
+        routing_catalog = admission_catalog
         candidate_identities = None
-        if (self.catalog.catalog_version is None and resolved.pinned_target is not None
-                and request.reasoning_effort is not None):
-            pinned = resolved.pinned_target
-            fact = next((entry for entry in self.catalog.entries if entry.identity == pinned.model), None)
-            if (fact is None or fact.reasoning_effort != request.reasoning_effort
-                    or fact.capacity_binding_resources is None
-                    or pinned.resource_id not in fact.capacity_binding_resources):
-                raise GatewayError.invalid_request(
-                    "the pinned resource has no evidence for the requested reasoning effort; "
-                    + "discover that exact effort or omit it",
-                    code="reasoning_effort_unverified", param="reasoning_effort",
-                )
         if resolved.kind == LOGICAL_KIND and not selecting:
             # D-071: narrow by catalog effort before the authoritative core.
             admission_catalog = _resolve_logical_effort(
-                resolved, request.reasoning_effort, self.catalog,
-                _authorized_logical_entries(self.catalog, registry_snapshot, administrator, client_grant, adapters, started)
+                resolved, request.reasoning_effort, admission_catalog,
+                _authorized_logical_entries(admission_catalog, registry_snapshot, administrator, client_grant, adapters, started,
+                                            pin_only_ids)
                 if self.catalog.catalog_version is None else None,
             )
             if len(admission_catalog.entries) == 1:
@@ -1863,7 +1886,7 @@ class GatewayApplication:
                 if (facts := adapters.ollama_binding(entry.identity)) is not None
             } if mi_admission is not None else {}
             request_obj = RouteRequest(
-                catalog=self.catalog,
+                catalog=routing_catalog,
                 profiles=self.profiles,
                 registry_snapshot=registry_snapshot,
                 policy=self.policy,
@@ -1876,13 +1899,15 @@ class GatewayApplication:
                 execution_assurances=execution_assurances(registry_snapshot.entries, adapters, client_grant.strict_no_payg),
                 routing_profile=routing_profile,
                 request=binding,
+                requested_reasoning_effort=request.reasoning_effort,
                 profile_policy_version=(
                     self.profile_policy_version if routing_profile is not None else None
                 ),
                 continuation_capable_resource_ids=continuation_capable,
                 candidate_identities=candidate_identities,
                 available_adapter_resource_ids=(frozenset(entry.identity.resource_id for entry in registry_snapshot.entries
-                    if adapters.supports_resource(entry.identity)) if current else None),
+                    if entry.identity.resource_id not in pin_only_ids and (not current or adapters.supports_resource(entry.identity)))
+                    if current or pin_only_ids else None),
                 mi_admission=mi_admission,
                 ollama_bindings=tuple(state.ollama_bindings.items()),
                 ollama_request_options_supported=not (
@@ -1941,6 +1966,9 @@ class GatewayApplication:
                         )
                 raise _admission_rejection(admission, retained_requirements=request.execution_requirements is not None)
             assert admission.target is not None
+            if (request.execution_requirements is not None and request.execution_requirements.schema_version == 2
+                    and request.execution_requirements.reasoning_effort != admission.target.evidenced_reasoning_effort):
+                raise executable_error()
             state.decision_id = admission.bound_decision_id
             state.target = admission.target
             state.ollama_mi_applied = admission.ollama_mi_applied
@@ -2145,6 +2173,9 @@ class GatewayApplication:
             )
         if self.catalog.catalog_version is None and availability_failure_codes(current_entry, ()):
             raise GatewayError.permission("the selected source is no longer available", code="source_policy_blocked")
+        if current_adapters.strata_binding(current_entry.identity) != state.strata_bindings.get(target.resource.resource_id):
+            raise GatewayError.api("the selected Strata binding changed; retry with current configuration",
+                                   code="strata_binding_changed", http_status=503)
         if strict:
             try:
                 reports = (() if self.catalog.catalog_version is None
@@ -2246,6 +2277,12 @@ class GatewayApplication:
             # Native worker calls carry catalog effort independently of opaque
             # configuration; plain HTTP resources keep omitted wire controls.
             dispatched_effort = configured_effort
+        if (target.resource.resource_id in state.strata_bindings and request.thinking_disabled_asserted
+                and dispatched_effort not in (None, "none")):
+            raise GatewayError.invalid_request(
+                "a disabled thinking assertion conflicts with the selected Strata resource's configured effort",
+                code="conflicting_reasoning_parameters", param="reasoning_effort",
+            )
         state.executed_target = state.selected_target
         call = AdapterCall(
             resource=target.resource,
@@ -2419,6 +2456,7 @@ class _LifecycleState:
         "normalized_output_limit",
         "flow_notes",
         "ollama_bindings",
+        "strata_bindings",
         "ollama_mi_applied",
     )
 
@@ -2452,6 +2490,7 @@ class _LifecycleState:
         #: ``continuation_resumed``, ``continuation_unavailable``.
         self.flow_notes: tuple[str, ...] = ()
         self.ollama_bindings: dict[str, tuple[str, ...]] = {}
+        self.strata_bindings: dict[str, tuple[str, ...]] = {}
         self.ollama_mi_applied: bool = False
 
 
@@ -2623,6 +2662,11 @@ def _admission_rejection(admission: AdmissionDecision, *, retained_requirements:
         return GatewayError.permission(
             "the pinned target is not authorized for this client",
             code="unauthorized_target",
+        )
+    if "reasoning_effort_unverified" in codes:
+        return GatewayError.invalid_request(
+            "the pinned resource has no evidence for the requested reasoning effort; use a matching pin or omit the field",
+            code="reasoning_effort_unverified", param="reasoning_effort",
         )
     spend_codes = codes & {"spend_limit_exceeded", "spend_limit_unverifiable"}
     if spend_codes:

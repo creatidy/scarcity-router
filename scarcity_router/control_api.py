@@ -151,6 +151,7 @@ from .selection_app import (
     simulate_from_inputs,
 )
 from .server_composition import (
+    attested_strata_effort,
     build_adapter_registry,
     build_compatibility_cells,
     validate_execution_configuration,
@@ -3617,7 +3618,12 @@ class ControlPlane:
         # inventories with explicit administrator grants.
         self._source_registry.sync_configuration(self._config.sources)
         catalog = self._source_registry.derived_catalog_entries(catalog)
-        catalog = add_configured_resources(catalog, self._config.enabled_registrations())
+        catalog = add_configured_resources(catalog, self._config.enabled_registrations(), attested_efforts={
+            resource.registration.identity.resource_id: effort
+            for resource in self._config.resources
+            if resource.enabled and resource.endpoint_id is not None
+            and (effort := attested_strata_effort(resource, self._config.provider_by_id(resource.endpoint_id))) is not None
+        })
         derived_registrations = self._source_registry.derived_registrations()
         derived_ids = {registration.identity.resource_id for registration in derived_registrations}
         for resource_id in tuple(self._observations):
@@ -3852,20 +3858,15 @@ def _health_from_probe(health_status: str) -> ResourceHealth:
 # ── Small configuration-record helpers ────────────────────────────────────────
 
 def _with_enabled(resource: ResourceConfig, enabled: bool) -> ResourceConfig:
-    return ResourceConfig(
-        registration=_registration_copy(resource.registration),
-        enabled=enabled,
-        endpoint_id=resource.endpoint_id,
-        worker_id=resource.worker_id,
-    )
+    return replace(resource, registration=_registration_copy(resource.registration), enabled=enabled)
 
 
 def _with_endpoint(resource: ResourceConfig, endpoint_id: str | None) -> ResourceConfig:
-    return ResourceConfig(
+    return replace(
+        resource,
         registration=_registration_copy(resource.registration),
-        enabled=resource.enabled,
         endpoint_id=endpoint_id,
-        worker_id=resource.worker_id,
+        strata_reasoning_build=None,
     )
 
 

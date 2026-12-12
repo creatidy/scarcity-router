@@ -1792,6 +1792,7 @@ def _evaluate_resource(
     on_mi_check: Callable[[ResourceIdentity, tuple[ModelIdentity, ...], bool], None] | None = None,
     on_identity_refusal: Callable[[ResourceIdentity, ModelIdentity, str, str | None], None] | None = None,
     mi_baseline: ModelCatalog | None = None,
+    pinned_body_effort: str | None = None,
 ) -> _ResourceGate:
     """Run the frozen gate pipeline for one resource.
 
@@ -1833,6 +1834,13 @@ def _evaluate_resource(
             reason_codes=authorization_codes,
             promotion_sources=promotion_sources,
         )
+    if pinned_body_effort is not None and request.pinned_target is not None:
+        pin = request.pinned_target
+        evidence = next((fact for fact in catalog.entries if fact.identity == pin.model), None)
+        if (evidence is None or evidence.reasoning_effort != pinned_body_effort
+                or pin.resource_id not in (evidence.capacity_binding_resources or ())):
+            return _ResourceGate(entry=entry, bound_identities=bound, qualified=False, stage="binding",
+                                 reason_codes=("reasoning_effort_unverified",), promotion_sources=promotion_sources)
     mi_usable = tuple(identity for identity in bound if identity not in (mi_blocked or ()))
     if on_mi_check is not None and mi_usable != bound:
         on_mi_check(entry.identity, tuple(identity for identity in bound if identity not in mi_usable), True)
@@ -1882,6 +1890,13 @@ def _evaluate_resource(
             promotion_sources=promotion_sources,
         )
     output_context = _request_output_context(request, entry, catalog)
+    if (catalog.catalog_version is None and entry.identity.provider == "strata"
+            and (request.requires_reasoning_controls or requirement.hard_constraints.requires_reasoning_mode is True)
+            and not any(fact.identity in bound and fact.reasoning_effort is not None
+                        and entry.identity.resource_id in (fact.capacity_binding_resources or ())
+                        for fact in catalog.entries)):
+        return _ResourceGate(entry=entry, bound_identities=bound, qualified=False, stage="compatibility",
+                             reason_codes=("compatibility_unknown",), promotion_sources=promotion_sources)
     output_checks: list[tuple[str, str | None, int, int | None, bool]] = []
     compatibility_codes, first_feature, first_value = _compatibility_failure(
         entry,
@@ -2579,6 +2594,7 @@ class RouteRequest:
     request: RequestBinding = field(default_factory=RequestBinding)
     profile_policy_version: int | None = None
     require_catalog_effort: bool = False
+    requested_reasoning_effort: str | None = None
     available_adapter_resource_ids: frozenset[str] | None = None
     #: D-062 (review round 2, finding 3): the LIVE worker-continuation
     #: capability of ``worker_bridged`` resources — the resource ids whose
@@ -2630,6 +2646,8 @@ class RouteRequest:
             if association[1] is not None:
                 _ = _v_safe_id(association[1], "route_request.mi_channels.channel")
         _ = _v_bool(self.require_catalog_effort, "route_request.require_catalog_effort")
+        if self.requested_reasoning_effort is not None:
+            _ = _v_safe_id(self.requested_reasoning_effort, "route_request.requested_reasoning_effort")
         _ = _v_bool(self.ollama_request_options_supported, "route_request.ollama_request_options_supported")
         for assurance in self.execution_assurances:
             _ = _v_instance_of(assurance, ExecutionAssurance, "route_request.execution_assurances")
@@ -3508,7 +3526,12 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
                     continue
                 entry = local.entries[0]
                 pin_effort = request.request.pinned_target.reasoning_effort if request.request.pinned_target is not None else None
-                if pin_effort is not None and entry.reasoning_effort != pin_effort:
+                # Reasoning evidence on this dynamic identity is not evidence
+                # for a sibling resource that advertises the same variant.
+                required_effort = pin_effort or (
+                    request.requested_reasoning_effort if model_entry.reasoning_effort is not None else None
+                )
+                if required_effort is not None and entry.reasoning_effort != required_effort:
                     effort_exclusions.append((gate.entry.identity.resource_id, entry.identity))
                     resource_exclusions.append(TargetExclusion(
                         resource_id=gate.entry.identity.resource_id, stage="binding",
@@ -3835,6 +3858,7 @@ def admit_pinned_target(
         available_adapter_resource_ids=request.available_adapter_resource_ids,
         mi_blocked=_mi_resource_blocks(request, entry.identity),
         mi_effort_required=frozenset(identity for identity, _channel in request.mi_channels),
+        pinned_body_effort=request.requested_reasoning_effort if request.catalog.catalog_version is None else None,
     )
     if not gate.qualified or not gate.bound_identities:
         return AdmissionDecision(

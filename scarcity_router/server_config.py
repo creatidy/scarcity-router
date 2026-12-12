@@ -193,6 +193,8 @@ class ResourceConfig:
     executions are dispatched to; the worker still enforces its own
     allowlist against the name at dispatch, so this can only ever name an
     adapter the worker itself configured.
+    ``strata_reasoning_build`` is an administrator attestation for the
+    exact Strata Compact resource and its fixed reasoning variant.
     """
 
     registration: ResourceRegistration
@@ -200,13 +202,14 @@ class ResourceConfig:
     endpoint_id: str | None = None
     worker_id: str | None = None
     local_adapter_id: str | None = None
+    strata_reasoning_build: str | None = None
 
     @classmethod
     def from_dict(cls, d: object) -> "ResourceConfig":
         dd = exact_shape(
             d,
             ("registration",),
-            ("enabled", "endpoint_id", "worker_id", "local_adapter_id"),
+            ("enabled", "endpoint_id", "worker_id", "local_adapter_id", "strata_reasoning_build"),
             "resource_config",
         )
         registration_document = v_str_object_mapping(
@@ -234,6 +237,8 @@ class ResourceConfig:
             endpoint_id=endpoint_id,
             worker_id=worker_id,
             local_adapter_id=local_adapter_id,
+            strata_reasoning_build=(v_str(dd["strata_reasoning_build"], "resource_config.strata_reasoning_build")
+                                   if "strata_reasoning_build" in dd else None),
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -255,6 +260,8 @@ class ResourceConfig:
             out["worker_id"] = self.worker_id
         if self.local_adapter_id is not None:
             out["local_adapter_id"] = self.local_adapter_id
+        if self.strata_reasoning_build is not None:
+            out["strata_reasoning_build"] = self.strata_reasoning_build
         return out
 
 
