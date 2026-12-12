@@ -1890,6 +1890,13 @@ def _evaluate_resource(
             promotion_sources=promotion_sources,
         )
     output_context = _request_output_context(request, entry, catalog)
+    if (catalog.catalog_version is None and entry.identity.provider == "strata"
+            and (request.requires_reasoning_controls or requirement.hard_constraints.requires_reasoning_mode is True)
+            and not any(fact.identity in bound and fact.reasoning_effort is not None
+                        and entry.identity.resource_id in (fact.capacity_binding_resources or ())
+                        for fact in catalog.entries)):
+        return _ResourceGate(entry=entry, bound_identities=bound, qualified=False, stage="compatibility",
+                             reason_codes=("compatibility_unknown",), promotion_sources=promotion_sources)
     output_checks: list[tuple[str, str | None, int, int | None, bool]] = []
     compatibility_codes, first_feature, first_value = _compatibility_failure(
         entry,

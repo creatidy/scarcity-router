@@ -423,6 +423,7 @@ def _authorized_logical_entries(
     catalog: ModelCatalog, snapshot: RegistrySnapshot,
     administrator: AdministratorConstraints, grant: ClientAuthorization,
     adapters: AdapterRegistry, at: datetime,
+    excluded_ids: frozenset[str] | None = None,
 ) -> tuple[ModelCatalogEntry, ...]:
     """Project invocation evidence from resources authorized for this caller."""
     effective = _effective_authorization(administrator, grant, None)
@@ -430,7 +431,7 @@ def _authorized_logical_entries(
     result: list[ModelCatalogEntry] = []
     for resource in snapshot.entries:
         identity = resource.identity
-        if (not adapters.supports_resource(identity)
+        if ((excluded_ids is not None and identity.resource_id in excluded_ids) or not adapters.supports_resource(identity)
                 or _authorization_failure_codes(resource, effective, execution_assurances=assurances, assessed_at=at)):
             continue
         for entry in catalog.entries:
@@ -455,13 +456,23 @@ def _pin_only_strata_entries(catalog: ModelCatalog) -> tuple[ModelCatalogEntry, 
                  and catalog.catalog_version is None)
 
 
-def _without_pin_only_strata(catalog: ModelCatalog) -> ModelCatalog:
-    pin_only = {entry.identity for entry in _pin_only_strata_entries(catalog)}
-    if not pin_only:
-        return catalog
+def _public_catalog(catalog: ModelCatalog, snapshot: RegistrySnapshot) -> tuple[ModelCatalog, frozenset[str]]:
+    attested = {entry.identity: frozenset(entry.capacity_binding_resources or ())
+                for entry in _pin_only_strata_entries(catalog)}
+    if not attested:
+        return catalog, frozenset()
+    pin_only = frozenset(resource_id for ids in attested.values() for resource_id in ids)
+    unattested = {(entry.identity.provider, entry.identity.model, entry.identity.variant)
+                  for entry in snapshot.entries if entry.identity.resource_id not in pin_only}
     return replace(catalog, entries=tuple(
-        entry for entry in catalog.entries if entry.identity not in pin_only
-    ))
+        entry if entry.identity not in attested else replace(
+            entry, reasoning_effort=None, capacity_binding_resources=None,
+            hard_properties=replace(entry.hard_properties, supports_reasoning_mode=None),
+        )
+        for entry in catalog.entries if entry.identity not in attested or (
+            entry.identity.provider, entry.identity.model, entry.identity.variant
+        ) in unattested
+    )), pin_only
 
 
 def _variant_hard_limits(
@@ -872,8 +883,8 @@ class GatewayApplication:
             self._admission_authority if self._admission_authority is not None else self._current_authority(client_id)
         )
         snapshot = registry.registry_snapshot(now=canonical_instant(at))
-        public_catalog = _without_pin_only_strata(self.catalog)
-        entries = _authorized_logical_entries(public_catalog, snapshot, administrator, grant, adapters, at)
+        public_catalog, pin_only_ids = _public_catalog(self.catalog, snapshot)
+        entries = _authorized_logical_entries(public_catalog, snapshot, administrator, grant, adapters, at, pin_only_ids)
         permitted = {entry.identity for entry in entries}
         catalog = replace(public_catalog, entries=tuple(entry for entry in public_catalog.entries if entry.identity in permitted))
         return resolve_model_string(model, self.aliases, catalog)
@@ -917,9 +928,7 @@ class GatewayApplication:
                 entry, effective, execution_assurances=assurances, assessed_at=now
             )
         )
-        public_catalog = _without_pin_only_strata(view.catalog)
-        pin_only_ids = frozenset(resource_id for entry in _pin_only_strata_entries(view.catalog)
-                                 for resource_id in (entry.capacity_binding_resources or ()))
+        public_catalog, pin_only_ids = _public_catalog(view.catalog, snapshot)
         return exposed_logical_models(public_catalog, registry, view.limits, permitted - pin_only_ids)
 
     def _published_executable_view(self, client_id: str) -> GatewayApplication:
@@ -1812,13 +1821,16 @@ class GatewayApplication:
         }
         explicit_model = resolved.explicit_model if resolved.kind == LOGICAL_KIND else None
         explicit_variant = None
-        admission_catalog = self.catalog if resolved.pinned_target is not None else _without_pin_only_strata(self.catalog)
+        admission_catalog, pin_only_ids = ((self.catalog, frozenset[str]()) if resolved.pinned_target is not None
+                                           else _public_catalog(self.catalog, registry_snapshot))
+        routing_catalog = admission_catalog
         candidate_identities = None
         if resolved.kind == LOGICAL_KIND and not selecting:
             # D-071: narrow by catalog effort before the authoritative core.
             admission_catalog = _resolve_logical_effort(
                 resolved, request.reasoning_effort, admission_catalog,
-                _authorized_logical_entries(admission_catalog, registry_snapshot, administrator, client_grant, adapters, started)
+                _authorized_logical_entries(admission_catalog, registry_snapshot, administrator, client_grant, adapters, started,
+                                            pin_only_ids)
                 if self.catalog.catalog_version is None else None,
             )
             if len(admission_catalog.entries) == 1:
@@ -1874,7 +1886,7 @@ class GatewayApplication:
                 if (facts := adapters.ollama_binding(entry.identity)) is not None
             } if mi_admission is not None else {}
             request_obj = RouteRequest(
-                catalog=self.catalog,
+                catalog=routing_catalog,
                 profiles=self.profiles,
                 registry_snapshot=registry_snapshot,
                 policy=self.policy,
@@ -1894,7 +1906,8 @@ class GatewayApplication:
                 continuation_capable_resource_ids=continuation_capable,
                 candidate_identities=candidate_identities,
                 available_adapter_resource_ids=(frozenset(entry.identity.resource_id for entry in registry_snapshot.entries
-                    if adapters.supports_resource(entry.identity)) if current else None),
+                    if entry.identity.resource_id not in pin_only_ids and (not current or adapters.supports_resource(entry.identity)))
+                    if current or pin_only_ids else None),
                 mi_admission=mi_admission,
                 ollama_bindings=tuple(state.ollama_bindings.items()),
                 ollama_request_options_supported=not (

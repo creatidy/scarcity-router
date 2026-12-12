@@ -241,11 +241,34 @@ class ObserverAccessTests(ServerHarness):
         self.assertEqual("strata_binding_changed", cast(dict[str, dict[str, object]], body)["error"]["code"])
         self.assertFalse(provider.requests)
         self.assertFalse(replacement_endpoint.requests)
-        status, body, _ = self.exchange("GET", "/v1/models", headers=headers, with_session=False)
+        scoped = self.plane.service_issue_client_key({
+            "label": "unattested sibling only", "authorization": ClientAuthorization(allowed_resources=(
+                ResourceIdentity.from_dict({**identity, "resource_id": "unverified"}),
+            )).to_dict(),
+        })
+        scoped_headers = {"Authorization": f"Bearer {scoped['api_key']}"}
+        status, body, _ = self.exchange("GET", "/v1/models", headers=scoped_headers, with_session=False)
         self.assertEqual(200, status, body)
         models = cast(dict[str, list[dict[str, object]]], body)["data"]
         compact = next(model for model in models if model["id"] == STRATA_COMPACT_MODEL)
         self.assertEqual([], cast(dict[str, object], compact["x_scarcity_router"])["reasoning_efforts"])
+        for model, requires_controls, eligible in (
+            (STRATA_COMPACT_MODEL, False, True),
+            (STRATA_COMPACT_MODEL, True, False),
+            (f"sr-pin:unverified/strata/{STRATA_COMPACT_MODEL}/none", True, False),
+            (f"sr-pin:verified/strata/{STRATA_COMPACT_MODEL}/none", True, True),
+        ):
+            status, body, _ = self.exchange("POST", "/v1/route", {
+                "schema_version": 1, "model": model,
+                "requirement": {"task_level": "L0", "capability_minima": {}, "hard_constraints": {}},
+                "binding": {"explicit_variant": "none", "requires_reasoning_controls": requires_controls},
+            }, headers=headers, with_session=False)
+            self.assertEqual(200, status, body)
+            execution = cast(dict[str, dict[str, object] | None], body)["execution"]
+            self.assertEqual(eligible, execution is not None, body)
+            if execution is not None:
+                self.assertIn("sr-pin:unverified/" if not requires_controls else "sr-pin:verified/",
+                              cast(str, execution["model"]))
         sent = None
         for resource_id, effort, allowed in (("verified", "none", True), ("unverified", "none", False),
                                              ("verified", "high", False), ("verified", None, True),
@@ -272,7 +295,7 @@ class ObserverAccessTests(ServerHarness):
                     "model": STRATA_COMPACT_MODEL if resource_id is None else f"sr-pin:{resource_id}/strata/{STRATA_COMPACT_MODEL}/none",
                     "stream": True, **({"reasoning_effort": effort} if effort is not None else {}),
                     "messages": [{"role": "user", "content": "fixture input"}],
-                }, headers=headers, with_session=False)
+                }, headers=scoped_headers if resource_id is None else headers, with_session=False)
             if allowed:
                 self.assertEqual(200, status, body)
                 wire = cast(dict[str, object], provider.last_request.json)
