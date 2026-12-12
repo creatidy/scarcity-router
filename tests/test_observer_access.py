@@ -196,6 +196,10 @@ class ObserverAccessTests(ServerHarness):
             registration["capabilities"] = {"context_limit_tokens": 8192}
             if build is not None:
                 resource["strata_reasoning_build"] = build
+                registration["capabilities"] = {
+                    "context_limit_tokens": 8192, "output_limit_tokens": 256,
+                    "total_context_window_tokens": 262144,
+                }
             status, body = self.admin_post("/control/resources", resource)
             self.assertEqual(400 if resource_id == "other-build" else 200, status, body)
             if status == 200:
@@ -218,7 +222,7 @@ class ObserverAccessTests(ServerHarness):
                                  entitlement="local_ungated", endpoint_id="strata")
         high_registration = cast(dict[str, object], high["registration"])
         high_registration["identity"] = {**identity, "resource_id": "verified-high", "variant": "high"}
-        high_registration["capabilities"] = {"context_limit_tokens": 8192}
+        high_registration["capabilities"] = {"context_limit_tokens": 4096, "output_limit_tokens": 128}
         high["strata_reasoning_build"] = "0.1.75.2"
         self.assertEqual("verified-high", self.plane.service_add_resource(high))
         self.plane.apply_resource_observation(ResourceStateSnapshot(
@@ -237,6 +241,30 @@ class ObserverAccessTests(ServerHarness):
         unauthorized = self.plane.service_issue_client_key({
             "label": "other provider", "authorization": ClientAuthorization(allowed_providers=("openai",)).to_dict(),
         })
+        status, body, _ = self.exchange("GET", "/v1/models", headers=headers, with_session=False)
+        self.assertEqual(200, status, body)
+        extension = cast(dict[str, dict[str, object]], body)["x_scarcity_router"]
+        self.assertEqual(1, extension["capabilities_version"])
+        pins = cast(list[dict[str, object]], extension["pinned_routes"])
+        self.assertEqual([
+            (f"sr-pin:verified-high/strata/{STRATA_COMPACT_MODEL}/high", "high", 4096, 128, None),
+            (f"sr-pin:verified/strata/{STRATA_COMPACT_MODEL}/none", "none", 8192, 256, 262144),
+        ], [(pin["model"], pin["default_reasoning_effort"], pin["effective_input_limit_tokens"],
+             pin["effective_output_limit_tokens"], pin["total_context_window_tokens"]) for pin in pins])
+        self.assertEqual({"mode": "enumerated", "allowed_levels": ["none"]}, pins[1]["reasoning"])
+        self.assertEqual(200, (excluded := self.exchange(
+            "GET", "/v1/models", headers={"Authorization": f"Bearer {unauthorized['api_key']}"},
+            with_session=False,
+        ))[0])
+        self.assertNotIn("x_scarcity_router", cast(dict[str, object], excluded[1]))
+        self.assertNotIn(STRATA_COMPACT_MODEL, str(excluded[1]))
+        status, body, _ = self.exchange("POST", "/v1/chat/completions", {
+            "model": pins[0]["model"], "reasoning_effort": "high", "max_completion_tokens": 129,
+            "messages": [{"role": "user", "content": "fixture input"}],
+        }, headers=headers, with_session=False)
+        self.assertEqual(400, status, body)
+        self.assertEqual("output_limit_insufficient", cast(dict[str, dict[str, object]], body)["error"]["code"])
+        self.assertFalse(provider.requests)
         for effort in ("none", "high"):
             status, body, _ = self.exchange("POST", "/v1/chat/completions", {
                 "model": f"sr-pin:verified/strata/{STRATA_COMPACT_MODEL}/none", "stream": True,
@@ -317,7 +345,15 @@ class ObserverAccessTests(ServerHarness):
         self.assertEqual(200, status, body)
         models = cast(dict[str, list[dict[str, object]]], body)["data"]
         compact = next(model for model in models if model["id"] == STRATA_COMPACT_MODEL)
-        self.assertEqual([], cast(dict[str, object], compact["x_scarcity_router"])["reasoning_efforts"])
+        compact_metadata = cast(dict[str, object], compact["x_scarcity_router"])
+        self.assertEqual([], compact_metadata["reasoning_efforts"])
+        self.assertNotIn("x_scarcity_router", cast(dict[str, object], body))
+        routes = cast(list[dict[str, object]], compact_metadata["routes"])
+        self.assertEqual(["unverified"], [route["resource_id"] for route in routes])
+        [capability] = cast(list[dict[str, object]], routes[0]["capabilities"])
+        self.assertIsNone(capability["reasoning_effort"])
+        self.assertIsNone(capability["total_context_window_tokens"])
+        self.assertEqual({"mode": "unknown", "allowed_levels": []}, capability["reasoning"])
         for model, requires_controls, eligible in (
             (STRATA_COMPACT_MODEL, False, True),
             (STRATA_COMPACT_MODEL, True, False),

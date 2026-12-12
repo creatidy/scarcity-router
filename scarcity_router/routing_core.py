@@ -1802,15 +1802,13 @@ def _evaluate_resource(
     every resource regardless of the gate outcome so expired preferences
     stay explainable.
     """
-    if (entry.capabilities.context_evidence_valid_until is not None
-            and (canonical_instant(evaluated_at) >= entry.capabilities.context_evidence_valid_until
-                 or (entry.capabilities.context_evidence_verified_at is not None
-                     and canonical_instant(evaluated_at) < entry.capabilities.context_evidence_verified_at))):
+    if not entry.capabilities.context_evidence_is_current(canonical_instant(evaluated_at)):
         entry = replace(entry, capabilities=replace(
             entry.capabilities, context_limit_tokens=None,
             context_evidence_ref=None, context_evidence_valid_until=None,
             context_evidence_verified_at=None,
             context_evidence_runtime_version=None,
+            total_context_window_tokens=None,
         ))
     bound = _bind_identities(entry, catalog)
     promotion_sources, _ = _promotion_preference(entry, evaluated_at)

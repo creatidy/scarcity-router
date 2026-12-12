@@ -142,9 +142,12 @@ from .gateway_contracts import (
 from .gateway_openai import (
     ChatCompletionRequest,
     LogicalModelInfo,
+    PinnedModelCapability,
     RequestCapabilities,
+    RouteCapability,
     RouteEffectiveLimits,
 )
+from .providers.openai_http_presets import STRATA_PRESET
 from .resource_state import (
     OUTPUT_LIMIT_INSUFFICIENT,
     OUTPUT_LIMIT_UNKNOWN,
@@ -171,6 +174,7 @@ from .routing_core import (
     executable_quality_requirement,
     public_route_document,
     RouteTarget,
+    _bind_identities,  # pyright: ignore[reportPrivateUsage] -- discovery and admission use the same binding rule
     _lookup_cell,  # pyright: ignore[reportPrivateUsage] -- the M02 matrix lookup is the single authority; reimplementing it here would fork D-043 compatibility semantics
     _authorization_failure_codes,  # pyright: ignore[reportPrivateUsage] -- the M02 authorization stage is the single authority; forking it for the continuation recheck would fork D-042 semantics
     _effective_authorization,  # pyright: ignore[reportPrivateUsage] -- same single-authority rationale
@@ -510,11 +514,47 @@ def _effective_ceiling(capability_inputs: tuple[int | None, ...], admin: int) ->
     return min([*known, admin])
 
 
+def _route_capability(
+    entry: ResourceRegistryEntry, model: ModelCatalogEntry, *,
+    cells: tuple[CompatibilityCell, ...], limits: GatewayLimits,
+    at: str, dynamic_catalog: bool,
+) -> RouteCapability:
+    channel = entry.capabilities
+    current_context = channel.context_evidence_is_current(at)
+    cell = _lookup_cell(cells, entry.identity, "reasoning_controls")
+    hard = model.hard_properties
+    effort = model.reasoning_effort if (
+        not dynamic_catalog or entry.identity.resource_id in (model.capacity_binding_resources or ())
+    ) else None
+    mode = "unknown"
+    if cell is not None:
+        if cell.value == "UNSUPPORTED":
+            mode = "no_control"
+        elif cell.value in {"PASS", "PARTIAL"} and effort in REASONING_EFFORTS:
+            mode = "enumerated"
+    output = _effective_ceiling((hard.output_tokens, channel.output_limit_tokens), limits.max_output_tokens)
+    return RouteCapability(
+        reasoning_effort=effort if mode == "enumerated" else None,
+        reasoning_mode=mode,
+        total_context_window_tokens=channel.total_context_window_tokens if current_context else None,
+        effective_input_limit_tokens=(
+            _effective_ceiling((hard.input_context_tokens, channel.context_limit_tokens), limits.max_input_context_tokens)
+            if channel.context_limit_tokens is not None and current_context else None
+        ),
+        effective_output_limit_tokens=output,
+        output_limit_control=channel.output_limit_control,
+        minimum_request_output_limit_tokens=(
+            hard.output_tokens if channel.output_limit_control is False and output == hard.output_tokens else None
+        ),
+    )
+
+
 def exposed_logical_models(
     catalog: ModelCatalog,
     registry: ResourceRegistry,
     limits: GatewayLimits,
     permitted_resource_ids: frozenset[str] | None = None,
+    *, snapshot: RegistrySnapshot | None = None, cells: tuple[CompatibilityCell, ...] = (),
 ) -> tuple[LogicalModelInfo, ...]:
     """The logical models ``GET /v1/models`` exposes (D-055, #136/D-058).
 
@@ -543,7 +583,8 @@ def exposed_logical_models(
     "every route supports the strongest".
     """
     try:
-        snapshot = registry.registry_snapshot()
+        if snapshot is None:
+            snapshot = registry.registry_snapshot()
     except CapacityValidationError:
         return ()
     route_channels: dict[tuple[str, str], list[ResourceRegistryEntry]] = {}
@@ -574,6 +615,7 @@ def exposed_logical_models(
         ]
         entries = route_channels.get((providers[0], model), ())
         routes: list[RouteEffectiveLimits] = []
+        labels: set[str] = set()
         for entry in sorted(entries, key=lambda item: item.identity.resource_id):
             # Exact-variant intersections (D-058): each route's detail is
             # computed per calibrated variant it actually binds, then the
@@ -583,17 +625,16 @@ def exposed_logical_models(
             # variant's own exact intersection.
             context_values: list[int | None] = []
             output_values: list[int | None] = []
+            capabilities: list[RouteCapability] = []
+            bound_identities = _bind_identities(entry, catalog)
             for catalog_entry in model_entries:
-                if (
-                    entry.identity.variant is not None
-                    and catalog_entry.identity.variant != entry.identity.variant
-                ):
+                if catalog_entry.identity not in bound_identities:
                     continue
-                if (catalog.catalog_version is None and entry.identity.variant is None
-                        and catalog_entry.identity.variant != "unconfigured"
-                        and (catalog_entry.capacity_binding_resources is None or
-                             entry.identity.resource_id not in catalog_entry.capacity_binding_resources)):
-                    continue
+                labels.add(catalog_entry.display_name)
+                capabilities.append(_route_capability(
+                    entry, catalog_entry, cells=cells, limits=limits,
+                    at=snapshot.generated_at, dynamic_catalog=catalog.catalog_version is None,
+                ))
                 route_context = _effective_ceiling(
                     (
                         catalog_entry.hard_properties.input_context_tokens,
@@ -610,10 +651,7 @@ def exposed_logical_models(
                 )
                 if catalog.catalog_version is None:
                     if (entry.capabilities.context_limit_tokens is None
-                            or (entry.capabilities.context_evidence_valid_until is not None
-                                and (snapshot.generated_at >= entry.capabilities.context_evidence_valid_until
-                                     or (entry.capabilities.context_evidence_verified_at is not None
-                                         and snapshot.generated_at < entry.capabilities.context_evidence_verified_at)))):
+                            or not entry.capabilities.context_evidence_is_current(snapshot.generated_at)):
                         route_context = None
                     if entry.capabilities.output_limit_tokens is None:
                         route_output = None
@@ -632,6 +670,7 @@ def exposed_logical_models(
                         if output_values and all(value is not None for value in output_values)
                         else None
                     ),
+                    capabilities=tuple(capabilities),
                 )
             )
         contexts = [route.effective_context_limit_tokens for route in routes]
@@ -666,6 +705,7 @@ def exposed_logical_models(
                 ),
                 max_output_tokens=max(known_outputs) if known_outputs else None,
                 routes=tuple(routes),
+                label=next(iter(labels)) if len(labels) == 1 else model,
             )
         )
     return tuple(infos)
@@ -913,8 +953,10 @@ class GatewayApplication:
 
     # ── The lifecycle ────────────────────────────────────────────────────
 
-    def visible_logical_models(self, client_id: str) -> tuple[LogicalModelInfo, ...]:
-        """Expose only resources authorized for this client's current view."""
+    def visible_model_catalog(
+        self, client_id: str,
+    ) -> tuple[tuple[LogicalModelInfo, ...], tuple[PinnedModelCapability, ...]]:
+        """Project logical and exact-pin metadata from one authorized snapshot."""
         view = self._published_executable_view(client_id)
         registry, administrator, grant, adapters = view._current_authority(client_id)
         now = view._now()
@@ -929,7 +971,33 @@ class GatewayApplication:
             )
         )
         public_catalog, pin_only_ids = _public_catalog(view.catalog, snapshot)
-        return exposed_logical_models(public_catalog, registry, view.limits, permitted - pin_only_ids)
+        logical = exposed_logical_models(
+            public_catalog, registry, view.limits, permitted - pin_only_ids,
+            snapshot=snapshot, cells=view.compatibility_cells,
+        )
+        pinned: list[PinnedModelCapability] = []
+        resources = {entry.identity.resource_id: entry for entry in snapshot.entries}
+        for fact in _pin_only_strata_entries(view.catalog):
+            for resource_id in fact.capacity_binding_resources or ():
+                if resource_id not in permitted:
+                    continue
+                entry = resources[resource_id]
+                binding = adapters.strata_binding(entry.identity)
+                if (fact.identity not in _bind_identities(entry, view.catalog)
+                        or binding is None or binding[-1] != fact.reasoning_effort):
+                    continue
+                capability = _route_capability(
+                    entry, fact, cells=view.compatibility_cells, limits=view.limits,
+                    at=snapshot.generated_at, dynamic_catalog=True,
+                )
+                if capability.reasoning_mode != "enumerated":
+                    continue
+                model = fact.identity
+                pinned.append(PinnedModelCapability(
+                    f"{PIN_PREFIX}{resource_id}/{model.provider}/{model.model}/{model.variant}",
+                    STRATA_PRESET.display_name, capability,
+                ))
+        return logical, tuple(sorted(pinned, key=lambda route: route.model))
 
     def _published_executable_view(self, client_id: str) -> GatewayApplication:
         if self.application_source is None:

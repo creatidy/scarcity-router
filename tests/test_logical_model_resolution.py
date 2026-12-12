@@ -1081,6 +1081,30 @@ class DiscoveryMetadataTests(DerivedHarness):
         self.assertEqual(metadata["effective_context_limit_tokens"], 4096)
         self.assertIsNone(metadata["max_output_tokens"])
         self.assertEqual(metadata["schema_version"], 2)
+        capabilities = [as_dict(item) for route in as_list(metadata["routes"])
+                        for item in as_list(as_dict(route)["capabilities"])]
+        self.assertEqual({"low", "max"}, {item["reasoning_effort"] for item in capabilities})
+        self.assertTrue(all(item["total_context_window_tokens"] is None for item in capabilities))
+
+    def test_expired_input_evidence_and_incompatible_reasoning_are_not_advertised(self) -> None:
+        registry, catalog = derived_world(SOL)
+        _ = self.make_derived_server(make_derived_application(registry, catalog))
+        snapshot = registry.registry_snapshot()
+        cells = tuple(replace(cell, value="UNSUPPORTED") for cell in _pass_cells("openai", "gpt-6-sol")
+                      if cell.feature == "reasoning_controls")
+        for at, ceiling, window in ((OBSERVED, 4096, 16384), ("2026-09-24T12:05:00.000Z", None, None)):
+            with self.subTest(at=at):
+                scoped = replace(snapshot, generated_at=at, entries=tuple(replace(entry, capabilities=replace(
+                    entry.capabilities, total_context_window_tokens=16384,
+                    context_evidence_ref="redacted-window", context_evidence_runtime_version="0.1.0",
+                    context_evidence_verified_at=OBSERVED, context_evidence_valid_until="2026-09-24T12:05:00.000Z",
+                )) for entry in snapshot.entries))
+                [model] = exposed_logical_models(catalog, registry, GatewayLimits(), snapshot=scoped, cells=cells)
+                for capability in (item for route in model.routes for item in route.capabilities):
+                    self.assertEqual(ceiling, capability.effective_input_limit_tokens)
+                    self.assertEqual(window, capability.total_context_window_tokens)
+                    self.assertEqual("no_control", capability.reasoning_mode)
+                    self.assertIsNone(capability.reasoning_effort)
 
     def test_alias_entry_metadata_marks_kind(self) -> None:
         registry, catalog = derived_world(SOL)
