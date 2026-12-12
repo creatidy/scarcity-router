@@ -273,6 +273,13 @@ class OpenAICompatibleHttpAdapter:
         return (binding.preset.preset_id, binding.origin.origin, binding.wire_model or "",
                 binding.preset.policy.endpoint_path)
 
+    def strata_binding(self, resource_id: str) -> tuple[str, ...] | None:
+        binding = self._bindings.get(resource_id)
+        if binding is None or binding.preset != STRATA_PRESET:
+            return None
+        return (binding.preset.preset_id, binding.origin.origin, binding.wire_model or "",
+                binding.strata_reasoning_effort or "")
+
     def __init__(
         self,
         bindings: Mapping[str, ResourceBinding] | None = None,

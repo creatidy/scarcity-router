@@ -1787,22 +1787,14 @@ class GatewayApplication:
             ) from None
         state.registry_revision = registry_snapshot.revision
         state.registry_generated_at = registry_snapshot.generated_at
+        state.strata_bindings = {
+            entry.identity.resource_id: binding for entry in registry_snapshot.entries
+            if (binding := adapters.strata_binding(entry.identity)) is not None
+        }
         explicit_model = resolved.explicit_model if resolved.kind == LOGICAL_KIND else None
         explicit_variant = None
         admission_catalog = self.catalog
         candidate_identities = None
-        if (self.catalog.catalog_version is None and resolved.pinned_target is not None
-                and request.reasoning_effort is not None):
-            pinned = resolved.pinned_target
-            fact = next((entry for entry in self.catalog.entries if entry.identity == pinned.model), None)
-            if (fact is None or fact.reasoning_effort != request.reasoning_effort
-                    or fact.capacity_binding_resources is None
-                    or pinned.resource_id not in fact.capacity_binding_resources):
-                raise GatewayError.invalid_request(
-                    "the pinned resource has no evidence for the requested reasoning effort; "
-                    + "discover that exact effort or omit it",
-                    code="reasoning_effort_unverified", param="reasoning_effort",
-                )
         if resolved.kind == LOGICAL_KIND and not selecting:
             # D-071: narrow by catalog effort before the authoritative core.
             admission_catalog = _resolve_logical_effort(
@@ -2146,6 +2138,9 @@ class GatewayApplication:
             )
         if self.catalog.catalog_version is None and availability_failure_codes(current_entry, ()):
             raise GatewayError.permission("the selected source is no longer available", code="source_policy_blocked")
+        if current_adapters.strata_binding(current_entry.identity) != state.strata_bindings.get(target.resource.resource_id):
+            raise GatewayError.api("the selected Strata binding changed; retry with current configuration",
+                                   code="strata_binding_changed", http_status=503)
         if strict:
             try:
                 reports = (() if self.catalog.catalog_version is None
@@ -2420,6 +2415,7 @@ class _LifecycleState:
         "normalized_output_limit",
         "flow_notes",
         "ollama_bindings",
+        "strata_bindings",
         "ollama_mi_applied",
     )
 
@@ -2453,6 +2449,7 @@ class _LifecycleState:
         #: ``continuation_resumed``, ``continuation_unavailable``.
         self.flow_notes: tuple[str, ...] = ()
         self.ollama_bindings: dict[str, tuple[str, ...]] = {}
+        self.strata_bindings: dict[str, tuple[str, ...]] = {}
         self.ollama_mi_applied: bool = False
 
 
@@ -2624,6 +2621,11 @@ def _admission_rejection(admission: AdmissionDecision, *, retained_requirements:
         return GatewayError.permission(
             "the pinned target is not authorized for this client",
             code="unauthorized_target",
+        )
+    if "reasoning_effort_unverified" in codes:
+        return GatewayError.invalid_request(
+            "the pinned resource has no evidence for the requested reasoning effort; use a matching pin or omit the field",
+            code="reasoning_effort_unverified", param="reasoning_effort",
         )
     spend_codes = codes & {"spend_limit_exceeded", "spend_limit_unverifiable"}
     if spend_codes:

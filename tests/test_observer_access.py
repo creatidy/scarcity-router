@@ -17,6 +17,7 @@ from unittest.mock import Mock, patch
 
 from scarcity_router.control_api import ControlPlane, ProducerEvent, ProducerEventSnapshot, ProducerReplay
 from scarcity_router.errors import CapacityValidationError
+from scarcity_router.gateway_adapters import AdapterRegistry
 from scarcity_router.gateway_contracts import hash_client_key
 from scarcity_router.capacity import CapacityWindow
 from scarcity_router.model_inventory import DiscoveredModel, ModelInventoryReport, SourceInventory
@@ -203,6 +204,42 @@ class ObserverAccessTests(ServerHarness):
                 ))
 
         headers = {"Authorization": f"Bearer {self.client_key}"}
+        unauthorized = self.plane.service_issue_client_key({
+            "label": "other provider", "authorization": ClientAuthorization(allowed_providers=("openai",)).to_dict(),
+        })
+        for effort in ("none", "high"):
+            status, body, _ = self.exchange("POST", "/v1/chat/completions", {
+                "model": f"sr-pin:verified/strata/{STRATA_COMPACT_MODEL}/none", "stream": True,
+                "reasoning_effort": effort, "messages": [{"role": "user", "content": "fixture input"}],
+            }, headers={"Authorization": f"Bearer {unauthorized['api_key']}"}, with_session=False)
+            self.assertEqual(403, status, body)
+            self.assertEqual("unauthorized_target", cast(dict[str, dict[str, object]], body)["error"]["code"])
+
+        original_binding = AdapterRegistry.strata_binding
+        replacement_endpoint = ScriptedProviderServer()
+        replacement_endpoint.start()
+        self.addCleanup(replacement_endpoint.stop)
+        verified_reads = 0
+
+        def reconfigured(registry: AdapterRegistry, identity: ResourceIdentity) -> tuple[str, ...] | None:
+            nonlocal verified_reads
+            binding = original_binding(registry, identity)
+            if identity.resource_id == "verified" and binding is not None:
+                verified_reads += 1
+                if verified_reads > 1:
+                    preset, _origin, model, effort = binding
+                    return preset, replacement_endpoint.origin, model, effort
+            return binding
+
+        with patch.object(AdapterRegistry, "strata_binding", reconfigured):
+            status, body, _ = self.exchange("POST", "/v1/chat/completions", {
+                "model": f"sr-pin:verified/strata/{STRATA_COMPACT_MODEL}/none", "stream": True,
+                "reasoning_effort": "none", "messages": [{"role": "user", "content": "fixture input"}],
+            }, headers=headers, with_session=False)
+        self.assertEqual(503, status, body)
+        self.assertEqual("strata_binding_changed", cast(dict[str, dict[str, object]], body)["error"]["code"])
+        self.assertFalse(provider.requests)
+        self.assertFalse(replacement_endpoint.requests)
         sent = None
         for resource_id, effort, allowed in (("verified", "none", True), ("unverified", "none", False),
                                              ("verified", "high", False), ("verified", None, True),

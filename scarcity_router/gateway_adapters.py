@@ -503,6 +503,11 @@ class _OllamaBindingAdapter(Protocol):
     def ollama_binding(self, resource_id: str) -> tuple[str, ...] | None: ...
 
 
+@runtime_checkable
+class _StrataBindingAdapter(Protocol):
+    def strata_binding(self, resource_id: str) -> tuple[str, ...] | None: ...
+
+
 class AdapterRegistry:
     """Channel-keyed adapter registry (one adapter per execution channel).
 
@@ -554,6 +559,12 @@ class AdapterRegistry:
             return None
         adapter = self.resolve(identity.channel)
         return adapter.ollama_binding(identity.resource_id) if isinstance(adapter, _OllamaBindingAdapter) else None
+
+    def strata_binding(self, identity: ResourceIdentity) -> tuple[str, ...] | None:
+        if identity.provider != "strata" or identity.channel != "server_direct_http":
+            return None
+        adapter = self.resolve(identity.channel)
+        return adapter.strata_binding(identity.resource_id) if isinstance(adapter, _StrataBindingAdapter) else None
 
 
 class AdapterPermanentError(Exception):

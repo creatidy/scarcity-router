@@ -1792,6 +1792,7 @@ def _evaluate_resource(
     on_mi_check: Callable[[ResourceIdentity, tuple[ModelIdentity, ...], bool], None] | None = None,
     on_identity_refusal: Callable[[ResourceIdentity, ModelIdentity, str, str | None], None] | None = None,
     mi_baseline: ModelCatalog | None = None,
+    pinned_body_effort: str | None = None,
 ) -> _ResourceGate:
     """Run the frozen gate pipeline for one resource.
 
@@ -1833,6 +1834,13 @@ def _evaluate_resource(
             reason_codes=authorization_codes,
             promotion_sources=promotion_sources,
         )
+    if pinned_body_effort is not None and request.pinned_target is not None:
+        pin = request.pinned_target
+        evidence = next((fact for fact in catalog.entries if fact.identity == pin.model), None)
+        if (evidence is None or evidence.reasoning_effort != pinned_body_effort
+                or pin.resource_id not in (evidence.capacity_binding_resources or ())):
+            return _ResourceGate(entry=entry, bound_identities=bound, qualified=False, stage="binding",
+                                 reason_codes=("reasoning_effort_unverified",), promotion_sources=promotion_sources)
     mi_usable = tuple(identity for identity in bound if identity not in (mi_blocked or ()))
     if on_mi_check is not None and mi_usable != bound:
         on_mi_check(entry.identity, tuple(identity for identity in bound if identity not in mi_usable), True)
@@ -3843,6 +3851,7 @@ def admit_pinned_target(
         available_adapter_resource_ids=request.available_adapter_resource_ids,
         mi_blocked=_mi_resource_blocks(request, entry.identity),
         mi_effort_required=frozenset(identity for identity, _channel in request.mi_channels),
+        pinned_body_effort=request.requested_reasoning_effort if request.catalog.catalog_version is None else None,
     )
     if not gate.qualified or not gate.bound_identities:
         return AdmissionDecision(
