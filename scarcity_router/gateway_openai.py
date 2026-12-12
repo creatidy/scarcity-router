@@ -682,7 +682,7 @@ def _normalize_reasoning_dialects(
     - the two effort-bearing forms must agree — a contradiction is the
       typed 400 ``conflicting_reasoning_parameters``;
     - enable/disable forms are consistency ASSERTIONS, never effort
-      selectors: ``enabled`` alongside an explicit effort is consistent,
+      selectors: ``enabled`` alongside an explicit non-off effort is consistent,
       a disabled flag alongside any effort is a conflict, contradictory
       flags conflict;
     - an enabled assertion with no effort anywhere fails explicitly
@@ -776,6 +776,12 @@ def _normalize_reasoning_dialects(
             param="thinking",
         )
     enabled = thinking_enabled if thinking_enabled is not None else enable_thinking
+    if effort == "none" and enabled is True:
+        raise _err(
+            "an enabled reasoning flag conflicts with reasoning_effort 'none'",
+            code=_CONFLICT_CODE,
+            param="reasoning_effort",
+        )
     if effort is not None and enabled is False:
         raise _err(
             "a disabled reasoning flag conflicts with an explicit reasoning effort",

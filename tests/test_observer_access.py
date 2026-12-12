@@ -205,6 +205,15 @@ class ObserverAccessTests(ServerHarness):
                 ))
 
         headers = {"Authorization": f"Bearer {self.client_key}"}
+        for assertion in ({"enable_thinking": True}, {"thinking": {"type": "enabled"}}):
+            status, body, _ = self.exchange("POST", "/v1/chat/completions", {
+                "model": f"sr-pin:verified/strata/{STRATA_COMPACT_MODEL}/none", "stream": True,
+                "reasoning_effort": "none", "messages": [{"role": "user", "content": "fixture input"}],
+                **assertion,
+            }, headers=headers, with_session=False)
+            self.assertEqual(400, status, body)
+            self.assertEqual("conflicting_reasoning_parameters", cast(dict[str, dict[str, object]], body)["error"]["code"])
+        self.assertFalse(provider.requests)
         unauthorized = self.plane.service_issue_client_key({
             "label": "other provider", "authorization": ClientAuthorization(allowed_providers=("openai",)).to_dict(),
         })
