@@ -241,6 +241,43 @@ class ObserverAccessTests(ServerHarness):
         self.assertEqual("strata_binding_changed", cast(dict[str, dict[str, object]], body)["error"]["code"])
         self.assertFalse(provider.requests)
         self.assertFalse(replacement_endpoint.requests)
+        legacy_pin = f"sr-pin:unverified/strata/{STRATA_COMPACT_MODEL}/none"
+        status, body, _ = self.exchange("POST", "/v1/route", {
+            "schema_version": 1, "model": legacy_pin,
+            "requirement": {"task_level": "L0", "capability_minima": {}, "hard_constraints": {}},
+            "binding": {},
+        }, headers=headers, with_session=False)
+        self.assertEqual(200, status, body)
+        execution = cast(dict[str, dict[str, object]], body)["execution"]
+        context = cast(dict[str, object], execution["execution_requirements"])
+        self.assertIsNone(context["reasoning_effort"])
+        # Re-publish the same resource ID and variant with new build evidence.
+        self.plane.service_remove_resource("unverified")
+        attested = resource_document("unverified", provider="strata", model=STRATA_COMPACT_MODEL,
+                                     entitlement="local_ungated", endpoint_id="strata")
+        registration = cast(dict[str, object], attested["registration"])
+        registration["identity"] = {**identity, "resource_id": "unverified"}
+        registration["capabilities"] = {"context_limit_tokens": 8192}
+        attested["strata_reasoning_build"] = "0.1.75.2"
+        self.assertEqual("unverified", self.plane.service_add_resource(attested))
+        self.plane.apply_resource_observation(ResourceStateSnapshot(
+            schema_version=1, identity=ResourceIdentity.from_dict(registration["identity"]), observed_at=T_NOW,
+            health=ResourceHealth(status="ok"),
+        ))
+        status, body, _ = self.exchange("POST", "/v1/chat/completions", {
+            "model": execution["model"], "execution_requirements": context,
+            "messages": [{"role": "user", "content": "fixture input"}],
+        }, headers=headers, with_session=False)
+        self.assertEqual(400, status, body)
+        self.assertEqual("execution_requirements_invalid", cast(dict[str, dict[str, object]], body)["error"]["code"])
+        self.assertFalse(provider.requests)
+        self.plane.service_remove_resource("unverified")
+        del attested["strata_reasoning_build"]
+        self.assertEqual("unverified", self.plane.service_add_resource(attested))
+        self.plane.apply_resource_observation(ResourceStateSnapshot(
+            schema_version=1, identity=ResourceIdentity.from_dict(registration["identity"]), observed_at=T_NOW,
+            health=ResourceHealth(status="ok"),
+        ))
         scoped = self.plane.service_issue_client_key({
             "label": "unattested sibling only", "authorization": ClientAuthorization(allowed_resources=(
                 ResourceIdentity.from_dict({**identity, "resource_id": "unverified"}),

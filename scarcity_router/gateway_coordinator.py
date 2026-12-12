@@ -1966,6 +1966,9 @@ class GatewayApplication:
                         )
                 raise _admission_rejection(admission, retained_requirements=request.execution_requirements is not None)
             assert admission.target is not None
+            if (request.execution_requirements is not None and request.execution_requirements.schema_version == 2
+                    and request.execution_requirements.reasoning_effort != admission.target.evidenced_reasoning_effort):
+                raise executable_error()
             state.decision_id = admission.bound_decision_id
             state.target = admission.target
             state.ollama_mi_applied = admission.ollama_mi_applied
