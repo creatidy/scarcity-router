@@ -960,10 +960,15 @@ class GatewayApplication:
 
     def visible_model_catalog(
         self, client_id: str,
-    ) -> tuple[tuple[LogicalModelInfo, ...], tuple[PinnedModelCapability, ...]]:
+    ) -> tuple[tuple[str, ...], tuple[LogicalModelInfo, ...], tuple[PinnedModelCapability, ...]]:
         """Project logical and exact-pin metadata from one authorized snapshot."""
         view = self._published_executable_view(client_id)
-        registry, administrator, grant, adapters = view._current_authority(client_id)
+        registry, administrator, grant, adapters = (
+            view._admission_authority if view._admission_authority is not None else view._current_authority(client_id)
+        )
+        known_profiles = {definition.profile_id for definition in view.profiles.definitions}
+        aliases = tuple(alias for alias in view.aliases.aliases
+                        if (profile := view.aliases.resolve(alias)) is not None and profile.profile_id in known_profiles)
         now = view._now()
         snapshot = registry.registry_snapshot(now=canonical_instant(now))
         effective = _effective_authorization(administrator, grant, None)
@@ -976,13 +981,16 @@ class GatewayApplication:
             )
         )
         public_catalog, pin_only_ids = _public_catalog(view.catalog, snapshot)
-        mi_gates: RouteRequest | None = None
+        mi_gates: dict[ModelIdentity, tuple[RouteRequest, ModelCatalogEntry, tuple[int | None, bool] | None]] = {}
+        mi_bound: set[ModelIdentity] = set()
         mi_unavailable = False
         if view.mi_server is not None:
             try:
                 mi = view.mi_server.admission(now)
                 if mi.captured[0] is not None and mi.captured[1]:
-                    mi_gates, _, _ = _mi_inputs(RouteRequest(
+                    bindings = mi.captured[1]
+                    mi_bound = {binding.identity for binding in bindings}
+                    probe = RouteRequest(
                         catalog=view.catalog, profiles=view.profiles, registry_snapshot=snapshot,
                         policy=view.policy, evaluated_at=now, compatibility_cells=view.compatibility_cells,
                         admin_constraints=administrator, client_authorization=grant,
@@ -992,26 +1000,43 @@ class GatewayApplication:
                             if entry.identity.resource_id in permitted
                             and (binding := adapters.ollama_binding(entry.identity)) is not None
                         ),
-                    ), for_discovery=True)
+                    )
+                    scopes = {binding.identity: binding.ollama_request_shape() for binding in bindings}
+                    for scope in dict.fromkeys(scopes.values()):
+                        cap, stream = scope if scope is not None else (None, False)
+                        if cap is not None and not 1 <= cap <= view.limits.max_output_tokens:
+                            continue
+                        prepared, _, _ = _mi_inputs(replace(probe, request=RequestBinding(
+                            maximum_output_tokens=cap, requires_streaming=stream,
+                        )), for_discovery=True)
+                        for item in prepared.catalog.entries:
+                            if item.identity in scopes and scopes[item.identity] == scope:
+                                mi_gates[item.identity] = prepared, item, scope
             except ValueError:
                 mi_unavailable = True
 
-        evaluated_facts = {item.identity: item for item in mi_gates.catalog.entries} if mi_gates else {}
         def capability_for(entry: ResourceRegistryEntry, fact: ModelCatalogEntry) -> RouteCapability | None:
             if mi_unavailable:
                 return None
-            scoped = mi_gates is not None and any(identity == fact.identity for identity, _ in mi_gates.mi_channels)
-            if scoped and mi_gates is not None:
-                if fact.identity in _mi_resource_blocks(mi_gates, entry.identity) or fact.identity not in evaluated_facts:
+            scope = None
+            if fact.identity in mi_bound:
+                evaluation = mi_gates.get(fact.identity)
+                if evaluation is None:
                     return None
+                prepared, evaluated_fact, scope = evaluation
+                if fact.identity in _mi_resource_blocks(prepared, entry.identity):
+                    return None
+                fact = evaluated_fact
             capability = _route_capability(
                 entry, fact, cells=view.compatibility_cells, limits=view.limits,
                 at=snapshot.generated_at, dynamic_catalog=view.catalog.catalog_version is None,
             )
-            if scoped:
-                # The discovery row does not describe MI's full request scope.
-                return replace(capability, effective_input_limit_tokens=None,
-                               effective_output_limit_tokens=None, minimum_request_output_limit_tokens=None)
+            if scope is not None:
+                cap, _ = scope
+                if cap is not None and (capability.effective_output_limit_tokens is None
+                                        or cap > capability.effective_output_limit_tokens):
+                    return None
+                return replace(capability, ollama_request_shape=scope)
             return capability
 
         logical = exposed_logical_models(
@@ -1037,7 +1062,7 @@ class GatewayApplication:
                     f"{PIN_PREFIX}{resource_id}/{model.provider}/{model.model}/{model.variant}",
                     STRATA_PRESET.display_name, capability,
                 ))
-        return logical, tuple(sorted(pinned, key=lambda route: route.model))
+        return aliases, logical, tuple(sorted(pinned, key=lambda route: route.model))
 
     def _published_executable_view(self, client_id: str) -> GatewayApplication:
         if self.application_source is None:

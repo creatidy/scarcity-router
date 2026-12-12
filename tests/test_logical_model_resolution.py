@@ -1068,6 +1068,25 @@ class AmbiguousSlugTests(unittest.TestCase):
 
 
 class DiscoveryMetadataTests(DerivedHarness):
+    def test_discovery_uses_aliases_limits_and_routes_from_one_publication(self) -> None:
+        old_registry, old_catalog = derived_world(SOL)
+        previous = make_derived_application(old_registry, old_catalog, aliases={
+            "previous-alias": ClientRoutingProfile(profile_id="gateway-core"),
+        })
+        registry, catalog = derived_world((DiscoveredModel("gpt-6.5-luna", ("max",)),))
+        published = make_derived_application(registry, catalog, aliases={
+            "published-alias": ClientRoutingProfile(profile_id="gateway-core"),
+        })
+        published.limits = GatewayLimits(max_input_context_tokens=1024)
+        previous.application_source = lambda: published
+        published.authority_source = lambda _client: (
+            old_registry, previous.admin_constraints, ClientAuthorization(), previous.adapters,
+        )
+        port = self.make_derived_server(previous)
+        self.assertEqual(["published-alias", "gpt-6.5-luna"], self.models_ids(port))
+        metadata = as_dict(self.models_entry(port, "gpt-6.5-luna")["x_scarcity_router"])
+        self.assertEqual(1024, metadata["effective_context_limit_tokens"])
+
     def test_logical_entry_metadata_is_the_honest_intersection(self) -> None:
         luna_max_only = (DiscoveredModel("gpt-6.5-luna", ("low", "max")),)
         registry, catalog = derived_world(luna_max_only)

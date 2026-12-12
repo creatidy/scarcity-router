@@ -74,12 +74,11 @@ class ModelBinding:
                 and self.subject.configuration is not None
                 and dict(self.subject.configuration).get("reasoning_effort") is None)
 
-    def _ollama_attested_request(self, entry: ResourceRegistryEntry, at: datetime,
-                                 execution_binding: tuple[str, ...] | None
-                                 ) -> tuple[str, int | None, bool] | None:
-        subject = self.subject
-        identity, caps = entry.identity, entry.capabilities
-        configuration = dict(subject.configuration or ())
+    def ollama_request_shape(self) -> tuple[int | None, bool] | None:
+        """Return the declared shape; only the admission gate can attest it."""
+        configuration = dict(self.subject.configuration or ())
+        if not self.needs_ollama_context or "max_output_tokens" not in configuration:
+            return None
         raw_limit = configuration.get("max_output_tokens")
         if raw_limit is None:
             expected_limit = None
@@ -90,14 +89,23 @@ class ModelBinding:
         raw_stream = configuration.get("stream")
         if raw_stream not in {"true", "false"}:
             return None
-        expected_stream = raw_stream == "true"
+        return expected_limit, raw_stream == "true"
+
+    def _ollama_attested_request(self, entry: ResourceRegistryEntry, at: datetime,
+                                 execution_binding: tuple[str, ...] | None
+                                 ) -> tuple[str, int | None, bool] | None:
+        subject = self.subject
+        identity, caps = entry.identity, entry.capabilities
+        shape = self.ollama_request_shape()
+        if shape is None:
+            return None
+        expected_limit, expected_stream = shape
         if (not execution_binding or not self.needs_ollama_context or self.meaning != "input-allowance"
                 or identity.provider != "ollama" or identity.entitlement != "local_ungated"
                 or identity.model != subject.provider_model_id or identity.channel != subject.channel
                 or identity.channel != "server_direct_http"
                 or subject.interface_id != _OLLAMA_CHAT or subject.interface_provider_id != "ollama"
                 or not subject.revision or not subject.configuration or not subject.interface_version
-                or "max_output_tokens" not in configuration
                 or (expected_limit is not None and caps.output_limit_control is not True)
                 or caps.context_evidence_runtime_version != subject.interface_version
                 or caps.context_limit_tokens is None or caps.context_evidence_verified_at is None

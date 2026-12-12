@@ -215,6 +215,7 @@ class RouteCapability:
     effective_output_limit_tokens: int | None
     output_limit_control: bool | None
     minimum_request_output_limit_tokens: int | None
+    ollama_request_shape: tuple[int | None, bool] | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -228,6 +229,11 @@ class RouteCapability:
             "effective_output_limit_tokens": self.effective_output_limit_tokens,
             "output_limit_control": self.output_limit_control,
             "minimum_request_output_limit_tokens": self.minimum_request_output_limit_tokens,
+            **({"request_scope": {
+                "mode": "ollama_plain_chat",
+                "max_completion_tokens": self.ollama_request_shape[0],
+                "stream": self.ollama_request_shape[1],
+            }} if self.ollama_request_shape is not None else {}),
         }
 
 
