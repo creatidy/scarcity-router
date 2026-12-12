@@ -2277,6 +2277,12 @@ class GatewayApplication:
             # Native worker calls carry catalog effort independently of opaque
             # configuration; plain HTTP resources keep omitted wire controls.
             dispatched_effort = configured_effort
+        if (target.resource.resource_id in state.strata_bindings and request.thinking_disabled_asserted
+                and dispatched_effort not in (None, "none")):
+            raise GatewayError.invalid_request(
+                "a disabled thinking assertion conflicts with the selected Strata resource's configured effort",
+                code="conflicting_reasoning_parameters", param="reasoning_effort",
+            )
         state.executed_target = state.selected_target
         call = AdapterCall(
             resource=target.resource,

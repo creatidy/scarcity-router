@@ -214,6 +214,26 @@ class ObserverAccessTests(ServerHarness):
             self.assertEqual(400, status, body)
             self.assertEqual("conflicting_reasoning_parameters", cast(dict[str, dict[str, object]], body)["error"]["code"])
         self.assertFalse(provider.requests)
+        high = resource_document("verified-high", provider="strata", model=STRATA_COMPACT_MODEL,
+                                 entitlement="local_ungated", endpoint_id="strata")
+        high_registration = cast(dict[str, object], high["registration"])
+        high_registration["identity"] = {**identity, "resource_id": "verified-high", "variant": "high"}
+        high_registration["capabilities"] = {"context_limit_tokens": 8192}
+        high["strata_reasoning_build"] = "0.1.75.2"
+        self.assertEqual("verified-high", self.plane.service_add_resource(high))
+        self.plane.apply_resource_observation(ResourceStateSnapshot(
+            schema_version=1, identity=ResourceIdentity.from_dict(high_registration["identity"]),
+            observed_at=T_NOW, health=ResourceHealth(status="ok"),
+        ))
+        for suffix in ("", "~high"):
+            for assertion in ({"enable_thinking": False}, {"thinking": {"type": "disabled"}}):
+                status, body, _ = self.exchange("POST", "/v1/chat/completions", {
+                    "model": f"sr-pin:verified-high/strata/{STRATA_COMPACT_MODEL}/high{suffix}",
+                    "stream": True, "messages": [{"role": "user", "content": "fixture input"}], **assertion,
+                }, headers=headers, with_session=False)
+                self.assertEqual(400, status, body)
+                self.assertEqual("conflicting_reasoning_parameters", cast(dict[str, dict[str, object]], body)["error"]["code"])
+        self.assertFalse(provider.requests)
         unauthorized = self.plane.service_issue_client_key({
             "label": "other provider", "authorization": ClientAuthorization(allowed_providers=("openai",)).to_dict(),
         })
@@ -325,7 +345,8 @@ class ObserverAccessTests(ServerHarness):
                 document = self.plane.store.load_configuration_document()
                 assert document is not None
                 resources = cast(list[dict[str, object]], document["resources"])
-                self.assertEqual(["0.1.75.2"], [r["strata_reasoning_build"] for r in resources if "strata_reasoning_build" in r])
+                self.assertEqual(["0.1.75.2", "0.1.75.2"],
+                                 [r["strata_reasoning_build"] for r in resources if "strata_reasoning_build" in r])
                 self.plane.apply_resource_observation(ResourceStateSnapshot(
                     schema_version=1, identity=ResourceIdentity.from_dict({**identity, "resource_id": "verified"}),
                     observed_at=T_NOW, health=ResourceHealth(status="ok"),
@@ -340,6 +361,7 @@ class ObserverAccessTests(ServerHarness):
                 status, body, _ = self.exchange("POST", "/v1/chat/completions", {
                     "model": STRATA_COMPACT_MODEL if resource_id is None else f"sr-pin:{resource_id}/strata/{STRATA_COMPACT_MODEL}/none",
                     "stream": True, **({"reasoning_effort": effort} if effort is not None else {}),
+                    **({"enable_thinking": False} if resource_id is None and effort is None else {}),
                     "messages": [{"role": "user", "content": "fixture input"}],
                 }, headers=scoped_headers if resource_id is None else headers, with_session=False)
             if allowed:

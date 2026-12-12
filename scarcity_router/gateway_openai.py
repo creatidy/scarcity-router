@@ -261,6 +261,7 @@ class ChatCompletionRequest:
     generation_params: Mapping[str, object] | None = None
     metadata: Mapping[str, str] | None = None
     execution_requirements: ExecutableRequirements | None = None
+    thinking_disabled_asserted: bool = False
 
 
 def parse_chat_completion_request(document: object) -> ChatCompletionRequest:
@@ -356,7 +357,7 @@ def parse_chat_completion_request(document: object) -> ChatCompletionRequest:
                 param="reasoning_effort",
             )
         reasoning_effort = raw_effort
-    reasoning_effort = _normalize_reasoning_dialects(document, reasoning_effort)
+    reasoning_effort, thinking_disabled_asserted = _normalize_reasoning_dialects(document, reasoning_effort)
 
     requested_output = _parse_output_limit(document)
 
@@ -461,6 +462,7 @@ def parse_chat_completion_request(document: object) -> ChatCompletionRequest:
         tool_choice=tool_choice,
         response_format=response_format,
         reasoning_effort=reasoning_effort,
+        thinking_disabled_asserted=thinking_disabled_asserted,
         generation_params=generation,
         metadata=metadata,
         execution_requirements=execution_requirements,
@@ -668,7 +670,7 @@ _CONFLICT_CODE = "conflicting_reasoning_parameters"
 
 def _normalize_reasoning_dialects(
     document: Mapping[str, object], canonical_effort: str | None
-) -> str | None:
+) -> tuple[str | None, bool]:
     """Fold the evidenced reasoning-dialect forms into one canonical intent.
 
     The bounded compatibility layer (child #135 of program #132): the
@@ -794,7 +796,7 @@ def _normalize_reasoning_dialects(
             code="reasoning_effort_required",
             param="reasoning_effort",
         )
-    return effort
+    return effort, enabled is False
 
 
 def _parse_output_limit(document: Mapping[str, object]) -> int | None:
