@@ -451,7 +451,8 @@ requested effort. To qualify a resource, an administrator must verify the exact
 Compact model and serving build at its configured loopback origin, then set
 `strata_reasoning_build: "0.1.75.2"` on that resource and set
 `registration.identity.variant` to one of `none`, `low`, `high`, or `xhigh`.
-Pin that resource and variant to use the setting. The variant represents a
+Use an exact `sr-pin:` for that resource and variant. The new efforts are not
+advertised or accepted through the bare model ID. The variant represents a
 fixed effort; omitting the field on this pin still selects that effort. Keep a
 separate unconfigured resource (no build attestation or variant) for native
 default behavior. This is administrator attestation, not automatic version

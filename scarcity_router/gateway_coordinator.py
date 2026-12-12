@@ -449,6 +449,21 @@ def _authorized_logical_entries(
     return tuple(result)
 
 
+def _pin_only_strata_entries(catalog: ModelCatalog) -> tuple[ModelCatalogEntry, ...]:
+    return tuple(entry for entry in catalog.entries
+                 if entry.identity.provider == "strata" and entry.reasoning_effort is not None
+                 and catalog.catalog_version is None)
+
+
+def _without_pin_only_strata(catalog: ModelCatalog) -> ModelCatalog:
+    pin_only = {entry.identity for entry in _pin_only_strata_entries(catalog)}
+    if not pin_only:
+        return catalog
+    return replace(catalog, entries=tuple(
+        entry for entry in catalog.entries if entry.identity not in pin_only
+    ))
+
+
 def _variant_hard_limits(
     catalog: ModelCatalog, identity: ModelIdentity
 ) -> tuple[int | None, int | None]:
@@ -857,9 +872,10 @@ class GatewayApplication:
             self._admission_authority if self._admission_authority is not None else self._current_authority(client_id)
         )
         snapshot = registry.registry_snapshot(now=canonical_instant(at))
-        entries = _authorized_logical_entries(self.catalog, snapshot, administrator, grant, adapters, at)
+        public_catalog = _without_pin_only_strata(self.catalog)
+        entries = _authorized_logical_entries(public_catalog, snapshot, administrator, grant, adapters, at)
         permitted = {entry.identity for entry in entries}
-        catalog = ModelCatalog(None, None, tuple(entry for entry in self.catalog.entries if entry.identity in permitted))
+        catalog = replace(public_catalog, entries=tuple(entry for entry in public_catalog.entries if entry.identity in permitted))
         return resolve_model_string(model, self.aliases, catalog)
 
     def _current_authority(
@@ -901,7 +917,10 @@ class GatewayApplication:
                 entry, effective, execution_assurances=assurances, assessed_at=now
             )
         )
-        return exposed_logical_models(view.catalog, registry, view.limits, permitted)
+        public_catalog = _without_pin_only_strata(view.catalog)
+        pin_only_ids = frozenset(resource_id for entry in _pin_only_strata_entries(view.catalog)
+                                 for resource_id in (entry.capacity_binding_resources or ()))
+        return exposed_logical_models(public_catalog, registry, view.limits, permitted - pin_only_ids)
 
     def _published_executable_view(self, client_id: str) -> GatewayApplication:
         if self.application_source is None:
@@ -1793,13 +1812,13 @@ class GatewayApplication:
         }
         explicit_model = resolved.explicit_model if resolved.kind == LOGICAL_KIND else None
         explicit_variant = None
-        admission_catalog = self.catalog
+        admission_catalog = self.catalog if resolved.pinned_target is not None else _without_pin_only_strata(self.catalog)
         candidate_identities = None
         if resolved.kind == LOGICAL_KIND and not selecting:
             # D-071: narrow by catalog effort before the authoritative core.
             admission_catalog = _resolve_logical_effort(
-                resolved, request.reasoning_effort, self.catalog,
-                _authorized_logical_entries(self.catalog, registry_snapshot, administrator, client_grant, adapters, started)
+                resolved, request.reasoning_effort, admission_catalog,
+                _authorized_logical_entries(admission_catalog, registry_snapshot, administrator, client_grant, adapters, started)
                 if self.catalog.catalog_version is None else None,
             )
             if len(admission_catalog.entries) == 1:

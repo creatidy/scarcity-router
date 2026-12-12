@@ -186,12 +186,13 @@ class ObserverAccessTests(ServerHarness):
         self.assertEqual(200, self.admin_post("/control/providers", {
             "provider_id": "strata", "adapter_id": "strata-local", "base_url": provider.origin,
         })[0])
-        for resource_id, build in (("unverified", None), ("verified", "0.1.75.2"), ("other-build", "0.1.75.3")):
+        for resource_id, build in (("default", None), ("unverified", None), ("verified", "0.1.75.2"), ("other-build", "0.1.75.3")):
             resource = resource_document(resource_id, provider="strata", model=STRATA_COMPACT_MODEL,
                                          entitlement="local_ungated", endpoint_id="strata")
             registration = cast(dict[str, object], resource["registration"])
             identity = cast(dict[str, object], registration["identity"])
-            identity["variant"] = "none"
+            if resource_id != "default":
+                identity["variant"] = "none"
             registration["capabilities"] = {"context_limit_tokens": 8192}
             if build is not None:
                 resource["strata_reasoning_build"] = build
@@ -240,10 +241,15 @@ class ObserverAccessTests(ServerHarness):
         self.assertEqual("strata_binding_changed", cast(dict[str, dict[str, object]], body)["error"]["code"])
         self.assertFalse(provider.requests)
         self.assertFalse(replacement_endpoint.requests)
+        status, body, _ = self.exchange("GET", "/v1/models", headers=headers, with_session=False)
+        self.assertEqual(200, status, body)
+        models = cast(dict[str, list[dict[str, object]]], body)["data"]
+        compact = next(model for model in models if model["id"] == STRATA_COMPACT_MODEL)
+        self.assertEqual([], cast(dict[str, object], compact["x_scarcity_router"])["reasoning_efforts"])
         sent = None
         for resource_id, effort, allowed in (("verified", "none", True), ("unverified", "none", False),
                                              ("verified", "high", False), ("verified", None, True),
-                                             (None, "none", True), (None, "none", False)):
+                                              (None, None, True), (None, "none", False)):
             if resource_id == "verified" and effort is None:
                 self.plane.service_set_resource_enabled("verified", False)
                 self.plane.service_set_resource_enabled("verified", True)
@@ -255,12 +261,6 @@ class ObserverAccessTests(ServerHarness):
                     schema_version=1, identity=ResourceIdentity.from_dict({**identity, "resource_id": "verified"}),
                     observed_at=T_NOW, health=ResourceHealth(status="ok"),
                 ))
-            if resource_id is None and not allowed:
-                self.plane.apply_resource_observation(ResourceStateSnapshot.from_dict({
-                    "schema_version": 1, "identity": {**identity, "resource_id": "verified"}, "observed_at": T_NOW,
-                    "health": {"status": "unavailable", "diagnostics": [{"code": "source_unavailable"}]},
-                    "quota_facts": [], "promotions": [],
-                }))
             if allowed:
                 provider.enqueue_stream([
                     {"choices": [{"index": 0, "delta": {"content": "fixture reply"}, "finish_reason": None}]},
@@ -275,11 +275,15 @@ class ObserverAccessTests(ServerHarness):
                 }, headers=headers, with_session=False)
             if allowed:
                 self.assertEqual(200, status, body)
-                self.assertEqual("none", cast(dict[str, object], provider.last_request.json)["reasoning_effort"])
+                wire = cast(dict[str, object], provider.last_request.json)
+                if resource_id is None:
+                    self.assertNotIn("reasoning_effort", wire)
+                else:
+                    self.assertEqual("none", wire["reasoning_effort"])
                 sent = provider.last_request
             else:
-                self.assertEqual(503 if resource_id is None else 400, status, body)
-                self.assertEqual("no_eligible_target" if resource_id is None else "reasoning_effort_unverified",
+                self.assertEqual(400, status, body)
+                self.assertEqual("compatibility_unknown" if resource_id is None else "reasoning_effort_unverified",
                                  cast(dict[str, dict[str, object]], body)["error"]["code"])
                 self.assertIs(sent, provider.last_request)
 
