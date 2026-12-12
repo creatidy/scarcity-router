@@ -3858,20 +3858,15 @@ def _health_from_probe(health_status: str) -> ResourceHealth:
 # ── Small configuration-record helpers ────────────────────────────────────────
 
 def _with_enabled(resource: ResourceConfig, enabled: bool) -> ResourceConfig:
-    return ResourceConfig(
-        registration=_registration_copy(resource.registration),
-        enabled=enabled,
-        endpoint_id=resource.endpoint_id,
-        worker_id=resource.worker_id,
-    )
+    return replace(resource, registration=_registration_copy(resource.registration), enabled=enabled)
 
 
 def _with_endpoint(resource: ResourceConfig, endpoint_id: str | None) -> ResourceConfig:
-    return ResourceConfig(
+    return replace(
+        resource,
         registration=_registration_copy(resource.registration),
-        enabled=resource.enabled,
         endpoint_id=endpoint_id,
-        worker_id=resource.worker_id,
+        strata_reasoning_build=None,
     )
 
 

@@ -1876,6 +1876,7 @@ class GatewayApplication:
                 execution_assurances=execution_assurances(registry_snapshot.entries, adapters, client_grant.strict_no_payg),
                 routing_profile=routing_profile,
                 request=binding,
+                requested_reasoning_effort=request.reasoning_effort,
                 profile_policy_version=(
                     self.profile_policy_version if routing_profile is not None else None
                 ),

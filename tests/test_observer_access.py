@@ -204,8 +204,27 @@ class ObserverAccessTests(ServerHarness):
 
         headers = {"Authorization": f"Bearer {self.client_key}"}
         sent = None
-        for resource_id, effort in (("verified", "none"), ("unverified", "none"), ("verified", "high")):
-            if resource_id == "verified" and effort == "none":
+        for resource_id, effort, allowed in (("verified", "none", True), ("unverified", "none", False),
+                                             ("verified", "high", False), ("verified", None, True),
+                                             (None, "none", True), (None, "none", False)):
+            if resource_id == "verified" and effort is None:
+                self.plane.service_set_resource_enabled("verified", False)
+                self.plane.service_set_resource_enabled("verified", True)
+                document = self.plane.store.load_configuration_document()
+                assert document is not None
+                resources = cast(list[dict[str, object]], document["resources"])
+                self.assertEqual(["0.1.75.2"], [r["strata_reasoning_build"] for r in resources if "strata_reasoning_build" in r])
+                self.plane.apply_resource_observation(ResourceStateSnapshot(
+                    schema_version=1, identity=ResourceIdentity.from_dict({**identity, "resource_id": "verified"}),
+                    observed_at=T_NOW, health=ResourceHealth(status="ok"),
+                ))
+            if resource_id is None and not allowed:
+                self.plane.apply_resource_observation(ResourceStateSnapshot.from_dict({
+                    "schema_version": 1, "identity": {**identity, "resource_id": "verified"}, "observed_at": T_NOW,
+                    "health": {"status": "unavailable", "diagnostics": [{"code": "source_unavailable"}]},
+                    "quota_facts": [], "promotions": [],
+                }))
+            if allowed:
                 provider.enqueue_stream([
                     {"choices": [{"index": 0, "delta": {"content": "fixture reply"}, "finish_reason": None}]},
                     {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
@@ -213,16 +232,18 @@ class ObserverAccessTests(ServerHarness):
             with patch("scarcity_router.providers.openai_http_adapter.datetime", wraps=datetime) as clock:
                 cast(Mock, clock.now).return_value = datetime.fromisoformat(T_NOW)
                 status, body, _ = self.exchange("POST", "/v1/chat/completions", {
-                    "model": f"sr-pin:{resource_id}/strata/{STRATA_COMPACT_MODEL}/none", "stream": True,
-                    "reasoning_effort": effort, "messages": [{"role": "user", "content": "fixture input"}],
+                    "model": STRATA_COMPACT_MODEL if resource_id is None else f"sr-pin:{resource_id}/strata/{STRATA_COMPACT_MODEL}/none",
+                    "stream": True, **({"reasoning_effort": effort} if effort is not None else {}),
+                    "messages": [{"role": "user", "content": "fixture input"}],
                 }, headers=headers, with_session=False)
-            if resource_id == "verified" and effort == "none":
+            if allowed:
                 self.assertEqual(200, status, body)
                 self.assertEqual("none", cast(dict[str, object], provider.last_request.json)["reasoning_effort"])
                 sent = provider.last_request
             else:
-                self.assertEqual(400, status, body)
-                self.assertEqual("reasoning_effort_unverified", cast(dict[str, dict[str, object]], body)["error"]["code"])
+                self.assertEqual(503 if resource_id is None else 400, status, body)
+                self.assertEqual("no_eligible_target" if resource_id is None else "reasoning_effort_unverified",
+                                 cast(dict[str, dict[str, object]], body)["error"]["code"])
                 self.assertIs(sent, provider.last_request)
 
     def test_execution_only_observer_cannot_use_legacy_observer_endpoints(self) -> None:

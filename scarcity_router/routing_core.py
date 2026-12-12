@@ -2579,6 +2579,7 @@ class RouteRequest:
     request: RequestBinding = field(default_factory=RequestBinding)
     profile_policy_version: int | None = None
     require_catalog_effort: bool = False
+    requested_reasoning_effort: str | None = None
     available_adapter_resource_ids: frozenset[str] | None = None
     #: D-062 (review round 2, finding 3): the LIVE worker-continuation
     #: capability of ``worker_bridged`` resources — the resource ids whose
@@ -2630,6 +2631,8 @@ class RouteRequest:
             if association[1] is not None:
                 _ = _v_safe_id(association[1], "route_request.mi_channels.channel")
         _ = _v_bool(self.require_catalog_effort, "route_request.require_catalog_effort")
+        if self.requested_reasoning_effort is not None:
+            _ = _v_safe_id(self.requested_reasoning_effort, "route_request.requested_reasoning_effort")
         _ = _v_bool(self.ollama_request_options_supported, "route_request.ollama_request_options_supported")
         for assurance in self.execution_assurances:
             _ = _v_instance_of(assurance, ExecutionAssurance, "route_request.execution_assurances")
@@ -3508,7 +3511,12 @@ def _route_request(request: RouteRequest, *, mi_baseline: ModelCatalog | None = 
                     continue
                 entry = local.entries[0]
                 pin_effort = request.request.pinned_target.reasoning_effort if request.request.pinned_target is not None else None
-                if pin_effort is not None and entry.reasoning_effort != pin_effort:
+                # Reasoning evidence on this dynamic identity is not evidence
+                # for a sibling resource that advertises the same variant.
+                required_effort = pin_effort or (
+                    request.requested_reasoning_effort if model_entry.reasoning_effort is not None else None
+                )
+                if required_effort is not None and entry.reasoning_effort != required_effort:
                     effort_exclusions.append((gate.entry.identity.resource_id, entry.identity))
                     resource_exclusions.append(TargetExclusion(
                         resource_id=gate.entry.identity.resource_id, stage="binding",

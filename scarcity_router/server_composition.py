@@ -253,6 +253,7 @@ def build_resource_bindings(
             origin=origin,
             credential=credential,
             wire_model=STRATA_COMPACT_MODEL if preset == STRATA_PRESET else None,
+            strata_reasoning_effort=attested_strata_effort(resource, provider),
         )
     return bindings
 
@@ -362,8 +363,7 @@ def build_compatibility_cells(
         if binding is not None:
             defaults = default_cells_for(binding.preset, provider=identity.provider, model=identity.model)
             cells.extend(defaults)
-            endpoint = configuration.provider_by_id(resource.endpoint_id) if resource.endpoint_id is not None else None
-            effort = attested_strata_effort(resource, endpoint) if resource.enabled else None
+            effort = binding.strata_reasoning_effort if resource.enabled else None
             if effort is not None:
                 cells.extend(replace(cell, variant=effort, value="PASS", evidence=replace(
                     cell.evidence, identifier="strata-compact-qwen4-reasoning", version=STRATA_REASONING_BUILD,
