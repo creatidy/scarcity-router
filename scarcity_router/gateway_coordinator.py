@@ -175,6 +175,8 @@ from .routing_core import (
     public_route_document,
     RouteTarget,
     _bind_identities,  # pyright: ignore[reportPrivateUsage] -- discovery and admission use the same binding rule
+    _mi_inputs,  # pyright: ignore[reportPrivateUsage] -- share the execution evidence gate
+    _mi_resource_blocks,  # pyright: ignore[reportPrivateUsage] -- share the execution evidence gate
     _lookup_cell,  # pyright: ignore[reportPrivateUsage] -- the M02 matrix lookup is the single authority; reimplementing it here would fork D-043 compatibility semantics
     _authorization_failure_codes,  # pyright: ignore[reportPrivateUsage] -- the M02 authorization stage is the single authority; forking it for the continuation recheck would fork D-042 semantics
     _effective_authorization,  # pyright: ignore[reportPrivateUsage] -- same single-authority rationale
@@ -555,6 +557,7 @@ def exposed_logical_models(
     limits: GatewayLimits,
     permitted_resource_ids: frozenset[str] | None = None,
     *, snapshot: RegistrySnapshot | None = None, cells: tuple[CompatibilityCell, ...] = (),
+    capability_for: Callable[[ResourceRegistryEntry, ModelCatalogEntry], RouteCapability | None] | None = None,
 ) -> tuple[LogicalModelInfo, ...]:
     """The logical models ``GET /v1/models`` exposes (D-055, #136/D-058).
 
@@ -631,10 +634,12 @@ def exposed_logical_models(
                 if catalog_entry.identity not in bound_identities:
                     continue
                 labels.add(catalog_entry.display_name)
-                capabilities.append(_route_capability(
+                capability = capability_for(entry, catalog_entry) if capability_for else _route_capability(
                     entry, catalog_entry, cells=cells, limits=limits,
                     at=snapshot.generated_at, dynamic_catalog=catalog.catalog_version is None,
-                ))
+                )
+                if capability is not None:
+                    capabilities.append(capability)
                 route_context = _effective_ceiling(
                     (
                         catalog_entry.hard_properties.input_context_tokens,
@@ -971,9 +976,47 @@ class GatewayApplication:
             )
         )
         public_catalog, pin_only_ids = _public_catalog(view.catalog, snapshot)
+        mi_gates: RouteRequest | None = None
+        mi_unavailable = False
+        if view.mi_server is not None:
+            try:
+                mi = view.mi_server.admission(now)
+                if mi.captured[0] is not None and mi.captured[1]:
+                    mi_gates, _, _ = _mi_inputs(RouteRequest(
+                        catalog=view.catalog, profiles=view.profiles, registry_snapshot=snapshot,
+                        policy=view.policy, evaluated_at=now, compatibility_cells=view.compatibility_cells,
+                        admin_constraints=administrator, client_authorization=grant,
+                        execution_assurances=assurances, available_adapter_resource_ids=permitted,
+                        mi_admission=mi, ollama_bindings=tuple(
+                            (entry.identity.resource_id, binding) for entry in snapshot.entries
+                            if entry.identity.resource_id in permitted
+                            and (binding := adapters.ollama_binding(entry.identity)) is not None
+                        ),
+                    ), for_discovery=True)
+            except ValueError:
+                mi_unavailable = True
+
+        evaluated_facts = {item.identity: item for item in mi_gates.catalog.entries} if mi_gates else {}
+        def capability_for(entry: ResourceRegistryEntry, fact: ModelCatalogEntry) -> RouteCapability | None:
+            if mi_unavailable:
+                return None
+            scoped = mi_gates is not None and any(identity == fact.identity for identity, _ in mi_gates.mi_channels)
+            if scoped and mi_gates is not None:
+                if fact.identity in _mi_resource_blocks(mi_gates, entry.identity) or fact.identity not in evaluated_facts:
+                    return None
+            capability = _route_capability(
+                entry, fact, cells=view.compatibility_cells, limits=view.limits,
+                at=snapshot.generated_at, dynamic_catalog=view.catalog.catalog_version is None,
+            )
+            if scoped:
+                # The discovery row does not describe MI's full request scope.
+                return replace(capability, effective_input_limit_tokens=None,
+                               effective_output_limit_tokens=None, minimum_request_output_limit_tokens=None)
+            return capability
+
         logical = exposed_logical_models(
             public_catalog, registry, view.limits, permitted - pin_only_ids,
-            snapshot=snapshot, cells=view.compatibility_cells,
+            snapshot=snapshot, cells=view.compatibility_cells, capability_for=capability_for,
         )
         pinned: list[PinnedModelCapability] = []
         resources = {entry.identity.resource_id: entry for entry in snapshot.entries}
@@ -986,11 +1029,8 @@ class GatewayApplication:
                 if (fact.identity not in _bind_identities(entry, view.catalog)
                         or binding is None or binding[-1] != fact.reasoning_effort):
                     continue
-                capability = _route_capability(
-                    entry, fact, cells=view.compatibility_cells, limits=view.limits,
-                    at=snapshot.generated_at, dynamic_catalog=True,
-                )
-                if capability.reasoning_mode != "enumerated":
+                capability = capability_for(entry, fact)
+                if capability is None or capability.reasoning_mode != "enumerated":
                     continue
                 model = fact.identity
                 pinned.append(PinnedModelCapability(

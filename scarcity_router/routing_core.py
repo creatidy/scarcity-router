@@ -3131,7 +3131,9 @@ def _mi_resource_blocks(request: RouteRequest, identity: ResourceIdentity) -> fr
     )
 
 
-def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[RouteRequest, ModelCatalog, dict[str, object]]:
+def _mi_inputs(
+    request: RouteRequest, pin: PinnedTarget | None = None, *, for_discovery: bool = False,
+) -> tuple[RouteRequest, ModelCatalog, dict[str, object]]:
     """Freeze the original authoritative inputs before the existing pure gates."""
     mi = request.mi_admission
     assert mi is not None
@@ -3197,7 +3199,7 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
             request, {_identity_key(entry.identity) for entry in request.catalog.entries}, gates
         )
     scope_mismatch_resources: set[str] = set()
-    if shape_mismatch_candidates:
+    if shape_mismatch_candidates and not for_discovery:
         # Validate publication freshness and claim usability under its attested
         # request scope for error classification only. Never route on this probe.
         probe_entries: list[ModelCatalogEntry] = []
@@ -3232,6 +3234,15 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
     catalog, blocked = mi.prepare(local_catalog, request.evaluated_at, ollama_context=frozenset(
         identity for identity, resource_ids in resources if resource_ids and identity in declared_absent
     ))
+    admitted_channels = (
+        tuple((binding.identity, binding.subject.channel) for binding in mi.captured[1])
+        if cut is not None else ()
+    )
+    prepared = replace(request, catalog=catalog, mi_admission=None, mi_blocked=request.mi_blocked | blocked,
+        mi_request_scope_mismatch_resource_ids=frozenset(scope_mismatch_resources),
+        mi_channels=(*request.mi_channels, *admitted_channels))
+    if for_discovery:
+        return prepared, local_catalog, {}
     context: dict[str, object] = {
         "mode": "runtime-inventory-admission/2" if request.catalog.catalog_version is None else "d082-admission/1",
         "operation": "admit" if pin is not None else "route",
@@ -3269,13 +3280,7 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
             "ollama_request_scope_mismatch_resource_ids": sorted(scope_mismatch_resources),
         } if resources else {}),
     }
-    admitted_channels = (
-        tuple((binding.identity, binding.subject.channel) for binding in mi.captured[1])
-        if mi.captured[0] is not None else ()
-    )
-    return replace(request, catalog=catalog, mi_admission=None, mi_blocked=request.mi_blocked | blocked,
-        mi_request_scope_mismatch_resource_ids=frozenset(scope_mismatch_resources),
-        mi_channels=(*request.mi_channels, *admitted_channels)), local_catalog, context
+    return prepared, local_catalog, context
 
 
 def _ollama_mi_applied(request: RouteRequest, target: RouteTarget | None) -> bool:

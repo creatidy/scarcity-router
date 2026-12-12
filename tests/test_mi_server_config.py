@@ -912,6 +912,21 @@ class OllamaMIHTTPTests(ServerHarness):
         self.plane.service_remove_resource("matching")
         register("matching")
         register("alias", attested_id="matching")
+
+        def discovery_routes() -> dict[str, dict[str, object]]:
+            status, body, _ = self.exchange("GET", "/v1/models", headers=headers, with_session=False)
+            self.assertEqual(200, status, body)
+            data = cast(dict[str, list[dict[str, object]]], body)["data"]
+            [model] = [item for item in data if item["id"] == "synthetic-model"]
+            metadata = cast(dict[str, list[dict[str, object]]], model["x_scarcity_router"])
+            return {cast(str, row["resource_id"]): row for row in metadata["routes"]}
+
+        discovered = discovery_routes()
+        [verified] = cast(list[dict[str, object]], discovered["matching"]["capabilities"])
+        self.assertIsNone(verified["effective_input_limit_tokens"])
+        self.assertIsNone(verified["effective_output_limit_tokens"])
+        self.assertEqual(8192, discovered["matching"]["effective_context_limit_tokens"])
+        self.assertEqual([], discovered["alias"]["capabilities"])
         at_limit = select(4096)
         route = cast(dict[str, object], at_limit["route"])
         target = route["target"]
@@ -1111,6 +1126,36 @@ class OllamaMIHTTPTests(ServerHarness):
         self.assertIsNone(cast(dict[str, object], mismatched["decision"])["selected"])
         check_retained(at_limit, matching=True)
         check_retained(mismatched, matching=False)
+
+        save(baseline)
+        self.plane.apply_resource_observation(ResourceStateSnapshot(
+            schema_version=1, identity=matching.registration.identity,
+            observed_at=canonical_instant(fixture.T), health=ResourceHealth(status="ok"),
+        ))
+        self.assertTrue(discovery_routes()["matching"]["capabilities"])
+        # A successor publication keeps the existing observation and claim history.
+        mi = self.plane.current_application().mi_server
+        assert mi is not None
+        cut = mi.admission(fixture.T).captured[0]
+        assert cut is not None
+        public = cut.public
+        previous = public.evidence.claims[-1]
+        assert isinstance(previous, ModelClaim)
+        observation = replace(public.evidence.observations[0], observation_id="stale-successor", fresh_until=fixture.T)
+        claim = replace(previous, claim_id="stale-limit", observation_id=observation.observation_id,
+                        revises=previous.claim_id)
+        stale = replace(public, evidence=public.evidence.extend(observations=(observation,), claims=(claim,)),
+                        revisions=(*public.revisions, (observation.observation_id, "stale-successor")))
+        data, reference = fixture.encoded(stale)
+        publication = self.data_dir / "publication.json"
+        _ = publication.write_bytes(data)
+        _ = (self.data_dir / "trust.json").write_text(json.dumps(configuration(publication, stale, reference)))
+        status, response = self.admin_post("/control/mi/reload", {})
+        self.assertEqual(200, status, response)
+        stale_route = discovery_routes()["matching"]
+        self.assertEqual([], stale_route["capabilities"])
+        self.assertEqual(8192, stale_route["effective_context_limit_tokens"])
+        self.assertIsNone(cast(dict[str, object], select(1)["decision"])["selected"])
 
 
 class MIServerHTTPTests(ServerHarness):

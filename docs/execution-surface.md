@@ -734,6 +734,12 @@ appear: this is not a health check, capacity reservation, or dispatch grant.
   `minimum_request_output_limit_tokens` is admissible, if non-null.
   If that minimum is null with control false, no explicit cap is evidenced
   admissible. A null ceiling or control is unknown, not unlimited.
+- For an active Model Intelligence binding, discovery uses the local evidence
+  gate for plain non-streaming chat with no explicit output cap. If the gate
+  blocks that resource or variant, the new capability row is omitted. If it
+  passes, the input and output ceilings are still `null`: the row does not
+  describe the full request scope, and those numbers must not be used for
+  other request shapes. The legacy fields are not an MI admission check.
 - `total_context_window_tokens` is independent of both ceilings. It comes
   from the existing registration's `capabilities.total_context_window_tokens`
   when the operator has verified the exact runtime configuration. Remove or
