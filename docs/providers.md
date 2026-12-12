@@ -431,6 +431,43 @@ tool. To verify the executed target, use the separate scoped observer grant in
 After the pilot, stop only its native processes and remove its temporary
 store, keys, certificate and client profile.
 
+##### Compact parity evidence (#285)
+
+Source inspection on 2026-12-12: Strata Terminal 0.2.28, serving build
+0.1.75.2, Q4 Lite engine component 0.1.75.1, and the exact Compact model
+ID above. The installed build's `serve/server.py` (`with_shared`, `_openai`,
+`render_prompt`), `serve/frontend.py` (`openai_to_messages`) and
+`serve/qwen4_dialect.py` show how the request affects template rendering:
+
+| Router wire setting | Effect in this Strata build |
+| --- | --- |
+| Omitted | Inherits the serving default; the inspected local profile sets `high`. Router does not fill it in. |
+| `reasoning_effort: "none"` | Renders with thinking disabled (`off`). |
+| `reasoning_effort: "low"`, `"high"`, `"xhigh"` | Renders a distinct reasoning-effort header for the specified mode, with thinking enabled. |
+
+Strata accepts aliases such as `medium` for `high`, but those are not
+distinct modes. Router refuses such aliases rather than silently changing the
+requested effort. The wire mapping does not qualify every registration using
+`strata-local`: exact effort and resource evidence are still required by
+admission. The generic Router thinking assertions are not Strata controls;
+in particular, a disabled-only assertion is not explicit `"none"`. Streamed
+reasoning and preservation of assistant history across tool results (#283)
+are independent of selection of an effort.
+
+The saved local Compact profile requests `--max-ctx 262144`; that is a
+configuration value, not an observed engine context window. The serving code
+uses the active engine's context, subtracts the **rendered** prompt and an
+eight-token reserve, and uses the remainder when no output limit is supplied.
+It consumes a positive `max_completion_tokens` as requested; depending on
+`fit_max_tokens` and remaining room it may shorten the budget or reject an
+overflow. No separate effective input or output maximum was established.
+Router's request-size, estimated-input and output admission limits are
+separate policies; they do not measure the engine and are not relaxed here.
+
+This is build-contract evidence and offline regression coverage, not live
+direct-versus-routed acceptance. The historical #281 and #283 streaming and
+tool-result runs do not establish parity for effort or context/output limits.
+
 ### M06 status: Codex execution adapter (issue #91 Stage 2, 2026-09-20)
 
 Implemented as ONE worker-local adapter

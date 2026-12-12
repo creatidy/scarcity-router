@@ -27,6 +27,7 @@ from scarcity_router.providers.openai_http_core import (
     parse_chat_completion_response,
     provider_error_note,
 )
+from scarcity_router.providers.openai_http_presets import STRATA_COMPACT_MODEL, STRATA_PRESET
 from tests.openai_http_fixtures import make_call, preset
 
 
@@ -45,6 +46,25 @@ def wire_messages(wire: dict[str, object]) -> list[dict[str, object]]:
 
 class RequestBuildTest(unittest.TestCase):
     """The preset translation policies, knob by knob."""
+
+    def test_strata_compact_keeps_omission_and_explicit_modes_distinct(self) -> None:
+        for effort in (None, "none", "low", "high", "xhigh"):
+            with self.subTest(effort=effort):
+                wire = build_chat_completion_request(
+                    make_call(provider="strata", model=STRATA_COMPACT_MODEL, reasoning_effort=effort),
+                    STRATA_PRESET.policy,
+                )
+                if effort is None:
+                    self.assertNotIn("reasoning_effort", wire)
+                else:
+                    self.assertEqual(effort, wire["reasoning_effort"])
+
+        for effort in ("minimal", "medium", "max", "ultra"):
+            with self.subTest(effort=effort), self.assertRaisesRegex(TranslationError, "reasoning_effort"):
+                _ = build_chat_completion_request(
+                    make_call(provider="strata", model=STRATA_COMPACT_MODEL, reasoning_effort=effort),
+                    STRATA_PRESET.policy,
+                )
 
     def test_openai_preset_uses_modern_output_field_and_developer_role(self) -> None:
         call = make_call(

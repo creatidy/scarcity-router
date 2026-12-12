@@ -65,7 +65,9 @@ class ObserverAccessTests(ServerHarness):
         resource = resource_document(resource_id, provider="strata", model=STRATA_COMPACT_MODEL,
                                      entitlement="local_ungated", endpoint_id="strata")
         registration = cast(dict[str, object], resource["registration"])
-        registration["capabilities"] = {"context_limit_tokens": 8192}
+        # Synthetic operator limits, not claims about the Strata runtime.
+        registration["capabilities"] = {"context_limit_tokens": 8192, "output_limit_tokens": 4096,
+                                        "output_limit_control": True}
         self.assertEqual(200, self.admin_post("/control/resources", resource)[0])
         self.plane.apply_resource_observation(ResourceStateSnapshot(
             schema_version=1, identity=identity, observed_at=T_NOW, health=ResourceHealth(status="ok"),
@@ -86,12 +88,14 @@ class ObserverAccessTests(ServerHarness):
             {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
         ])
         # The control-plane fixture issues deadlines relative to T_NOW.
+        pin = f"sr-pin:{resource_id}/strata/{STRATA_COMPACT_MODEL}/unconfigured"
+        at_limits = {"model": pin, "stream": True, "messages": [{"role": "user", "content": "a" * (8192 * 4)}],
+                     "max_completion_tokens": 4096}
+        headers = {"Authorization": f"Bearer {self.client_key}"}
         with patch("scarcity_router.providers.openai_http_adapter.datetime", wraps=datetime) as clock:
             cast(Mock, clock.now).return_value = datetime.fromisoformat(T_NOW)
-            status, response, _ = self.exchange("POST", "/v1/chat/completions", {
-                "model": f"sr-pin:{resource_id}/strata/{STRATA_COMPACT_MODEL}/unconfigured", "stream": True,
-                "messages": [{"role": "user", "content": "synthetic private input"}],
-            }, headers={"Authorization": f"Bearer {self.client_key}"}, with_session=False)
+            status, response, _ = self.exchange("POST", "/v1/chat/completions", at_limits,
+                                                headers=headers, with_session=False)
         self.assertEqual(200, status, response)
         assert isinstance(response, str)
         self.assertIn("fixture reply", response)
@@ -99,7 +103,19 @@ class ObserverAccessTests(ServerHarness):
         request = provider.last_request
         self.assertEqual("/v1/chat/completions", request.path)
         self.assertNotIn("authorization", {name.lower() for name in request.headers})
-        self.assertEqual(STRATA_COMPACT_MODEL, cast(dict[str, object], request.json)["model"])
+        self.assertEqual({**at_limits, "model": STRATA_COMPACT_MODEL, "stream_options": {"include_usage": True}},
+                         request.json)
+        for override, code in (
+            ({"messages": [{"role": "user", "content": "a" * (8192 * 4 + 1)}]}, "context_limit_insufficient"),
+            ({"max_completion_tokens": 4097}, "output_limit_insufficient"),
+            ({"reasoning_effort": "high"}, "reasoning_effort_unverified"),
+        ):
+            with self.subTest(code=code):
+                refused, error, _ = self.exchange("POST", "/v1/chat/completions", {**at_limits, **override},
+                                                  headers=headers, with_session=False)
+                self.assertEqual(400, refused, error)
+                self.assertEqual(code, cast(dict[str, dict[str, object]], error)["error"]["code"])
+                self.assertIs(request, provider.last_request)
         first_frame = next(line[6:] for line in response.splitlines() if line.startswith("data: {"))
         request_id = cast(dict[str, object], json.loads(first_frame))["id"]
 

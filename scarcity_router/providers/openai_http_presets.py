@@ -497,6 +497,10 @@ STRATA_PRESET = ProviderPreset(
         response_format_policy="json_object_only",
         reasoning_policy="reasoning_effort",
         reasoning_output_policy="reasoning_content",
+        # Strata 0.1.75.2's Qwen4 dialect has four distinct template modes.
+        # Do not expose aliases that silently select a different mode. This
+        # map is a wire backstop, not permission to bypass route admission.
+        reasoning_value_map={"none": "none", "low": "low", "high": "high", "xhigh": "xhigh"},
         unevidenced_generation_params=frozenset({"parallel_tool_calls"}),
         requires_credential=False,
         discovery_path="/v1/models",
