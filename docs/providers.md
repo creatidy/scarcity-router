@@ -447,26 +447,40 @@ ID above. The installed build's `serve/server.py` (`with_shared`, `_openai`,
 
 Strata accepts aliases such as `medium` for `high`, but those are not
 distinct modes. Router refuses such aliases rather than silently changing the
-requested effort. The wire mapping does not qualify every registration using
-`strata-local`: exact effort and resource evidence are still required by
-admission. The generic Router thinking assertions are not Strata controls;
+requested effort. To qualify a resource, an administrator must verify the exact
+Compact model and serving build at its configured loopback origin, then set
+`strata_reasoning_build: "0.1.75.2"` on that resource and set
+`registration.identity.variant` to one of `none`, `low`, `high`, or `xhigh`.
+Pin that resource and variant to use the setting. The variant represents a
+fixed effort; omitting the field on this pin still selects that effort. Keep a
+separate unconfigured resource (no build attestation or variant) for native
+default behavior. This is administrator attestation, not automatic version
+detection; remove the attestation before switching build or model. The generic
+Router thinking assertions are not Strata controls;
 in particular, a disabled-only assertion is not explicit `"none"`. Streamed
 reasoning and preservation of assistant history across tool results (#283)
 are independent of selection of an effort.
 
-The saved local Compact profile requests `--max-ctx 262144`; that is a
-configuration value, not an observed engine context window. The serving code
-uses the active engine's context, subtracts the **rendered** prompt and an
-eight-token reserve, and uses the remainder when no output limit is supplied.
-It consumes a positive `max_completion_tokens` as requested; depending on
-`fit_max_tokens` and remaining room it may shorten the budget or reject an
-overflow. No separate effective input or output maximum was established.
-Router's request-size, estimated-input and output admission limits are
-separate policies; they do not measure the engine and are not relaxed here.
+On 2026-12-12, the isolated loopback runtime reported a total context of
+262,144 tokens in its ready log and `/v1/models`. That endpoint advertised
+262,136 as an output upper bound, not a budget available for every prompt.
+The serving code subtracts the **rendered** prompt and an eight-token reserve
+from active context. It uses the remainder when no cap is supplied; depending
+on `fit_max_tokens` it can shorten a requested budget or reject an overflow.
+The usable input maximum and maximum generated output were not measured at
+saturation and are not automatically configured by Router. Router request
+size, its input estimate, and the operator's input/output admission ceilings
+remain separate from the model's token accounting.
 
-This is build-contract evidence and offline regression coverage, not live
-direct-versus-routed acceptance. The historical #281 and #283 streaming and
-tool-result runs do not establish parity for effort or context/output limits.
+In that run, direct and routed SSE matched prompt/completion usage and finish
+reasons for the one-token cap, a 2,079-model-token input with a 64-token cap,
+and the four explicit efforts with a 32-token cap. `none` suppressed thinking;
+the distinct on-modes are evidenced by template behavior, not by reasoning
+length. Both paths streamed the `auto` client tool call and completed after its
+result with the same usage; the scoped Router observer verified the exact
+executed resource and variant. Forced tool choice remains outside the Router
+preset's supported `auto` subset. Offline fixtures separately cover wire values,
+the lack of cross-resource evidence, and narrower policy refusals.
 
 ### M06 status: Codex execution adapter (issue #91 Stage 2, 2026-09-20)
 

@@ -151,6 +151,7 @@ from .selection_app import (
     simulate_from_inputs,
 )
 from .server_composition import (
+    attested_strata_effort,
     build_adapter_registry,
     build_compatibility_cells,
     validate_execution_configuration,
@@ -3617,7 +3618,12 @@ class ControlPlane:
         # inventories with explicit administrator grants.
         self._source_registry.sync_configuration(self._config.sources)
         catalog = self._source_registry.derived_catalog_entries(catalog)
-        catalog = add_configured_resources(catalog, self._config.enabled_registrations())
+        catalog = add_configured_resources(catalog, self._config.enabled_registrations(), attested_efforts={
+            resource.registration.identity.resource_id: effort
+            for resource in self._config.resources
+            if resource.enabled and resource.endpoint_id is not None
+            and (effort := attested_strata_effort(resource, self._config.provider_by_id(resource.endpoint_id))) is not None
+        })
         derived_registrations = self._source_registry.derived_registrations()
         derived_ids = {registration.identity.resource_id for registration in derived_registrations}
         for resource_id in tuple(self._observations):

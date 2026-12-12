@@ -21,6 +21,7 @@ listener).
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from dataclasses import replace
 
 from .codex_worker_evidence import default_codex_worker_cells
 from .worker_zcode_adapter import ZCODE_ADAPTER_ID, ZCODE_PROVIDER
@@ -30,9 +31,9 @@ from .gateway_adapters import AdapterRegistry
 from .providers.http_origin import ProviderCredential, ProviderOrigin
 from .providers.openai_http_adapter import OpenAICompatibleHttpAdapter, ResourceBinding
 from .providers.openai_http_evidence import default_cells_for
-from .providers.openai_http_presets import STRATA_COMPACT_MODEL, STRATA_PRESET, preset_by_id
+from .providers.openai_http_presets import STRATA_COMPACT_MODEL, STRATA_PRESET, STRATA_REASONING_BUILD, preset_by_id
 from .routing_core import CompatibilityCell
-from .server_config import ProviderEndpointConfig, ServerConfiguration
+from .server_config import ProviderEndpointConfig, ResourceConfig, ServerConfiguration
 from .worker_bridged_adapter import WorkerBridgedAdapter
 from .worker_codex_adapter import CODEX_ADAPTER_ID
 from .worker_endpoint import WorkerEndpoint
@@ -58,6 +59,23 @@ class CompositionError(ValueError):
     Raised fail-closed with a remediation-bearing message; callers map it
     onto the control surface's client-classifiable configuration error.
     """
+
+
+def attested_strata_effort(resource: ResourceConfig, endpoint: ProviderEndpointConfig | None) -> str | None:
+    """Return the attested effort only for an exact, supported local binding."""
+    identity = resource.registration.identity
+    if (resource.strata_reasoning_build == STRATA_REASONING_BUILD
+            and endpoint is not None and endpoint.adapter_id == STRATA_PRESET.preset_id
+            and (identity.channel, identity.provider, identity.model, identity.entitlement)
+            == ("server_direct_http", STRATA_PRESET.provider, STRATA_COMPACT_MODEL, "local_ungated")
+            and identity.variant in STRATA_PRESET.policy.reasoning_value_map):
+        try:
+            origin = ProviderOrigin.parse(endpoint.base_url)
+        except ValueError:
+            return None
+        if origin.hostname in {"127.0.0.1", "::1"}:
+            return identity.variant
+    return None
 
 
 def _canonical_cells(
@@ -162,6 +180,10 @@ def validate_execution_configuration(
             != (STRATA_PRESET.provider, STRATA_COMPACT_MODEL, "local_ungated")
         ):
             raise CompositionError("strata-local requires the exact Strata Compact model as a server-direct local resource")
+        if resource.strata_reasoning_build is not None and attested_strata_effort(resource, endpoint) is None:
+            raise CompositionError(
+                "strata_reasoning_build requires strata-local, build 0.1.75.2 and a variant of none, low, high or xhigh"
+            )
         if resource.worker_id is not None and not worker_id_exists(resource.worker_id):
             raise CompositionError(
                 f"resource {resource_id!r} references worker "
@@ -338,11 +360,15 @@ def build_compatibility_cells(
         identity = resource.registration.identity
         binding = bindings.get(identity.resource_id)
         if binding is not None:
-            cells.extend(
-                default_cells_for(
-                    binding.preset, provider=identity.provider, model=identity.model
-                )
-            )
+            defaults = default_cells_for(binding.preset, provider=identity.provider, model=identity.model)
+            cells.extend(defaults)
+            endpoint = configuration.provider_by_id(resource.endpoint_id) if resource.endpoint_id is not None else None
+            effort = attested_strata_effort(resource, endpoint) if resource.enabled else None
+            if effort is not None:
+                cells.extend(replace(cell, variant=effort, value="PASS", evidence=replace(
+                    cell.evidence, identifier="strata-compact-qwen4-reasoning", version=STRATA_REASONING_BUILD,
+                    date="2026-12-12",
+                )) for cell in defaults if cell.feature == "reasoning_controls")
             continue
         if identity.channel != "worker_bridged":
             continue

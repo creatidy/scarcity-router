@@ -178,6 +178,53 @@ class ObserverAccessTests(ServerHarness):
         self.plane.service_revoke_client_key(cast(str, scoped["client_id"]))
         self.assertEqual(401, lookup(scoped["api_key"])[0])
 
+    def test_strata_reasoning_attestation_is_bound_to_the_exact_resource(self) -> None:
+        provider = ScriptedProviderServer()
+        provider.start()
+        self.addCleanup(provider.stop)
+        self.assertEqual(200, self.admin_post("/control/providers", {
+            "provider_id": "strata", "adapter_id": "strata-local", "base_url": provider.origin,
+        })[0])
+        for resource_id, build in (("unverified", None), ("verified", "0.1.75.2"), ("other-build", "0.1.75.3")):
+            resource = resource_document(resource_id, provider="strata", model=STRATA_COMPACT_MODEL,
+                                         entitlement="local_ungated", endpoint_id="strata")
+            registration = cast(dict[str, object], resource["registration"])
+            identity = cast(dict[str, object], registration["identity"])
+            identity["variant"] = "none"
+            registration["capabilities"] = {"context_limit_tokens": 8192}
+            if build is not None:
+                resource["strata_reasoning_build"] = build
+            status, body = self.admin_post("/control/resources", resource)
+            self.assertEqual(400 if resource_id == "other-build" else 200, status, body)
+            if status == 200:
+                self.plane.apply_resource_observation(ResourceStateSnapshot(
+                    schema_version=1, identity=ResourceIdentity.from_dict(identity), observed_at=T_NOW,
+                    health=ResourceHealth(status="ok"),
+                ))
+
+        headers = {"Authorization": f"Bearer {self.client_key}"}
+        sent = None
+        for resource_id, effort in (("verified", "none"), ("unverified", "none"), ("verified", "high")):
+            if resource_id == "verified" and effort == "none":
+                provider.enqueue_stream([
+                    {"choices": [{"index": 0, "delta": {"content": "fixture reply"}, "finish_reason": None}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                ])
+            with patch("scarcity_router.providers.openai_http_adapter.datetime", wraps=datetime) as clock:
+                cast(Mock, clock.now).return_value = datetime.fromisoformat(T_NOW)
+                status, body, _ = self.exchange("POST", "/v1/chat/completions", {
+                    "model": f"sr-pin:{resource_id}/strata/{STRATA_COMPACT_MODEL}/none", "stream": True,
+                    "reasoning_effort": effort, "messages": [{"role": "user", "content": "fixture input"}],
+                }, headers=headers, with_session=False)
+            if resource_id == "verified" and effort == "none":
+                self.assertEqual(200, status, body)
+                self.assertEqual("none", cast(dict[str, object], provider.last_request.json)["reasoning_effort"])
+                sent = provider.last_request
+            else:
+                self.assertEqual(400, status, body)
+                self.assertEqual("reasoning_effort_unverified", cast(dict[str, dict[str, object]], body)["error"]["code"])
+                self.assertIs(sent, provider.last_request)
+
     def test_execution_only_observer_cannot_use_legacy_observer_endpoints(self) -> None:
         grant = {"label": "execution observer", "role": "observer", "observe_execution_client_id": self.client_id}
         self.assertEqual(400, self.admin_post("/control/clients", {**grant, "observe_route_client_id": self.client_id})[0])

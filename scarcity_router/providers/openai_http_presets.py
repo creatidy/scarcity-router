@@ -477,6 +477,8 @@ GENERIC_PRESET = ProviderPreset(
 )
 
 STRATA_COMPACT_MODEL = "qwen4-35b-a3b-custom-qwen4-35b-a3b-compact"
+STRATA_REASONING_BUILD = "0.1.75.2"
+
 STRATA_PRESET = ProviderPreset(
     preset_id="strata-local",
     display_name="Strata (local Qwen4 Compact)",

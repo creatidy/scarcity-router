@@ -24,6 +24,7 @@ them and the source configuration references only ids.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 
 from .model_inventory import (
@@ -713,7 +714,8 @@ def _split_resource_id(resource_id: str) -> tuple[str, str] | None:
 
 
 def add_configured_resources(
-    base: ModelCatalog, registrations: tuple[ResourceRegistration, ...]
+    base: ModelCatalog, registrations: tuple[ResourceRegistration, ...], *,
+    attested_efforts: Mapping[str, str] | None = None,
 ) -> ModelCatalog:
     """Add administrator-configured identities without inventing model facts."""
     if base.catalog_version is not None:
@@ -721,6 +723,15 @@ def add_configured_resources(
     existing = {(entry.identity.provider, entry.identity.model, entry.identity.variant) for entry in base.entries}
     extra: list[ModelCatalogEntry] = []
     unknown = CapabilityAssessment(rating=None)
+    effort_resources: dict[ModelIdentity, list[str]] = {}
+    for registration in registrations:
+        identity = registration.identity
+        if attested_efforts is not None and identity.variant is not None and (
+            attested_efforts.get(identity.resource_id) == identity.variant
+        ):
+            effort_resources.setdefault(ModelIdentity(identity.provider, identity.model, identity.variant), []).append(
+                identity.resource_id
+            )
     for registration in sorted(registrations, key=lambda item: item.identity.resource_id):
         identity = registration.identity
         variant = identity.variant if identity.variant is not None else "unconfigured"
@@ -728,14 +739,18 @@ def add_configured_resources(
         if key in existing:
             continue
         existing.add(key)
+        model = ModelIdentity(identity.provider, identity.model, variant)
+        attested = effort_resources.get(model)
         extra.append(ModelCatalogEntry(
-            identity=ModelIdentity(identity.provider, identity.model, variant),
-            display_name=identity.model, hard_properties=ModelHardProperties(),
+            identity=model,
+            display_name=identity.model, hard_properties=ModelHardProperties(supports_reasoning_mode=True if attested else None),
             capabilities=CapabilityAssessments(
                 reasoning=unknown, coding=unknown, scientific_methodological=unknown,
                 writing_editorial=unknown, tool_use=unknown, translation_multilingual=unknown,
             ),
             capacity_bindings=None,
+            reasoning_effort=variant if attested else None,
+            capacity_binding_resources=tuple(sorted(attested)) if attested else None,
         ))
     return ModelCatalog(None, None, base.entries + tuple(extra))
 
