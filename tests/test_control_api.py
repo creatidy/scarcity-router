@@ -622,6 +622,44 @@ class RemoteBridgeParityTests(ServerHarness):
 
 
 class ClientKeyAdministrationTests(ServerHarness):
+    def test_cleanup_requires_admin_confirmation_and_atomic_revoked_selection(self) -> None:
+        self.onboard()
+        path = "/control/clients/cleanup"
+        source = self.client_id
+        self.plane.service_revoke_client_key(source)
+        body = {"client_ids": [source], "confirm": True}
+        self.assertEqual(401, self.exchange("POST", path, body, with_session=False)[0])
+        self.assertEqual(403, self.exchange("POST", path, body)[0])
+        for selection in ([], [source, source], [source, None], source):
+            self.assertEqual(400, self.admin_post(path, {**body, "client_ids": selection})[0])
+        self.assertEqual(400, self.admin_post(path, {**body, "confirm": 1})[0])
+        self.assertEqual(409, self.admin_post(path, {**body, "client_ids": [source, "missing"]})[0])
+        self.assertEqual((200, {"removed": 1}), self.admin_post(path, body))
+        self.assertEqual(409, self.admin_post(path, body)[0])
+        self.assertEqual(409, self.admin_post("/control/clients", {
+            "label": "replacement", "client_id": source, "authorization": {},
+        })[0])
+        self.assertFalse(self.plane.import_client_key_hash(
+            client_id="replacement", key_hash=hashlib.sha256(self.client_key.encode()).hexdigest(),
+            label="replacement", created_at="2026-01-01T00:00:00Z"))
+        self.assertEqual(401, self.exchange("GET", "/v1/status", with_session=False,
+            headers={"Authorization": f"Bearer {self.client_key}"})[0])
+
+    def test_cleanup_rolls_back_linked_source_until_observer_also_revoked(self) -> None:
+        self.onboard()
+        observer = self.plane.service_issue_client_key({
+            "label": "observer", "role": "observer", "observe_route_client_id": self.client_id,
+        })
+        observer_id = cast(str, observer["client_id"])
+        self.plane.service_revoke_client_key(self.client_id)
+        path = "/control/clients/cleanup"
+        both = {"client_ids": [self.client_id, observer_id], "confirm": True}
+        self.assertEqual(409, self.admin_post(path, both)[0])
+        self.assertEqual(409, self.admin_post(path, {"client_ids": [self.client_id], "confirm": True})[0])
+        self.plane.service_revoke_client_key(observer_id)
+        self.assertEqual((200, {"removed": 2}), self.admin_post(path, both))
+        self.assertFalse(self.plane.store.list_client_keys())
+
     def _restart_with_data(self) -> None:
         self.server.shutdown()
         self.server.server_close()

@@ -665,6 +665,25 @@ class UiMutationFlowTests(ServerHarness):
         status, _, _ = self.exchange("GET", "/observer/v1/snapshot", headers={"Authorization": f"Bearer {key}"}, with_session=False)
         self.assertEqual(401, status)
 
+    def test_cleanup_selection_and_confirmation(self) -> None:
+        cookie, csrf = self._session()
+        client = self.plane.service_issue_client_key({"label": "temporary"})
+        client_id = client["client_id"]
+        assert isinstance(client_id, str)
+        field = f"remove:{client_id}"
+        self.assertNotIn(field, _get(self.port, "/admin/clients", cookie)[1])
+        self.plane.service_revoke_client_key(client_id)
+        listing = _get(self.port, "/admin/clients", cookie)[1]
+        self.assertIn(f'name="{field}"', listing)
+        self.assertIn("This cannot be undone", listing)
+        path = "/admin/clients/cleanup"
+        fields = {"csrf": csrf, field: "yes"}
+        self.assertEqual(400, _form(self.port, path, fields, cookie)[0])
+        status, html, _ = _form(self.port, path, {**fields, "confirm": "yes"}, cookie)
+        self.assertEqual(200, status)
+        self.assertIn("Revoked keys removed: 1", html)
+        self.assertNotIn(client_id, _get(self.port, "/admin/clients", cookie)[1])
+
     def _pair_worker(self, cookie: str, csrf: str, label: str) -> str:
         """Initiate pairing in the UI and redeem it over the M05 protocol."""
         import re as _re

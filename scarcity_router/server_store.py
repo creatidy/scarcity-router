@@ -63,7 +63,7 @@ from typing import Callable, cast
 
 from .gateway_validation import v_safe_id, v_str
 
-STORE_SCHEMA_VERSION = 9
+STORE_SCHEMA_VERSION = 10
 
 STORE_FILE_NAME = "server-state.sqlite3"
 DATA_DIR_NAME = "scarcity-router"
@@ -268,6 +268,11 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             + "json_extract(payload, '$.request_id')) WHERE json_valid(payload)",
         ),
     ),
+    (10, (
+        "CREATE TABLE retired_clients (client_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, "
+        + "revoked_at TEXT NOT NULL, removed_at TEXT NOT NULL)",
+        "CREATE INDEX retired_fingerprints ON retired_clients(fingerprint)",
+    )),
 )
 
 _AUDIT_HARD_CAP = 100_000
@@ -1701,6 +1706,39 @@ class ServerStore:
             for row in rows
         )
 
+    def client_reserved(self, client_id: str, key_hash: str | None = None) -> bool:
+        fingerprint = hashlib.sha256(key_hash.encode()).hexdigest() if key_hash else None
+        with self._lock:
+            return _fetch_row(self._connection,
+                "SELECT 1 FROM client_keys WHERE client_id = ? OR (revoked_at IS NOT NULL AND key_hash = ?) "
+                + "UNION ALL SELECT 1 FROM retired_clients WHERE client_id = ? OR fingerprint = ? LIMIT 1",
+                (client_id, key_hash, client_id, fingerprint)) is not None
+
+    def cleanup_revoked_clients(self, client_ids: tuple[str, ...], removed_at: str) -> bool:
+        if not client_ids or len(client_ids) > 100 or len(set(client_ids)) != len(client_ids):
+            return False
+        placeholders = ','.join('?' for _ in client_ids)
+        with self._lock, self._connection:
+            _ = self._connection.execute("BEGIN IMMEDIATE")
+            rows = _fetch_rows(self._connection,
+                "SELECT client_id, key_hash, revoked_at FROM client_keys "
+                + f"WHERE revoked_at IS NOT NULL AND client_id IN ({placeholders})", client_ids,
+            )
+            if len(rows) != len(client_ids):
+                return False
+            _ = self._connection.executemany(
+                "INSERT INTO retired_clients VALUES (?, ?, ?, ?)",
+                ((row['client_id'], hashlib.sha256(cast(str, row['key_hash']).encode()).hexdigest(),
+                  row['revoked_at'], removed_at) for row in rows),
+            )
+            # One statement allows a source and its revoked observers to go together.
+            cursor = self._connection.execute(
+                f"DELETE FROM client_keys WHERE revoked_at IS NOT NULL AND client_id IN ({placeholders})", client_ids,
+            )
+            if cursor.rowcount != len(client_ids):
+                raise ServerStoreError("incomplete client cleanup")
+            return True
+
     def add_client_key(
         self, *, client_id: str, key_hash: str, label: str, created_at: str,
         role: str = "inference", observe_route_client_id: str | None = None,
@@ -1714,12 +1752,16 @@ class ServerStore:
             raise ServerStoreError("invalid observer grant")
         with self._lock:
             try:
-                _ = self._connection.execute(
+                cursor = self._connection.execute(
                     "INSERT INTO client_keys (client_id, key_hash, label, "
                     + "created_at, revoked_at, role, observe_route_client_id, observe_execution_client_id) "
-                    + "VALUES (?, ?, ?, ?, NULL, ?, ?, ?)",
-                    (client_id, key_hash, label, created_at, role, observe_route_client_id, observe_execution_client_id),
+                    + "SELECT ?, ?, ?, ?, NULL, ?, ?, ? WHERE NOT EXISTS "
+                    + "(SELECT 1 FROM retired_clients WHERE client_id = ? OR fingerprint = ?)",
+                    (client_id, key_hash, label, created_at, role, observe_route_client_id, observe_execution_client_id,
+                     client_id, hashlib.sha256(key_hash.encode()).hexdigest()),
                 )
+                if cursor.rowcount != 1:
+                    raise ServerStoreError("retired client identity")
             except sqlite3.IntegrityError as exc:
                 raise ServerStoreError(
                     f"client id {client_id!r} already exists"

@@ -1345,7 +1345,10 @@ class ControlPlane:
             raise ControlHTTPError.invalid_request(
                 "request body is not valid UTF-8"
             ) from None
-        form = dict(parse_qsl(text, keep_blank_values=True, strict_parsing=False))
+        pairs = parse_qsl(text, keep_blank_values=True, strict_parsing=False)
+        form = dict(pairs)
+        if len(pairs) != len(form) and handler.path.partition('?')[0] == '/admin/clients/cleanup':
+            raise ControlHTTPError.invalid_request("duplicate cleanup field")
         self._request_state.form = form
         return form
 
@@ -2175,6 +2178,10 @@ class ControlPlane:
         if parts == ["client-routes"] and method == "GET":
             self._send_json(handler, HTTPStatus.OK, {"routes": self.client_routes_view()})
             return
+        if parts == ["clients", "cleanup"] and method == "POST":
+            removed = self.service_cleanup_clients(self._require_json_body(handler))
+            self._send_json(handler, HTTPStatus.OK, {"removed": removed})
+            return
         if parts == ["clients"] and method == "POST":
             document = self._require_json_body(handler)
             self._send_json(handler, HTTPStatus.OK, self.service_issue_client_key(document))
@@ -2637,9 +2644,7 @@ class ControlPlane:
             _ = v_safe_id(client_id, "client_id")
         except ValueError:
             raise ControlHTTPError.invalid_request("unsafe client_id") from None
-        if any(
-            record.client_id == client_id for record in self._store.list_client_keys()
-        ):
+        if self._store.client_reserved(client_id):
             raise ControlHTTPError.conflict(f"client id {client_id!r} already exists")
         authorization = document.get("authorization")
         if resource_id is not None:
@@ -2690,6 +2695,32 @@ class ControlPlane:
             ),
         }
 
+    @_state_locked
+    def service_cleanup_clients(self, document: Mapping[str, object]) -> int:
+        selected = document.get("client_ids")
+        if set(document) != {"client_ids", "confirm"} or document.get("confirm") is not True:
+            raise ControlHTTPError.invalid_request("Confirm permanent removal of the selected revoked keys.")
+        try:
+            if not isinstance(selected, list) or not 1 <= len(cast(list[object], selected)) <= 100:
+                raise ValueError
+            ids = tuple(v_safe_id(item, "client_id") for item in cast(list[object], selected))
+            if len(set(ids)) != len(ids):
+                raise ValueError
+        except ValueError:
+            raise ControlHTTPError.invalid_request("Select 1 to 100 distinct revoked keys.") from None
+        try:
+            removed = self._store.cleanup_revoked_clients(ids, format_utc(self._clock()))
+        except sqlite3.IntegrityError:
+            raise ControlHTTPError.conflict(
+                "Nothing removed. Remove linked observers first or include them after revocation."
+            ) from None
+        except (sqlite3.Error, ServerStoreError):
+            raise ControlHTTPError(500, "store_error", "Cleanup failed. Refresh the key list before retrying.") from None
+        if not removed:
+            raise ControlHTTPError.conflict("Nothing removed. Refresh and select only revoked keys.")
+        return len(ids)
+
+    @_state_locked
     def service_revoke_client_key(self, client_id: str) -> None:
         if not self._store.revoke_client_key(
             client_id=client_id, revoked_at=format_utc(self._clock())
@@ -3061,6 +3092,7 @@ class ControlPlane:
             sorted({definition.profile_id for definition in profiles.definitions})
         )
 
+    @_state_locked
     def import_client_key_hash(
         self,
         *,
@@ -3074,9 +3106,7 @@ class ControlPlane:
         Copies one pre-hashed client key into the store; existing ids are
         kept (``False``) so an import can never overwrite store state.
         """
-        if any(
-            record.client_id == client_id for record in self._store.list_client_keys()
-        ):
+        if self._store.client_reserved(client_id, key_hash):
             return False
         self._store.add_client_key(
             client_id=client_id,
