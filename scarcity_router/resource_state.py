@@ -792,6 +792,9 @@ class ExecutionCapabilities:
     context_evidence_valid_until: str | None = None
     context_evidence_verified_at: str | None = None
     context_evidence_runtime_version: str | None = None
+    # Administrator-attested runtime window for this exact configuration.
+    # This is informational; it is not an input admission limit.
+    total_context_window_tokens: int | None = None
 
     _REQUIRED: ClassVar[tuple[str, ...]] = ()
     _OPTIONAL: ClassVar[tuple[str, ...]] = (
@@ -808,6 +811,7 @@ class ExecutionCapabilities:
         "context_evidence_valid_until",
         "context_evidence_verified_at",
         "context_evidence_runtime_version",
+        "total_context_window_tokens",
     )
 
     def __post_init__(self) -> None:
@@ -818,6 +822,7 @@ class ExecutionCapabilities:
         _ = _v_opt_bool(self.usage_reporting, "capabilities.usage_reporting")
         _ = _v_opt_bool(self.cancellation, "capabilities.cancellation")
         _ = _v_opt_int(self.context_limit_tokens, "capabilities.context_limit_tokens", lo=1)
+        _ = _v_opt_int(self.total_context_window_tokens, "capabilities.total_context_window_tokens", lo=1)
         _ = _v_opt_int(self.output_limit_tokens, "capabilities.output_limit_tokens", lo=1)
         _ = _v_opt_bool(self.output_limit_control, "capabilities.output_limit_control")
         if self.context_evidence_ref is None and (self.context_evidence_valid_until is not None or self.context_evidence_verified_at is not None or self.context_evidence_runtime_version is not None):
@@ -865,6 +870,9 @@ class ExecutionCapabilities:
             context_evidence_valid_until=_v_opt_ts(dd.get("context_evidence_valid_until"), "capabilities.context_evidence_valid_until"),
             context_evidence_verified_at=_v_opt_ts(dd.get("context_evidence_verified_at"), "capabilities.context_evidence_verified_at"),
             context_evidence_runtime_version=_v_opt_runtime_version(dd.get("context_evidence_runtime_version")),
+            total_context_window_tokens=_v_opt_int(
+                dd.get("total_context_window_tokens"), "capabilities.total_context_window_tokens", lo=1
+            ),
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -883,6 +891,8 @@ class ExecutionCapabilities:
             out["cancellation"] = self.cancellation
         if self.context_limit_tokens is not None:
             out["context_limit_tokens"] = self.context_limit_tokens
+        if self.total_context_window_tokens is not None:
+            out["total_context_window_tokens"] = self.total_context_window_tokens
         if self.output_limit_tokens is not None:
             out["output_limit_tokens"] = self.output_limit_tokens
         if self.output_limit_control is not None:
@@ -893,6 +903,12 @@ class ExecutionCapabilities:
             out["context_evidence_verified_at"] = self.context_evidence_verified_at
             out["context_evidence_runtime_version"] = self.context_evidence_runtime_version
         return out
+
+    def context_evidence_is_current(self, at: str) -> bool:
+        return self.context_evidence_valid_until is None or (
+            self.context_evidence_verified_at is not None
+            and self.context_evidence_verified_at <= at < self.context_evidence_valid_until
+        )
 
 
 # ── The D-058 output-eligibility rule (single source of truth) ────────────────

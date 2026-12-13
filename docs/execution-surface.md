@@ -708,6 +708,101 @@ context intersected with the bound channels' known context ceilings;
 recommendation is not a reservation: pinned admission re-checks current
 state and may reject explicitly.
 
+### Verified capability metadata (#290)
+
+This is an additive extension to logical-model `schema_version: 2`.
+Read `capabilities_version: 1` before using the new fields; ignore unknown
+fields and treat an absent or unsupported capability version as no verified
+metadata. Incompatible changes to these fields require a new capability
+version. The legacy `data` array, IDs, alias precedence and v2 fields keep
+their meaning. Discovery uses a single authorized registry snapshot and
+never queries a provider. Configured but unavailable resources can still
+appear: this is not a health check, capacity reservation, or dispatch grant.
+
+- `label` is the bound catalog label (ID fallback when labels disagree).
+  `routes[].capabilities[]` describes exact bound configurations. Resolve
+  a requested effort against the matching row, not against headline limits.
+  Legacy model-level ceilings are independent maxima over known legacy route
+  ceilings; legacy route ceilings are minima over all their bound variants,
+  with unknown variants propagating unknown. A client cannot combine maxima
+  across routes or infer a joint input/output budget from these values.
+- `effective_input_limit_tokens` compares Router's input **estimate** to
+  the evidenced channel/variant and gateway policy intersection.
+  `effective_output_limit_tokens` is the independently evidenced output
+  accommodation ceiling narrowed by policy. `output_limit_control: false`
+  means the channel cannot apply a cap; only the indicated non-binding
+  `minimum_request_output_limit_tokens` is admissible, if non-null.
+  If that minimum is null with control false, no explicit cap is evidenced
+  admissible. A null ceiling or control is unknown, not unlimited.
+- For an active Model Intelligence binding, discovery uses the same local
+  evidence gate as admission. An Ollama row with `request_scope.mode:
+  "ollama_plain_chat"` reports its ceilings only for plain chat without
+  tools, structured output, reasoning controls or other generation options,
+  with exactly the specified `stream` and `max_completion_tokens`. A null
+  `max_completion_tokens` inside that scope requires omitting the cap; it is
+  not an unknown or unlimited ceiling. The effective output ceiling is not
+  permission to change the required cap. Blocked rows are omitted. The legacy
+  fields are not an MI admission check.
+- `total_context_window_tokens` is independent of both ceilings. It comes
+  from the existing registration's `capabilities.total_context_window_tokens`
+  when the operator has verified the exact runtime configuration. Remove or
+  replace it before changing the serving configuration. With dated context
+  evidence, the window and input ceiling disappear from the capability row
+  outside the same half-open validity interval. Never add, subtract, or
+  substitute the admission ceilings to obtain a total window.
+- `reasoning.mode` separates `enumerated` (exact Router wire efforts in
+  `allowed_levels`), `no_control` (explicit incompatibility), `unknown`
+  (no conclusive control evidence), and `on_off` (reserved for a surface
+  with independently evidenced binary request control; not emitted by this
+  implementation). No list comes from a boolean capability. An empty list
+  advertises no usable effort values. JSON `null` is not the literal effort
+  `"none"`. Do not infer defaults from the ordering or number of levels.
+- Response-level `x_scarcity_router.pinned_routes`, when present, lists the
+  existing authorized pin-only Compact configurations. Pass its `model`
+  value unchanged. These are not new model IDs and do not make those efforts
+  available through the bare model or profile aliases. Each published pin
+  is fixed to one evidenced effort; `default_reasoning_effort` is present
+  there because omission on that exact pin selects the same effort. There is
+  no advertised bare-model default. Removing the attestation withdraws the
+  pin metadata even if the same resource ID is still registered.
+
+Canonical redacted example, response extension for one authorized Compact
+pin. The build, fixed `none` behavior and reported 262,144-token window come
+from [#285](providers.md#strata-compact-on-linuxwsl2-281); the window appears here
+only because the example registration independently records that active
+window. The two effective ceilings below are synthetic admission settings,
+not measured Compact saturation limits.
+
+```json
+{
+  "x_scarcity_router": {
+    "capabilities_version": 1,
+    "pinned_routes": [{
+      "model": "sr-pin:verified/strata/qwen4-35b-a3b-custom-qwen4-35b-a3b-compact/none",
+      "label": "Strata (local Qwen4 Compact)",
+      "reasoning_effort": "none",
+      "reasoning": {"mode": "enumerated", "allowed_levels": ["none"]},
+      "default_reasoning_effort": "none",
+      "total_context_window_tokens": 262144,
+      "effective_input_limit_tokens": 8192,
+      "effective_output_limit_tokens": 256,
+      "output_limit_control": null,
+      "minimum_request_output_limit_tokens": null
+    }]
+  }
+}
+```
+
+Redacted conformance cases (tested offline):
+
+| Resource evidence and key scope | Discovery result |
+| --- | --- |
+| Authorized fixed `high` pin; no recorded runtime window | `high` only, input 4096/output 128, total `null` |
+| Authorized unattested sibling with opaque variant named `none` | Bare-model route with `reasoning_effort: null`, `unknown`, empty levels; no pin metadata |
+| Context evidence outside its validity interval | Input and total `null`, no fallback to policy |
+| Exact compatibility cell rejects reasoning controls | `no_control`, empty levels; not an option invented from the model name |
+| Key only grants a different provider | No Compact model or pin metadata |
+
 ## Requests
 
 `POST /v1/chat/completions` bodies are parsed with the same strict JSON

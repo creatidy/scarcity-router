@@ -205,6 +205,53 @@ class RequestCapabilities:
 
 
 @dataclass(frozen=True)
+class RouteCapability:
+    """One exact effort configuration, not an availability or capacity claim."""
+
+    reasoning_effort: str | None
+    reasoning_mode: str
+    total_context_window_tokens: int | None
+    effective_input_limit_tokens: int | None
+    effective_output_limit_tokens: int | None
+    output_limit_control: bool | None
+    minimum_request_output_limit_tokens: int | None
+    ollama_request_shape: tuple[int | None, bool] | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "reasoning_effort": self.reasoning_effort,
+            "reasoning": {
+                "mode": self.reasoning_mode,
+                "allowed_levels": [self.reasoning_effort] if self.reasoning_mode == "enumerated" else [],
+            },
+            "total_context_window_tokens": self.total_context_window_tokens,
+            "effective_input_limit_tokens": self.effective_input_limit_tokens,
+            "effective_output_limit_tokens": self.effective_output_limit_tokens,
+            "output_limit_control": self.output_limit_control,
+            "minimum_request_output_limit_tokens": self.minimum_request_output_limit_tokens,
+            **({"request_scope": {
+                "mode": "ollama_plain_chat",
+                "max_completion_tokens": self.ollama_request_shape[0],
+                "stream": self.ollama_request_shape[1],
+            }} if self.ollama_request_shape is not None else {}),
+        }
+
+
+@dataclass(frozen=True)
+class PinnedModelCapability:
+    model: str
+    label: str
+    capability: RouteCapability
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "model": self.model, "label": self.label,
+            **self.capability.to_dict(),
+            "default_reasoning_effort": self.capability.reasoning_effort,
+        }
+
+
+@dataclass(frozen=True)
 class RouteEffectiveLimits:
     """One bound route's effective limits for its model (#136/D-058).
 
@@ -219,6 +266,7 @@ class RouteEffectiveLimits:
     resource_id: str
     effective_context_limit_tokens: int | None
     effective_output_limit_tokens: int | None
+    capabilities: tuple[RouteCapability, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -243,6 +291,7 @@ class LogicalModelInfo:
     effective_context_limit_tokens: int | None
     max_output_tokens: int | None
     routes: tuple[RouteEffectiveLimits, ...] = ()
+    label: str | None = None
 
 
 @dataclass(frozen=True)
@@ -871,6 +920,7 @@ def estimate_input_tokens(
 def models_list_payload(
     aliases: tuple[str, ...],
     logical_models: tuple["LogicalModelInfo", ...] = (),
+    pinned_routes: tuple[PinnedModelCapability, ...] = (),
 ) -> dict[str, object]:
     """The ``GET /v1/models`` payload (D-055).
 
@@ -908,6 +958,8 @@ def models_list_payload(
                 "x_scarcity_router": {
                     "kind": "logical_model",
                     "schema_version": 2,
+                    "capabilities_version": 1,
+                    "label": info.label or info.model,
                     "provider": info.provider,
                     "reasoning_efforts": list(info.reasoning_efforts),
                     "effective_context_limit_tokens": (
@@ -923,13 +975,20 @@ def models_list_payload(
                             "effective_output_limit_tokens": (
                                 route.effective_output_limit_tokens
                             ),
+                            "capabilities": [item.to_dict() for item in route.capabilities],
                         }
                         for route in info.routes
                     ],
                 },
             }
         )
-    return {"object": "list", "data": data}
+    payload: dict[str, object] = {"object": "list", "data": data}
+    if pinned_routes:
+        payload["x_scarcity_router"] = {
+            "capabilities_version": 1,
+            "pinned_routes": [item.to_dict() for item in pinned_routes],
+        }
+    return payload
 
 
 def _message_payload(message: AdapterMessage) -> dict[str, object]:

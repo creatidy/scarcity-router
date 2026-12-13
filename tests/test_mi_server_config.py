@@ -867,7 +867,9 @@ class OllamaMIHTTPTests(ServerHarness):
 
         def register(resource_id: str, *, revision: str = "synthetic-revision",
                      context: str = "8192", attested_id: str | None = None,
-                     model: str = "synthetic-model", output_control: bool | None = True) -> None:
+                     model: str = "synthetic-model", output_control: bool | None = True,
+                     input_limit: int = 8192, output_limit: int | None = 256, healthy: bool = True,
+                     shape: tuple[tuple[str, str | None], ...] = OLLAMA_CONFIGURATION[1:]) -> None:
             _ = self.plane.service_add_resource({"endpoint_id": "local-ollama", "registration": {
                 "identity": {"resource_id": resource_id, "provider": "ollama", "model": model,
                              "channel": "server_direct_http", "entitlement": "local_ungated"},
@@ -875,19 +877,21 @@ class OllamaMIHTTPTests(ServerHarness):
                 "capabilities": {
                     "tool_calls": True,
                     "streaming": True,
-                    "context_limit_tokens": 8192,
-                    "output_limit_tokens": 256,
+                    "context_limit_tokens": input_limit,
+                    "output_limit_tokens": output_limit,
                     "output_limit_control": output_control,
                     "context_evidence_ref": ollama_context_reference(
                         resource_id=attested_id or resource_id, model=model, revision=revision,
                         physical_model_id=None, channel="server_direct_http", runtime_version="0.33.1",
-                        configuration=(("context", context), *OLLAMA_CONFIGURATION[1:]),
+                        configuration=(("context", context), *shape),
                         execution_binding=("ollama", "http://127.0.0.1:11434", "", "/v1/chat/completions")),
                     "context_evidence_runtime_version": "0.33.1",
                     "context_evidence_verified_at": canonical_instant(fixture.T - fixture.DAY),
                     "context_evidence_valid_until": canonical_instant(fixture.T + fixture.DAY),
                 },
             }})
+            if not healthy:
+                return
             resource = self.plane.configuration.resource_by_id(resource_id)
             assert resource is not None
             self.plane.apply_resource_observation(ResourceStateSnapshot(
@@ -912,6 +916,35 @@ class OllamaMIHTTPTests(ServerHarness):
         self.plane.service_remove_resource("matching")
         register("matching")
         register("alias", attested_id="matching")
+
+        def discovery_routes() -> dict[str, dict[str, object]]:
+            status, body, _ = self.exchange("GET", "/v1/models", headers=headers, with_session=False)
+            self.assertEqual(200, status, body)
+            data = cast(dict[str, list[dict[str, object]]], body)["data"]
+            [model] = [item for item in data if item["id"] == "synthetic-model"]
+            metadata = cast(dict[str, list[dict[str, object]]], model["x_scarcity_router"])
+            return {cast(str, row["resource_id"]): row for row in metadata["routes"]}
+
+        # Two independent attestations share a 4096-token MI allowance.
+        register("smaller", input_limit=2048, output_limit=128)
+        discovered = discovery_routes()
+        [smaller] = cast(list[dict[str, object]], discovered["smaller"]["capabilities"])
+        self.assertEqual((2048, 128), (smaller["effective_input_limit_tokens"], smaller["effective_output_limit_tokens"]))
+        larger_route = cast(dict[str, dict[str, dict[str, object]]], select(3072)["route"])
+        self.assertEqual("matching", larger_route["target"]["resource"]["resource_id"])
+        self.plane.service_remove_resource("smaller")
+        register("offline", output_limit=None, healthy=False)
+        offline = discovery_routes()["offline"]
+        self.assertIsNone(offline["effective_output_limit_tokens"])
+        self.assertEqual([], offline["capabilities"])
+        self.plane.service_remove_resource("offline")
+        [verified] = cast(list[dict[str, object]], discovered["matching"]["capabilities"])
+        self.assertEqual(4096, verified["effective_input_limit_tokens"])
+        self.assertEqual(256, verified["effective_output_limit_tokens"])
+        self.assertEqual({"mode": "ollama_plain_chat", "max_completion_tokens": None, "stream": False},
+                         verified["request_scope"])
+        self.assertEqual(8192, discovered["matching"]["effective_context_limit_tokens"])
+        self.assertEqual([], discovered["alias"]["capabilities"])
         at_limit = select(4096)
         route = cast(dict[str, object], at_limit["route"])
         target = route["target"]
@@ -1111,6 +1144,85 @@ class OllamaMIHTTPTests(ServerHarness):
         self.assertIsNone(cast(dict[str, object], mismatched["decision"])["selected"])
         check_retained(at_limit, matching=True)
         check_retained(mismatched, matching=False)
+
+        save(baseline)
+        self.plane.apply_resource_observation(ResourceStateSnapshot(
+            schema_version=1, identity=matching.registration.identity,
+            observed_at=canonical_instant(fixture.T), health=ResourceHealth(status="ok"),
+        ))
+        self.assertTrue(discovery_routes()["matching"]["capabilities"])
+        self.plane.service_remove_resource("matching")
+        register("matching", output_control=False)
+        [uncapped] = cast(list[dict[str, object]], discovery_routes()["matching"]["capabilities"])
+        self.assertEqual(256, uncapped["effective_output_limit_tokens"])
+        self.assertIs(uncapped["output_limit_control"], False)
+        self.assertIsNone(uncapped["minimum_request_output_limit_tokens"])
+        self.assertIsNone(cast(dict[str, object], uncapped["request_scope"])["max_completion_tokens"])
+        application = self.plane.current_application()
+        for binding, accepted in (({}, True), ({"maximum_output_tokens": 256}, False)):
+            result = application.select_executable(client_id=self.client_id, document={**executable, "binding": binding})
+            self.assertEqual(accepted, result["execution"] is not None, result)
+
+        # A successor publication keeps the existing observation and claim history.
+        mi = self.plane.current_application().mi_server
+        assert mi is not None
+        cut = mi.admission(fixture.T).captured[0]
+        assert cut is not None
+        public = cut.public
+        previous = public.evidence.claims[-1]
+        assert isinstance(previous, ModelClaim)
+        observation = replace(public.evidence.observations[0], observation_id="stale-successor", fresh_until=fixture.T)
+        claim = replace(previous, claim_id="stale-limit", observation_id=observation.observation_id,
+                        revises=previous.claim_id)
+        stale = replace(public, evidence=public.evidence.extend(observations=(observation,), claims=(claim,)),
+                        revisions=(*public.revisions, (observation.observation_id, "stale-successor")))
+        data, reference = fixture.encoded(stale)
+        publication = self.data_dir / "publication.json"
+        _ = publication.write_bytes(data)
+        _ = (self.data_dir / "trust.json").write_text(json.dumps(configuration(publication, stale, reference)))
+        status, response = self.admin_post("/control/mi/reload", {})
+        self.assertEqual(200, status, response)
+        stale_route = discovery_routes()["matching"]
+        self.assertEqual([], stale_route["capabilities"])
+        self.assertEqual(8192, stale_route["effective_context_limit_tokens"])
+        self.assertIsNone(cast(dict[str, object], select(1)["decision"])["selected"])
+
+        # A separate trust store represents installation with a non-default scope.
+        shape = (("max_output_tokens", "32"), ("stream", "true"))
+        public = ollama_public()
+        original = public.evidence.claims[0]
+        assert isinstance(original, ModelClaim)
+        configuration_shape = (OLLAMA_CONFIGURATION[0], *shape)
+        public = replace(public, applicability=replace(public.applicability, configuration=configuration_shape),
+                         evidence=replace(public.evidence, claims=(replace(
+                             original, subject=replace(original.subject, configuration=configuration_shape),
+                         ),)))
+        data, reference = fixture.encoded(public)
+        _ = publication.write_bytes(data)
+        trust = self.data_dir / "trust.json"
+        _ = trust.write_text(json.dumps(configuration(publication, public, reference)))
+        store = ServerStore.open(self.data_dir / "scoped-publication")
+        self.addCleanup(store.close)
+        self.plane.service_remove_resource("matching")
+        register("matching", shape=shape)
+        application = self.plane.current_application()
+        previous_mi = application.mi_server
+        application.mi_server = load_mi_server_config(trust).activate(store)
+        try:
+            [verified] = cast(list[dict[str, object]], discovery_routes()["matching"]["capabilities"])
+            self.assertEqual(4096, verified["effective_input_limit_tokens"])
+            self.assertEqual({"mode": "ollama_plain_chat", "max_completion_tokens": 32, "stream": True},
+                             verified["request_scope"])
+            self.assertIsNone(cast(dict[str, object], select(1)["decision"])["selected"])
+            for minimum, accepted in ((4096, True), (4097, False)):
+                result = application.select_executable(client_id=self.client_id, document={
+                    **executable, "binding": {"maximum_output_tokens": 32, "requires_streaming": True},
+                    "requirement": {"task_level": "L0", "capability_minima": {},
+                                    "hard_constraints": {"minimum_input_context_tokens": minimum}},
+                })
+                self.assertEqual(accepted, result["execution"] is not None, result)
+        finally:
+            application.mi_server = previous_mi
 
 
 class MIServerHTTPTests(ServerHarness):

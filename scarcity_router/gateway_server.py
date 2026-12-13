@@ -542,14 +542,8 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
 
     def _route_models(self, client_id: str) -> None:
         application = self._application()
-        known_profiles = {definition.profile_id for definition in application.profiles.definitions}
-        aliases = tuple(alias for alias in application.aliases.aliases
-                        if (profile := application.aliases.resolve(alias)) is not None
-                        and profile.profile_id in known_profiles)
-        payload = models_list_payload(
-            aliases,
-            application.visible_logical_models(client_id),
-        )
+        aliases, logical, pinned = application.visible_model_catalog(client_id)
+        payload = models_list_payload(aliases, logical, pinned)
         self._send_json(HTTPStatus.OK, payload)
 
     def _route_chat_completions(self, client_id: str) -> None:

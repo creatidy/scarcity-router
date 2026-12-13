@@ -1802,15 +1802,13 @@ def _evaluate_resource(
     every resource regardless of the gate outcome so expired preferences
     stay explainable.
     """
-    if (entry.capabilities.context_evidence_valid_until is not None
-            and (canonical_instant(evaluated_at) >= entry.capabilities.context_evidence_valid_until
-                 or (entry.capabilities.context_evidence_verified_at is not None
-                     and canonical_instant(evaluated_at) < entry.capabilities.context_evidence_verified_at))):
+    if not entry.capabilities.context_evidence_is_current(canonical_instant(evaluated_at)):
         entry = replace(entry, capabilities=replace(
             entry.capabilities, context_limit_tokens=None,
             context_evidence_ref=None, context_evidence_valid_until=None,
             context_evidence_verified_at=None,
             context_evidence_runtime_version=None,
+            total_context_window_tokens=None,
         ))
     bound = _bind_identities(entry, catalog)
     promotion_sources, _ = _promotion_preference(entry, evaluated_at)
@@ -3133,11 +3131,16 @@ def _mi_resource_blocks(request: RouteRequest, identity: ResourceIdentity) -> fr
     )
 
 
-def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[RouteRequest, ModelCatalog, dict[str, object]]:
+def _mi_inputs(
+    request: RouteRequest, pin: PinnedTarget | None = None, *, discovery_entry: ResourceRegistryEntry | None = None,
+) -> tuple[RouteRequest, ModelCatalog, dict[str, object]]:
     """Freeze the original authoritative inputs before the existing pure gates."""
     mi = request.mi_admission
     assert mi is not None
     cut, bindings = mi.captured
+    # Admission narrows across candidates. A discovery row must not inherit
+    # either its attestation or its bootstrap limits from another resource.
+    entries = request.registry_snapshot.entries if discovery_entry is None else (discovery_entry,)
     execution_bindings = dict(request.ollama_bindings)
     resource_constraints = list(request.mi_resources)
     comparisons: list[dict[str, object]] = []
@@ -3151,7 +3154,7 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
         if cut is None or not binding.needs_ollama_context:
             continue
         matched: set[str] = set()
-        for entry in request.registry_snapshot.entries:
+        for entry in entries:
             if binding.identity not in _bind_identities(entry, request.catalog):
                 continue
             resource_id = entry.identity.resource_id
@@ -3193,13 +3196,13 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
                 mi_blocked=_mi_resource_blocks(request, entry.identity),
                 mi_effort_required=frozenset(identity for identity, _channel in request.mi_channels),
             )
-            for entry in request.registry_snapshot.entries
+            for entry in entries
         )
         local_catalog = _narrowed_catalog(
             request, {_identity_key(entry.identity) for entry in request.catalog.entries}, gates
         )
     scope_mismatch_resources: set[str] = set()
-    if shape_mismatch_candidates:
+    if shape_mismatch_candidates and discovery_entry is None:
         # Validate publication freshness and claim usability under its attested
         # request scope for error classification only. Never route on this probe.
         probe_entries: list[ModelCatalogEntry] = []
@@ -3234,6 +3237,15 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
     catalog, blocked = mi.prepare(local_catalog, request.evaluated_at, ollama_context=frozenset(
         identity for identity, resource_ids in resources if resource_ids and identity in declared_absent
     ))
+    admitted_channels = (
+        tuple((binding.identity, binding.subject.channel) for binding in mi.captured[1])
+        if cut is not None else ()
+    )
+    prepared = replace(request, catalog=catalog, mi_admission=None, mi_blocked=request.mi_blocked | blocked,
+        mi_request_scope_mismatch_resource_ids=frozenset(scope_mismatch_resources),
+        mi_channels=(*request.mi_channels, *admitted_channels))
+    if discovery_entry is not None:
+        return prepared, local_catalog, {}
     context: dict[str, object] = {
         "mode": "runtime-inventory-admission/2" if request.catalog.catalog_version is None else "d082-admission/1",
         "operation": "admit" if pin is not None else "route",
@@ -3271,13 +3283,7 @@ def _mi_inputs(request: RouteRequest, pin: PinnedTarget | None = None) -> tuple[
             "ollama_request_scope_mismatch_resource_ids": sorted(scope_mismatch_resources),
         } if resources else {}),
     }
-    admitted_channels = (
-        tuple((binding.identity, binding.subject.channel) for binding in mi.captured[1])
-        if mi.captured[0] is not None else ()
-    )
-    return replace(request, catalog=catalog, mi_admission=None, mi_blocked=request.mi_blocked | blocked,
-        mi_request_scope_mismatch_resource_ids=frozenset(scope_mismatch_resources),
-        mi_channels=(*request.mi_channels, *admitted_channels)), local_catalog, context
+    return prepared, local_catalog, context
 
 
 def _ollama_mi_applied(request: RouteRequest, target: RouteTarget | None) -> bool:

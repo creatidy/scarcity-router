@@ -1068,6 +1068,25 @@ class AmbiguousSlugTests(unittest.TestCase):
 
 
 class DiscoveryMetadataTests(DerivedHarness):
+    def test_discovery_uses_aliases_limits_and_routes_from_one_publication(self) -> None:
+        old_registry, old_catalog = derived_world(SOL)
+        previous = make_derived_application(old_registry, old_catalog, aliases={
+            "previous-alias": ClientRoutingProfile(profile_id="gateway-core"),
+        })
+        registry, catalog = derived_world((DiscoveredModel("gpt-6.5-luna", ("max",)),))
+        published = make_derived_application(registry, catalog, aliases={
+            "published-alias": ClientRoutingProfile(profile_id="gateway-core"),
+        })
+        published.limits = GatewayLimits(max_input_context_tokens=1024)
+        previous.application_source = lambda: published
+        published.authority_source = lambda _client: (
+            old_registry, previous.admin_constraints, ClientAuthorization(), previous.adapters,
+        )
+        port = self.make_derived_server(previous)
+        self.assertEqual(["published-alias", "gpt-6.5-luna"], self.models_ids(port))
+        metadata = as_dict(self.models_entry(port, "gpt-6.5-luna")["x_scarcity_router"])
+        self.assertEqual(1024, metadata["effective_context_limit_tokens"])
+
     def test_logical_entry_metadata_is_the_honest_intersection(self) -> None:
         luna_max_only = (DiscoveredModel("gpt-6.5-luna", ("low", "max")),)
         registry, catalog = derived_world(luna_max_only)
@@ -1081,6 +1100,30 @@ class DiscoveryMetadataTests(DerivedHarness):
         self.assertEqual(metadata["effective_context_limit_tokens"], 4096)
         self.assertIsNone(metadata["max_output_tokens"])
         self.assertEqual(metadata["schema_version"], 2)
+        capabilities = [as_dict(item) for route in as_list(metadata["routes"])
+                        for item in as_list(as_dict(route)["capabilities"])]
+        self.assertEqual({"low", "max"}, {item["reasoning_effort"] for item in capabilities})
+        self.assertTrue(all(item["total_context_window_tokens"] is None for item in capabilities))
+
+    def test_expired_input_evidence_and_incompatible_reasoning_are_not_advertised(self) -> None:
+        registry, catalog = derived_world(SOL)
+        _ = self.make_derived_server(make_derived_application(registry, catalog))
+        snapshot = registry.registry_snapshot()
+        cells = tuple(replace(cell, value="UNSUPPORTED") for cell in _pass_cells("openai", "gpt-6-sol")
+                      if cell.feature == "reasoning_controls")
+        for at, ceiling, window in ((OBSERVED, 4096, 16384), ("2026-09-24T12:05:00.000Z", None, None)):
+            with self.subTest(at=at):
+                scoped = replace(snapshot, generated_at=at, entries=tuple(replace(entry, capabilities=replace(
+                    entry.capabilities, total_context_window_tokens=16384,
+                    context_evidence_ref="redacted-window", context_evidence_runtime_version="0.1.0",
+                    context_evidence_verified_at=OBSERVED, context_evidence_valid_until="2026-09-24T12:05:00.000Z",
+                )) for entry in snapshot.entries))
+                [model] = exposed_logical_models(catalog, registry, GatewayLimits(), snapshot=scoped, cells=cells)
+                for capability in (item for route in model.routes for item in route.capabilities):
+                    self.assertEqual(ceiling, capability.effective_input_limit_tokens)
+                    self.assertEqual(window, capability.total_context_window_tokens)
+                    self.assertEqual("no_control", capability.reasoning_mode)
+                    self.assertIsNone(capability.reasoning_effort)
 
     def test_alias_entry_metadata_marks_kind(self) -> None:
         registry, catalog = derived_world(SOL)
