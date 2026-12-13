@@ -269,6 +269,9 @@ class RouteEffectiveLimits:
     capabilities: tuple[RouteCapability, ...] = ()
 
 
+EFFORT_PREFIX = "sr-effort/v1/"
+
+
 @dataclass(frozen=True)
 class LogicalModelInfo:
     """One exposed logical model for ``GET /v1/models`` (D-055, #136).
@@ -292,6 +295,8 @@ class LogicalModelInfo:
     max_output_tokens: int | None
     routes: tuple[RouteEffectiveLimits, ...] = ()
     label: str | None = None
+    base_model: str | None = None
+    variants: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -406,6 +411,14 @@ def parse_chat_completion_request(document: object) -> ChatCompletionRequest:
                 param="reasoning_effort",
             )
         reasoning_effort = raw_effort
+    # Normalize before capability checks and continuation matching. Only the
+    # authorized catalogue can validate the complete selector at execution.
+    if model.startswith(EFFORT_PREFIX):
+        fixed = model.rsplit("/", 1)[-1]
+        if fixed in REASONING_EFFORTS:
+            if reasoning_effort is not None and reasoning_effort != fixed:
+                raise _err("effort conflicts with model", code=_CONFLICT_CODE, param="reasoning_effort")
+            reasoning_effort = fixed
     reasoning_effort, thinking_disabled_asserted = _normalize_reasoning_dialects(document, reasoning_effort)
 
     requested_output = _parse_output_limit(document)
@@ -956,7 +969,9 @@ def models_list_payload(
                 "created": 0,
                 "owned_by": OWNED_BY,
                 "x_scarcity_router": {
-                    "kind": "logical_model",
+                    "kind": "logical_model" if info.base_model is None else "reasoning_variant",
+                    **({"base_model": info.base_model, "reasoning_effort": info.reasoning_efforts[0]}
+                       if info.base_model is not None else {}),
                     "schema_version": 2,
                     "capabilities_version": 1,
                     "label": info.label or info.model,

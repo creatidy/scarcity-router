@@ -537,6 +537,8 @@ class AliasSafetyTests(unittest.TestCase):
             _ = RoutingAliasTable({"sr-pin:x": profile})
         with self.assertRaises((ValueError, SelectionContractError)):
             _ = RoutingAliasTable({"bad alias": profile})
+        with self.assertRaises((ValueError, SelectionContractError)):
+            _ = RoutingAliasTable({"sr-effort/v1/openai/gpt-5.6-luna/max": profile})
 
 
 if __name__ == "__main__":

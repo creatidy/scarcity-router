@@ -677,6 +677,30 @@ class CatalogEffortTests(DerivedHarness):
                          "conflicting_reasoning_parameters")
         self.assertEqual(adapter.dispatch_count, before)
 
+    def test_model_only_selectors_bind_effort_not_opaque_variant(self) -> None:
+        application, adapter = self._world((("opaque-high", "high", True), ("high", "none", True)))
+        port = self.make_derived_server(application)
+        self._http_started = True
+        prefix = "sr-effort/v1/openai/gpt-6-sol/"
+        for effort, variant in (("high", "opaque-high"), ("none", "high")):
+            selector = self.models_entry(port, prefix + effort)["id"]
+            response = self.post_chat(port, {"model": selector, "messages": [{"role": "user", "content": "hi"}]})
+            self.assertEqual(response.status, 200)
+            self.assertEqual(cast(dict[str, object], json.loads(response.read()))["model"], selector)
+            call = adapter.dispatches[-1]
+            self.assertEqual((call.model.model, call.model.variant, call.reasoning_effort), ("gpt-6-sol", variant, effort))
+            audit = audit_records(application)[-1]
+            self.assertEqual(audit.selected_target, audit.executed_target)
+            assert audit.executed_target is not None
+            self.assertEqual(audit.executed_target.variant, variant)
+        for extra in ({"reasoning_effort": "low"}, {"reasoning": {"effort": "none"}},
+                      {"thinking": {"type": "disabled"}}, {"enable_thinking": False}):
+            response = self.post_chat(port, {"model": prefix + "high", "messages": [{"role": "user", "content": "hi"}], **extra})
+            self.assertEqual(response.status, 400)
+            error = cast(dict[str, dict[str, object]], json.loads(response.read()))["error"]
+            self.assertEqual(error["code"], "conflicting_reasoning_parameters")
+        self.assertEqual(adapter.dispatch_count, 2)
+
     def test_null_none_and_unknown_are_distinct(self) -> None:
         for variant, effort, support, explicit_error in (
             ("high", None, False, "unsupported_reasoning_effort"),
@@ -1083,7 +1107,7 @@ class DiscoveryMetadataTests(DerivedHarness):
             old_registry, previous.admin_constraints, ClientAuthorization(), previous.adapters,
         )
         port = self.make_derived_server(previous)
-        self.assertEqual(["published-alias", "gpt-6.5-luna"], self.models_ids(port))
+        self.assertEqual(["published-alias", "gpt-6.5-luna", "sr-effort/v1/openai/gpt-6.5-luna/max"], self.models_ids(port))
         metadata = as_dict(self.models_entry(port, "gpt-6.5-luna")["x_scarcity_router"])
         self.assertEqual(1024, metadata["effective_context_limit_tokens"])
 
@@ -1139,7 +1163,8 @@ class DiscoveryMetadataTests(DerivedHarness):
         )
         ids = self.models_ids(port)
         self.assertEqual(
-            ids, ["fast-coding", "gpt-6-sol"], "aliases first, then logical"
+            ids, ["fast-coding", "gpt-6-sol", "sr-effort/v1/openai/gpt-6-sol/high",
+                  "sr-effort/v1/openai/gpt-6-sol/max"], "aliases first, then logical, then exact efforts"
         )
 
 

@@ -140,6 +140,7 @@ from .gateway_contracts import (
     UsageTokens,
 )
 from .gateway_openai import (
+    EFFORT_PREFIX,
     ChatCompletionRequest,
     LogicalModelInfo,
     PinnedModelCapability,
@@ -223,6 +224,7 @@ class ResolvedModel:
     explicit_model: ModelRef | None = None
     explicit_variant: str | None = None
     available_variants: tuple[str, ...] = ()
+    effort_resources: frozenset[str] | None = None
 
 
 class RoutingAliasTable:
@@ -932,6 +934,16 @@ class GatewayApplication:
         return self._current_authority(client_id)[2]
 
     def _resolve_client_model(self, model: str, client_id: str, at: datetime) -> ResolvedModel:
+        if model.startswith(EFFORT_PREFIX):
+            _, models, _ = self.visible_model_catalog(client_id)
+            for info in models:
+                if info.model == model and info.base_model is not None:
+                    return ResolvedModel(
+                        kind=LOGICAL_KIND, explicit_model=ModelRef(info.provider, info.base_model),
+                        available_variants=info.variants,
+                        effort_resources=frozenset(route.resource_id for route in info.routes),
+                    )
+            raise GatewayError.not_found("reasoning variant not available", code="model_not_found")
         if (self.catalog.catalog_version is not None or model.startswith(PIN_PREFIX)
                 or self.aliases.resolve(model) is not None):
             return resolve_model_string(model, self.aliases, self.catalog)
@@ -1048,9 +1060,20 @@ class GatewayApplication:
                     return None
             return capability
 
+        groups: dict[tuple[str, str, str], dict[str, list[RouteCapability]]] = {}
+        variants: dict[tuple[str, str, str], set[str]] = {}
+
+        def project(entry: ResourceRegistryEntry, fact: ModelCatalogEntry) -> RouteCapability | None:
+            capability = capability_for(entry, fact)
+            if capability is not None and capability.reasoning_effort is not None:
+                key = (fact.identity.provider, fact.identity.model, capability.reasoning_effort)
+                groups.setdefault(key, {}).setdefault(entry.identity.resource_id, []).append(capability)
+                variants.setdefault(key, set()).add(fact.identity.variant)
+            return capability
+
         logical = exposed_logical_models(
             public_catalog, registry, view.limits, permitted - pin_only_ids,
-            snapshot=snapshot, cells=view.compatibility_cells, capability_for=capability_for,
+            snapshot=snapshot, cells=view.compatibility_cells, capability_for=project,
         )
         pinned: list[PinnedModelCapability] = []
         resources = {entry.identity.resource_id: entry for entry in snapshot.entries}
@@ -1063,7 +1086,7 @@ class GatewayApplication:
                 if (fact.identity not in _bind_identities(entry, view.catalog)
                         or binding is None or binding[-1] != fact.reasoning_effort):
                     continue
-                capability = capability_for(entry, fact)
+                capability = project(entry, fact)
                 if capability is None or capability.reasoning_mode != "enumerated":
                     continue
                 model = fact.identity
@@ -1071,7 +1094,26 @@ class GatewayApplication:
                     f"{PIN_PREFIX}{resource_id}/{model.provider}/{model.model}/{model.variant}",
                     STRATA_PRESET.display_name, capability,
                 ))
-        return aliases, logical, tuple(sorted(pinned, key=lambda route: route.model))
+        def weakest(values: list[int | None]) -> int | None:
+            return None if None in values else min(cast(list[int], values))
+
+        selectors: list[LogicalModelInfo] = []
+        for key, resources_for_effort in sorted(groups.items()):
+            provider, slug, effort = key
+            routes = tuple(RouteEffectiveLimits(
+                resource_id, weakest([c.effective_input_limit_tokens for c in caps]),
+                weakest([c.effective_output_limit_tokens for c in caps]), tuple(caps),
+            ) for resource_id, caps in sorted(resources_for_effort.items()))
+            selectors.append(LogicalModelInfo(
+                model=EFFORT_PREFIX + "/".join(key), provider=provider, base_model=slug,
+                label=f"{slug} ({effort})", reasoning_efforts=(effort,), routes=routes,
+                variants=tuple(sorted(variants[key])),
+                effective_context_limit_tokens=max((r.effective_context_limit_tokens for r in routes
+                                                    if r.effective_context_limit_tokens is not None), default=None),
+                max_output_tokens=max((r.effective_output_limit_tokens for r in routes
+                                       if r.effective_output_limit_tokens is not None), default=None),
+            ))
+        return aliases, logical + tuple(selectors), tuple(sorted(pinned, key=lambda route: route.model))
 
     def _published_executable_view(self, client_id: str) -> GatewayApplication:
         if self.application_source is None:
@@ -1116,7 +1158,8 @@ class GatewayApplication:
         already announced on a stream; it must be a safe identifier and is
         otherwise generated here.
         """
-        if request.execution_requirements is not None or self.catalog.catalog_version is None:
+        if (request.execution_requirements is not None or self.catalog.catalog_version is None
+                or request.model.startswith(EFFORT_PREFIX)):
             view = self._published_executable_view(client_id)
             if view is not self:
                 return view.execute(client_id=client_id, request=request, emit_chunk=emit_chunk, request_id=request_id)
@@ -1937,7 +1980,8 @@ class GatewayApplication:
     ) -> RouteRequest:
         """The same current authority/state/structural inputs for selection and admission."""
         now_ts = canonical_instant(started)
-        current = selecting or request.execution_requirements is not None or self.catalog.catalog_version is None
+        current = (selecting or request.execution_requirements is not None or self.catalog.catalog_version is None
+                   or resolved.effort_resources is not None)
         if current:
             registry, administrator, client_grant, adapters = (
                 self._admission_authority if self._admission_authority is not None else self._current_authority(state.client_id))
@@ -1963,8 +2007,17 @@ class GatewayApplication:
         }
         explicit_model = resolved.explicit_model if resolved.kind == LOGICAL_KIND else None
         explicit_variant = None
-        admission_catalog, pin_only_ids = ((self.catalog, frozenset[str]()) if resolved.pinned_target is not None
-                                           else _public_catalog(self.catalog, registry_snapshot))
+        if resolved.effort_resources is not None:
+            if request.model.rsplit("/", 1)[-1] != request.reasoning_effort:
+                raise GatewayError.invalid_request("effort conflicts with model",
+                                                   code="conflicting_reasoning_parameters", param="reasoning_effort")
+            admission_catalog = self.catalog
+            pin_only_ids = frozenset(entry.identity.resource_id for entry in registry_snapshot.entries
+                                     if entry.identity.resource_id not in resolved.effort_resources)
+        elif resolved.pinned_target is not None:
+            admission_catalog, pin_only_ids = self.catalog, frozenset[str]()
+        else:
+            admission_catalog, pin_only_ids = _public_catalog(self.catalog, registry_snapshot)
         routing_catalog = admission_catalog
         candidate_identities = None
         if resolved.kind == LOGICAL_KIND and not selecting:
