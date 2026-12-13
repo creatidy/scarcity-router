@@ -408,13 +408,33 @@ wire-compatible with the M08 remote bridge client
 (`scarcity_router.remote`) by construction, and remote operation remains
 explicit-failure with no silent local fallback.
 
+### Machine administrator sessions
+
+1. Send `POST /control/session` with JSON `{"password":"<administrator password>"}`
+   to the trusted Router over verified HTTPS. On `200 {"status":"ok"}`, retain
+   the session cookie in a private, in-memory cookie jar for that origin only.
+2. With that cookie, `GET /control/session` returns `200 {"csrf_token":"<opaque value>"}`
+   with `Cache-Control: no-store`. This does not renew the session. Do not log
+   credentials, cookies, tokens or issued keys, or forward them across redirects.
+3. Use the same cookie for `GET /control/client-routes`. For `POST /control/clients`,
+   send both the cookie and one `X-Scarcity-CSRF` header containing `csrf_token`.
+   Include `label`, `route_resource_id`, `expected_resource` (the selected route's
+   `identity`) and `route_revision` from the preview. Never fall back to an
+   unscoped request if preview or issuance fails.
+4. Send `DELETE /control/session` with the cookie and CSRF header to log out.
+   Discard both values on logout or `401` (missing, expired or revoked session).
+   Missing or mismatched CSRF on an authenticated JSON mutation yields `403`.
+   Stop on failure; obtain a fresh session and preview before trying again.
+
+### Administration endpoints
+
 Administration endpoints (all under `/control/`, administrator session
 required, CSRF on mutations):
 
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
 | `/control/bootstrap/admin` | POST | first-run administrator setup (409 afterwards) |
-| `/control/session` | POST / DELETE | login / logout |
+| `/control/session` | POST / GET / DELETE | login / read current session CSRF token / logout |
 | `/control/state` | GET | server state summary (counts, versions, quota-safety note) |
 | `/control/providers` | GET / POST | list / add provider endpoints (credential stored once, never returned) |
 | `/control/providers/{id}` | DELETE | remove endpoint, its credential and unbind its resources |
