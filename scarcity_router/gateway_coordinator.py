@@ -981,15 +981,14 @@ class GatewayApplication:
             )
         )
         public_catalog, pin_only_ids = _public_catalog(view.catalog, snapshot)
-        mi_gates: dict[ModelIdentity, tuple[RouteRequest, ModelCatalogEntry, tuple[int | None, bool] | None]] = {}
-        mi_bound: set[ModelIdentity] = set()
+        probe: RouteRequest | None = None
+        scopes: dict[ModelIdentity, tuple[int | None, bool] | None] = {}
         mi_unavailable = False
         if view.mi_server is not None:
             try:
                 mi = view.mi_server.admission(now)
                 if mi.captured[0] is not None and mi.captured[1]:
                     bindings = mi.captured[1]
-                    mi_bound = {binding.identity for binding in bindings}
                     probe = RouteRequest(
                         catalog=view.catalog, profiles=view.profiles, registry_snapshot=snapshot,
                         policy=view.policy, evaluated_at=now, compatibility_cells=view.compatibility_cells,
@@ -1002,16 +1001,6 @@ class GatewayApplication:
                         ),
                     )
                     scopes = {binding.identity: binding.ollama_request_shape() for binding in bindings}
-                    for scope in dict.fromkeys(scopes.values()):
-                        cap, stream = scope if scope is not None else (None, False)
-                        if cap is not None and not 1 <= cap <= view.limits.max_output_tokens:
-                            continue
-                        prepared, _, _ = _mi_inputs(replace(probe, request=RequestBinding(
-                            maximum_output_tokens=cap, requires_streaming=stream,
-                        )), for_discovery=True)
-                        for item in prepared.catalog.entries:
-                            if item.identity in scopes and scopes[item.identity] == scope:
-                                mi_gates[item.identity] = prepared, item, scope
             except ValueError:
                 mi_unavailable = True
 
@@ -1019,12 +1008,21 @@ class GatewayApplication:
             if mi_unavailable:
                 return None
             scope = None
-            if fact.identity in mi_bound:
-                evaluation = mi_gates.get(fact.identity)
-                if evaluation is None:
+            if probe is not None and fact.identity in scopes:
+                scope = scopes[fact.identity]
+                cap, stream = scope if scope is not None else (None, False)
+                if cap is not None and not 1 <= cap <= view.limits.max_output_tokens:
                     return None
-                prepared, evaluated_fact, scope = evaluation
+                try:
+                    prepared, _, _ = _mi_inputs(replace(probe, request=RequestBinding(
+                        maximum_output_tokens=cap, requires_streaming=stream,
+                    )), discovery_entry=entry)
+                except ValueError:
+                    return None
                 if fact.identity in _mi_resource_blocks(prepared, entry.identity):
+                    return None
+                evaluated_fact = next((item for item in prepared.catalog.entries if item.identity == fact.identity), None)
+                if evaluated_fact is None:
                     return None
                 fact = evaluated_fact
             capability = _route_capability(

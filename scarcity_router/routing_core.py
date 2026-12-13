@@ -3132,12 +3132,15 @@ def _mi_resource_blocks(request: RouteRequest, identity: ResourceIdentity) -> fr
 
 
 def _mi_inputs(
-    request: RouteRequest, pin: PinnedTarget | None = None, *, for_discovery: bool = False,
+    request: RouteRequest, pin: PinnedTarget | None = None, *, discovery_entry: ResourceRegistryEntry | None = None,
 ) -> tuple[RouteRequest, ModelCatalog, dict[str, object]]:
     """Freeze the original authoritative inputs before the existing pure gates."""
     mi = request.mi_admission
     assert mi is not None
     cut, bindings = mi.captured
+    # Admission narrows across candidates. A discovery row must not inherit
+    # either its attestation or its bootstrap limits from another resource.
+    entries = request.registry_snapshot.entries if discovery_entry is None else (discovery_entry,)
     execution_bindings = dict(request.ollama_bindings)
     resource_constraints = list(request.mi_resources)
     comparisons: list[dict[str, object]] = []
@@ -3151,7 +3154,7 @@ def _mi_inputs(
         if cut is None or not binding.needs_ollama_context:
             continue
         matched: set[str] = set()
-        for entry in request.registry_snapshot.entries:
+        for entry in entries:
             if binding.identity not in _bind_identities(entry, request.catalog):
                 continue
             resource_id = entry.identity.resource_id
@@ -3193,13 +3196,13 @@ def _mi_inputs(
                 mi_blocked=_mi_resource_blocks(request, entry.identity),
                 mi_effort_required=frozenset(identity for identity, _channel in request.mi_channels),
             )
-            for entry in request.registry_snapshot.entries
+            for entry in entries
         )
         local_catalog = _narrowed_catalog(
             request, {_identity_key(entry.identity) for entry in request.catalog.entries}, gates
         )
     scope_mismatch_resources: set[str] = set()
-    if shape_mismatch_candidates and not for_discovery:
+    if shape_mismatch_candidates and discovery_entry is None:
         # Validate publication freshness and claim usability under its attested
         # request scope for error classification only. Never route on this probe.
         probe_entries: list[ModelCatalogEntry] = []
@@ -3241,7 +3244,7 @@ def _mi_inputs(
     prepared = replace(request, catalog=catalog, mi_admission=None, mi_blocked=request.mi_blocked | blocked,
         mi_request_scope_mismatch_resource_ids=frozenset(scope_mismatch_resources),
         mi_channels=(*request.mi_channels, *admitted_channels))
-    if for_discovery:
+    if discovery_entry is not None:
         return prepared, local_catalog, {}
     context: dict[str, object] = {
         "mode": "runtime-inventory-admission/2" if request.catalog.catalog_version is None else "d082-admission/1",

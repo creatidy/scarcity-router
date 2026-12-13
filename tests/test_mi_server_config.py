@@ -868,6 +868,7 @@ class OllamaMIHTTPTests(ServerHarness):
         def register(resource_id: str, *, revision: str = "synthetic-revision",
                      context: str = "8192", attested_id: str | None = None,
                      model: str = "synthetic-model", output_control: bool | None = True,
+                     input_limit: int = 8192, output_limit: int | None = 256, healthy: bool = True,
                      shape: tuple[tuple[str, str | None], ...] = OLLAMA_CONFIGURATION[1:]) -> None:
             _ = self.plane.service_add_resource({"endpoint_id": "local-ollama", "registration": {
                 "identity": {"resource_id": resource_id, "provider": "ollama", "model": model,
@@ -876,19 +877,21 @@ class OllamaMIHTTPTests(ServerHarness):
                 "capabilities": {
                     "tool_calls": True,
                     "streaming": True,
-                    "context_limit_tokens": 8192,
-                    "output_limit_tokens": 256,
+                    "context_limit_tokens": input_limit,
+                    "output_limit_tokens": output_limit,
                     "output_limit_control": output_control,
                     "context_evidence_ref": ollama_context_reference(
                         resource_id=attested_id or resource_id, model=model, revision=revision,
                         physical_model_id=None, channel="server_direct_http", runtime_version="0.33.1",
-                         configuration=(("context", context), *shape),
+                        configuration=(("context", context), *shape),
                         execution_binding=("ollama", "http://127.0.0.1:11434", "", "/v1/chat/completions")),
                     "context_evidence_runtime_version": "0.33.1",
                     "context_evidence_verified_at": canonical_instant(fixture.T - fixture.DAY),
                     "context_evidence_valid_until": canonical_instant(fixture.T + fixture.DAY),
                 },
             }})
+            if not healthy:
+                return
             resource = self.plane.configuration.resource_by_id(resource_id)
             assert resource is not None
             self.plane.apply_resource_observation(ResourceStateSnapshot(
@@ -922,7 +925,19 @@ class OllamaMIHTTPTests(ServerHarness):
             metadata = cast(dict[str, list[dict[str, object]]], model["x_scarcity_router"])
             return {cast(str, row["resource_id"]): row for row in metadata["routes"]}
 
+        # Two independent attestations share a 4096-token MI allowance.
+        register("smaller", input_limit=2048, output_limit=128)
         discovered = discovery_routes()
+        [smaller] = cast(list[dict[str, object]], discovered["smaller"]["capabilities"])
+        self.assertEqual((2048, 128), (smaller["effective_input_limit_tokens"], smaller["effective_output_limit_tokens"]))
+        larger_route = cast(dict[str, dict[str, dict[str, object]]], select(3072)["route"])
+        self.assertEqual("matching", larger_route["target"]["resource"]["resource_id"])
+        self.plane.service_remove_resource("smaller")
+        register("offline", output_limit=None, healthy=False)
+        offline = discovery_routes()["offline"]
+        self.assertIsNone(offline["effective_output_limit_tokens"])
+        self.assertEqual([], offline["capabilities"])
+        self.plane.service_remove_resource("offline")
         [verified] = cast(list[dict[str, object]], discovered["matching"]["capabilities"])
         self.assertEqual(4096, verified["effective_input_limit_tokens"])
         self.assertEqual(256, verified["effective_output_limit_tokens"])
