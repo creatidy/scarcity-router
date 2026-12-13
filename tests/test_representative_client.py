@@ -146,7 +146,11 @@ class CurrentStateFailurePins(RepresentativeHarness):
         payload = cast("dict[str, object]", json.loads(response.read()))
         entries = [as_dict(entry) for entry in as_list(payload["data"])]
         ids = [entry["id"] for entry in entries]
-        self.assertEqual(ids, ["deep-coding", "zai-only", "glm-5.3", "gpt-5.6-luna"])
+        self.assertEqual(ids, [
+            "deep-coding", "zai-only", "glm-5.3", "gpt-5.6-luna",
+            "sr-effort/v1/openai/gpt-5.6-luna/max", "sr-effort/v1/openai/gpt-5.6-luna/medium",
+            "sr-effort/v1/zai/glm-5.3/high",
+        ])
         luna = next(entry for entry in entries if entry["id"] == REPRESENTATIVE_MODEL)
         metadata = as_dict(luna["x_scarcity_router"])
         self.assertEqual(metadata["kind"], "logical_model")

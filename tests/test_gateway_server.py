@@ -217,7 +217,11 @@ class SurfaceTests(ServerHarness):
         ids = [as_dict(entry)["id"] for entry in as_list(payload["data"])]
         # D-055: configured aliases first, then the adopted logical models
         # bound to registered resources (both fixture identities bind).
-        self.assertEqual(ids, ["deep-coding", "zai-only", "glm-5.3", "gpt-5.6-luna"])
+        self.assertEqual(ids, [
+            "deep-coding", "zai-only", "glm-5.3", "gpt-5.6-luna",
+            "sr-effort/v1/openai/gpt-5.6-luna/max", "sr-effort/v1/openai/gpt-5.6-luna/medium",
+            "sr-effort/v1/zai/glm-5.3/high",
+        ])
 
     def test_models_listing_ignores_query_string(self) -> None:
         port = self.make_server()
