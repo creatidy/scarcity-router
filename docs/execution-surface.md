@@ -758,13 +758,33 @@ appear: this is not a health check, capacity reservation, or dispatch grant.
   advertises no usable effort values. JSON `null` is not the literal effort
   `"none"`. Do not infer defaults from the ordering or number of levels.
 - Response-level `x_scarcity_router.pinned_routes`, when present, lists the
-  existing authorized pin-only Compact configurations. Pass its `model`
+  existing authorized resource-specific Compact configurations. Pass its `model`
   value unchanged. These are not new model IDs and do not make those efforts
   available through the bare model or profile aliases. Each published pin
   is fixed to one evidenced effort; `default_reasoning_effort` is present
   there because omission on that exact pin selects the same effort. There is
   no advertised bare-model default. Removing the attestation withdraws the
   pin metadata even if the same resource ID is still registered.
+
+For clients that can set only `model`, copy a `data[].id` with extension
+`kind: reasoning_variant` unchanged into chat completions. For example,
+`sr-effort/v1/strata/qwen4-35b-a3b-custom-qwen4-35b-a3b-compact/high`
+selects `high` only when published. The immutable format is
+`sr-effort/v1/<provider>/<base_model>/<reasoning_effort>`; slash cannot
+occur in safe IDs or profile aliases, and `sr-pin:` remains separate.
+Only authorized enumerated capability rows contribute, including fixed
+Compact routes. Route limits aggregate only those rows (weakest within a
+resource, strongest known across resources); an ID conveys no context
+size to a client ignoring metadata. No reservation or physical attestation.
+
+The ID supplies explicit effort for dialect validation, including literal
+`none`. Repeating it is allowed; contradictions fail before dispatch.
+Use the same ID for tool results. The response echoes the requested ID;
+execution competes only within the exact tuple, not a particular resource.
+Withdrawal of the last matching grant or evidence removes the selector;
+rediscover after `model_not_found`. Unavailable capacity fails admission.
+Republication can change eligible resources but never the tuple. No bare
+model default, profile expansion or fallback is implied.
 
 Canonical redacted example, response extension for one authorized Compact
 pin. The build, fixed `none` behavior and reported 262,144-token window come

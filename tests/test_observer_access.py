@@ -244,6 +244,12 @@ class ObserverAccessTests(ServerHarness):
         status, body, _ = self.exchange("GET", "/v1/models", headers=headers, with_session=False)
         self.assertEqual(200, status, body)
         extension = cast(dict[str, dict[str, object]], body)["x_scarcity_router"]
+        prefix = f"sr-effort/v1/strata/{STRATA_COMPACT_MODEL}/"
+        variants = {str(item["id"]): cast(dict[str, object], item["x_scarcity_router"])
+                    for item in cast(dict[str, list[dict[str, object]]], body)["data"]
+                    if str(item["id"]).startswith(prefix)}
+        self.assertEqual({prefix + "high": 128, prefix + "none": 256},
+                         {model: meta["max_output_tokens"] for model, meta in variants.items()})
         self.assertEqual(1, extension["capabilities_version"])
         pins = cast(list[dict[str, object]], extension["pinned_routes"])
         self.assertEqual([
@@ -413,6 +419,21 @@ class ObserverAccessTests(ServerHarness):
                 self.assertEqual("compatibility_unknown" if resource_id is None else "reasoning_effort_unverified",
                                  cast(dict[str, dict[str, object]], body)["error"]["code"])
                 self.assertIs(sent, provider.last_request)
+
+        selected = next(model for model in variants if model.endswith("/high"))
+        chat = {"model": selected, "stream": True, "messages": [{"role": "user", "content": "fixture input"}]}
+        before = len(provider.requests)
+        self.assertEqual(404, self.exchange("POST", "/v1/chat/completions", chat, headers=scoped_headers, with_session=False)[0])
+        self.assertEqual(before, len(provider.requests))
+        provider.enqueue_stream([{"choices": [{"index": 0, "delta": {"content": "reply"}, "finish_reason": "stop"}]}])
+        with patch("scarcity_router.providers.openai_http_adapter.datetime", wraps=datetime) as clock:
+            cast(Mock, clock.now).return_value = datetime.fromisoformat(T_NOW)
+            status, body, _ = self.exchange("POST", "/v1/chat/completions", chat, headers=headers, with_session=False)
+        self.assertEqual(200, status, body)
+        self.assertEqual("high", cast(dict[str, object], provider.last_request.json)["reasoning_effort"])
+        self.plane.service_remove_resource("verified-high")
+        self.assertEqual(404, self.exchange("POST", "/v1/chat/completions", chat, headers=headers, with_session=False)[0])
+        self.assertEqual(before + 1, len(provider.requests))
 
     def test_execution_only_observer_cannot_use_legacy_observer_endpoints(self) -> None:
         grant = {"label": "execution observer", "role": "observer", "observe_execution_client_id": self.client_id}
