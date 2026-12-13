@@ -2065,6 +2065,9 @@ class ControlPlane:
                 raise ControlHTTPError.invalid_request("MI publication reload rejected; previous state retained") from None
             self._send_json(handler, HTTPStatus.OK, {"status": "ok"})
             return
+        if parts == ["session"] and method == "GET":
+            self._send_json(handler, HTTPStatus.OK, {"csrf_token": _derive_csrf(token)})
+            return
         if parts == ["session"] and method == "DELETE":
             self._store.delete_session(hash_token(token))
             self._send_json(

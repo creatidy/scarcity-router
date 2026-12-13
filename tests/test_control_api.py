@@ -248,12 +248,26 @@ class FirstRunTests(ServerHarness):
             "POST", "/control/session", {"password": "wrong-password-entirely"}
         )
         self.assertEqual(401, status)
-        status, _payload, headers = self.exchange(
-            "POST", "/control/session", {"password": FAKE_ADMIN_PASSWORD}
+        status, payload, headers = self.exchange(
+            "POST", "/control/session", {"password": FAKE_ADMIN_PASSWORD}, with_session=False
         )
         self.assertEqual(200, status)
+        self.assertEqual({"status": "ok"}, payload)
         cookies = [value for name, value in headers if name.lower() == "set-cookie"]
         self.assertTrue(cookies)
+        login = {"Cookie": cookies[0].split(";", 1)[0]}
+        path = "/control/session"
+        self.assertEqual(401, self.exchange("GET", path, with_session=False)[0])
+        status, payload, headers = self.exchange("GET", path, headers=login, with_session=False)
+        self.assertEqual(200, status)
+        self.assertIn(("Cache-Control", "no-store"), headers)
+        session = cast("dict[str, str]", payload)
+        self.assertEqual({"csrf_token"}, set(session))
+        csrf = {"X-Scarcity-CSRF": session["csrf_token"]}
+        # The bootstrap session is still valid, but cannot use the login's token.
+        self.assertEqual(403, self.exchange("DELETE", path, headers=csrf)[0])
+        self.assertEqual(200, self.exchange("DELETE", path, headers=login | csrf, with_session=False)[0])
+        self.assertEqual(401, self.exchange("GET", path, headers=login, with_session=False)[0])
 
 
 class IdentitySeparationTests(ServerHarness):
@@ -1041,10 +1055,12 @@ class ClientKeyAdministrationTests(ServerHarness):
         self.assertEqual(400, status)
         self.assertEqual(before, len(self.plane.store.list_client_keys()))
         application.admin_constraints = AdministratorConstraints()
-        status, issued = self.admin_post("/control/clients", {
+        status, session = self.admin_get("/control/session")
+        self.assertEqual(200, status)
+        status, issued, _ = self.exchange("POST", "/control/clients", {
             "label": "scoped", "route_resource_id": "zai-plan-1", "expected_resource": expected.to_dict(),
             "route_revision": revision,
-        })
+        }, headers={"X-Scarcity-CSRF": cast("dict[str, str]", session)["csrf_token"]})
         self.assertEqual(200, status)
         client_id = cast(str, cast("dict[str, object]", issued)["client_id"])
         grant = self.plane.configuration.client_authorizations[client_id]
