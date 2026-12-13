@@ -1050,7 +1050,7 @@ class _ControlContinuationAdapter(_FakeContinuationAdapter):
 
 
 class StrictContinuationEvidenceTests(unittest.TestCase):
-    def _suspend(self, *, strict: bool = True) -> tuple[GatewayApplication, _ControlContinuationAdapter, PendingContinuation, dict[str, object], list[dict[str, object]]]:
+    def _suspend(self, *, strict: bool = True, model: str = "sr-pin:openai-worker/openai/gpt-5.6-luna/max") -> tuple[GatewayApplication, _ControlContinuationAdapter, PendingContinuation, dict[str, object], list[dict[str, object]]]:
         registry = build_registry(with_worker=True)
         resource = next(entry.identity for entry in registry.registry_snapshot(now=canonical(T_EVAL)).entries
                         if entry.identity.resource_id == "openai-worker")
@@ -1064,7 +1064,6 @@ class StrictContinuationEvidenceTests(unittest.TestCase):
         )
         receipts: list[dict[str, object]] = []
         application.source_call_fact_sink = receipts.append
-        model = "sr-pin:openai-worker/openai/gpt-5.6-luna/max"
         outcome = application.execute(client_id=CLIENT_ID, request=parse_chat_request({
             "model": model, "messages": PREFIX_MESSAGES, "tools": [dict(_TOOL_DECLARATION)], "tool_choice": "auto",
         }))
@@ -1079,6 +1078,37 @@ class StrictContinuationEvidenceTests(unittest.TestCase):
                           "function": {"name": call.name, "arguments": call.arguments}}]}
         self.assertTrue(cast(dict[str, object], receipts[-1]["reservation"])["router_local_held_for_attempt"])
         return application, adapter, record, document, receipts
+
+    def test_effort_selector_tool_result_is_sticky(self) -> None:
+        from unittest.mock import patch
+
+        selector = "sr-effort/v1/openai/gpt-5.6-luna/max"
+        for overrides, error in (
+            ({}, None),
+            ({"model": "sr-effort/v1/openai/other/max"}, "continuation_mismatch"),
+            ({"reasoning_effort": "medium"}, "conflicting_reasoning_parameters"),
+        ):
+            with self.subTest(overrides=overrides):
+                app, adapter, record, document, _ = self._suspend(model=selector)
+                self.assertEqual((record.model_echo, record.reasoning_effort), (selector, "max"))
+                original = audit_records(app)[-1].executed_target
+                assert original is not None
+                self.assertEqual(original.resource_id, "openai-worker")
+                document.update(overrides)
+                with patch("scarcity_router.gateway_coordinator.route_request") as route, \
+                     patch.object(adapter, "execute") as dispatch:
+                    if error is None:
+                        outcome = app.execute(client_id=CLIENT_ID, request=parse_chat_request(document))
+                        self.assertEqual(outcome.finish_reason, "stop")
+                        self.assertEqual(adapter.delivered, [("call-internal-1", "TOOL-RESULT")])
+                        self.assertEqual(audit_records(app)[-1].executed_target, original)
+                    else:
+                        with self.assertRaises(GatewayError) as caught:
+                            _ = app.execute(client_id=CLIENT_ID, request=parse_chat_request(document))
+                        self.assertEqual(caught.exception.code, error)
+                        self.assertFalse(adapter.delivered)
+                    route.assert_not_called()
+                    dispatch.assert_not_called()
 
     def test_new_matching_revision_evidence_cannot_authorize_original_turn(self) -> None:
         application, adapter, record, document, _receipts = self._suspend()
