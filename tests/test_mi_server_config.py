@@ -1151,6 +1151,18 @@ class OllamaMIHTTPTests(ServerHarness):
             observed_at=canonical_instant(fixture.T), health=ResourceHealth(status="ok"),
         ))
         self.assertTrue(discovery_routes()["matching"]["capabilities"])
+        self.plane.service_remove_resource("matching")
+        register("matching", output_control=False)
+        [uncapped] = cast(list[dict[str, object]], discovery_routes()["matching"]["capabilities"])
+        self.assertEqual(256, uncapped["effective_output_limit_tokens"])
+        self.assertIs(uncapped["output_limit_control"], False)
+        self.assertIsNone(uncapped["minimum_request_output_limit_tokens"])
+        self.assertIsNone(cast(dict[str, object], uncapped["request_scope"])["max_completion_tokens"])
+        application = self.plane.current_application()
+        for binding, accepted in (({}, True), ({"maximum_output_tokens": 256}, False)):
+            result = application.select_executable(client_id=self.client_id, document={**executable, "binding": binding})
+            self.assertEqual(accepted, result["execution"] is not None, result)
+
         # A successor publication keeps the existing observation and claim history.
         mi = self.plane.current_application().mi_server
         assert mi is not None

@@ -520,10 +520,16 @@ def _route_capability(
     entry: ResourceRegistryEntry, model: ModelCatalogEntry, *,
     cells: tuple[CompatibilityCell, ...], limits: GatewayLimits,
     at: str, dynamic_catalog: bool,
+    prepared_model: ModelCatalogEntry | None = None,
+    scope: tuple[int | None, bool] | None = None,
 ) -> RouteCapability:
     channel = entry.capabilities
     current_context = channel.context_evidence_is_current(at)
     cell = _lookup_cell(cells, entry.identity, "reasoning_controls")
+    # MI preparation narrows accommodation, not the proof needed to omit a cap.
+    variant_maximum = model.hard_properties.output_tokens
+    if prepared_model is not None:
+        model = prepared_model
     hard = model.hard_properties
     effort = model.reasoning_effort if (
         not dynamic_catalog or entry.identity.resource_id in (model.capacity_binding_resources or ())
@@ -535,6 +541,12 @@ def _route_capability(
         elif cell.value in {"PASS", "PARTIAL"} and effort in REASONING_EFFORTS:
             mode = "enumerated"
     output = _effective_ceiling((hard.output_tokens, channel.output_limit_tokens), limits.max_output_tokens)
+    minimum = None
+    if (channel.output_limit_control is False and output is not None
+            and (scope is None or scope[0] == output)
+            and route_output_code(channel, hard_output_tokens=variant_maximum,
+                                  requested_output_tokens=output, variant_resolved=True) is None):
+        minimum = variant_maximum
     return RouteCapability(
         reasoning_effort=effort if mode == "enumerated" else None,
         reasoning_mode=mode,
@@ -545,9 +557,8 @@ def _route_capability(
         ),
         effective_output_limit_tokens=output,
         output_limit_control=channel.output_limit_control,
-        minimum_request_output_limit_tokens=(
-            hard.output_tokens if channel.output_limit_control is False and output == hard.output_tokens else None
-        ),
+        minimum_request_output_limit_tokens=minimum,
+        ollama_request_shape=scope,
     )
 
 
@@ -1008,6 +1019,7 @@ class GatewayApplication:
             if mi_unavailable:
                 return None
             scope = None
+            evaluated_fact = None
             if probe is not None and fact.identity in scopes:
                 scope = scopes[fact.identity]
                 cap, stream = scope if scope is not None else (None, False)
@@ -1024,17 +1036,16 @@ class GatewayApplication:
                 evaluated_fact = next((item for item in prepared.catalog.entries if item.identity == fact.identity), None)
                 if evaluated_fact is None:
                     return None
-                fact = evaluated_fact
             capability = _route_capability(
                 entry, fact, cells=view.compatibility_cells, limits=view.limits,
                 at=snapshot.generated_at, dynamic_catalog=view.catalog.catalog_version is None,
+                prepared_model=evaluated_fact, scope=scope,
             )
             if scope is not None:
                 cap, _ = scope
                 if cap is not None and (capability.effective_output_limit_tokens is None
                                         or cap > capability.effective_output_limit_tokens):
                     return None
-                return replace(capability, ollama_request_shape=scope)
             return capability
 
         logical = exposed_logical_models(
