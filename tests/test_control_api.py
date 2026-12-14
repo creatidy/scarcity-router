@@ -622,6 +622,29 @@ class RemoteBridgeParityTests(ServerHarness):
 
 
 class ClientKeyAdministrationTests(ServerHarness):
+    def test_cleanup_after_failed_rebuild_cannot_leave_live_authority(self) -> None:
+        from scarcity_router.gateway_contracts import GatewayError
+
+        self.onboard()
+        other = self.plane.service_issue_client_key({"label": "other"})
+        authority = self.plane.current_application().authority_source
+        assert authority is not None
+        _ = authority(self.client_id)
+        with patch.object(self.plane, "_rebuild_application", side_effect=RuntimeError("rebuild failed")):
+            with self.assertRaises(RuntimeError):
+                self.plane.service_revoke_client_key(self.client_id)
+        with self.assertRaises(GatewayError):
+            _ = authority(self.client_id)
+        self.assertEqual(200, self.admin_post("/control/clients/cleanup", {
+            "client_ids": [self.client_id], "confirm": True,
+        })[0])
+        with self.assertRaises(GatewayError):
+            _ = authority(self.client_id)
+        _ = authority(cast(str, other["client_id"]))
+        for path in ("/v1/status", "/v1/models"):
+            self.assertEqual(401, self.exchange("GET", path, with_session=False,
+                headers={"Authorization": f"Bearer {self.client_key}"})[0])
+
     def test_cleanup_requires_admin_confirmation_and_atomic_revoked_selection(self) -> None:
         self.onboard()
         path = "/control/clients/cleanup"

@@ -43,7 +43,7 @@ class _UiSession:
                 self.cookie = value.split(";", 1)[0]
 
 
-def _form(port: int, path: str, fields: dict[str, str], cookie: str | None) -> tuple[int, str, list[tuple[str, str]]]:
+def _form(port: int, path: str, fields: dict[str, str], cookie: str | None, *, method: str = "POST") -> tuple[int, str, list[tuple[str, str]]]:
     if path == "/admin/onboarding":
         fields = {"claim": FAKE_ADMIN_CLAIM, **fields}
     body = urllib.parse.urlencode(fields).encode("utf-8")
@@ -54,7 +54,7 @@ def _form(port: int, path: str, fields: dict[str, str], cookie: str | None) -> t
         headers["Cookie"] = cookie
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
     try:
-        connection.request("POST", path, body=body, headers=headers)
+        connection.request(method, path, body=body, headers=headers)
         response = connection.getresponse()
         raw = response.read().decode("utf-8", errors="replace")
         response_headers = response.getheaders()
@@ -679,6 +679,9 @@ class UiMutationFlowTests(ServerHarness):
         path = "/admin/clients/cleanup"
         fields = {"csrf": csrf, field: "yes"}
         self.assertEqual(400, _form(self.port, path, fields, cookie)[0])
+        for method in ("GET", "HEAD"):
+            self.assertEqual(405, _form(self.port, path, {**fields, "confirm": "yes"}, cookie, method=method)[0])
+            self.assertIn(field, _get(self.port, "/admin/clients", cookie)[1])
         status, html, _ = _form(self.port, path, {**fields, "confirm": "yes"}, cookie)
         self.assertEqual(200, status)
         self.assertIn("Revoked keys removed: 1", html)

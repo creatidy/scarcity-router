@@ -1122,7 +1122,9 @@ def _clients_issue(
 
 
 def _clients_cleanup(plane: "ControlPlane", method: str, handler: "GatewayRequestHandler") -> None:
-    _ = method
+    if method != "POST":
+        plane.send_html(handler, 405, _error_page(plane, handler, "method not allowed"))
+        return
     try:
         _ = plane.require_admin_session(handler, mutating=True)
         form = plane.read_form(handler)

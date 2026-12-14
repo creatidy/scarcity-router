@@ -2722,10 +2722,18 @@ class ControlPlane:
 
     @_state_locked
     def service_revoke_client_key(self, client_id: str) -> None:
+        application = self.current_application()
+        directory = application.client_key_directory
+        if directory is not None and client_id in directory.client_ids:
+            directory = ClientKeyDirectory({
+                other: directory.hash_for(other) for other in directory.client_ids if other != client_id
+            })
         if not self._store.revoke_client_key(
             client_id=client_id, revoked_at=format_utc(self._clock())
         ):
             raise ControlHTTPError.not_found("unknown client id")
+        # Publish the restriction under the state lock before any fallible rebuild.
+        application.client_key_directory = directory
         self._rebuild_application()
 
     def service_initiate_pairing(self, document: Mapping[str, object]) -> dict[str, object]:
