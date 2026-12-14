@@ -450,6 +450,7 @@ required, CSRF on mutations):
 | `/control/clients` | GET / POST | list clients / issue a key (plaintext returned exactly once) |
 | `/control/client-routes` | GET | preview registered resource identities, route revisions and administrator refusals for scoped issuance |
 | `/control/clients/{id}` | DELETE | revoke a key (effective immediately, no redeployment) |
+| `/control/clients/cleanup` | POST | permanently remove selected revoked records (see below) |
 | `/control/workers` | GET | list worker devices (M05 pairing store) with real connection state |
 | `/control/workers/pairing-codes` | POST | issue a one-time pairing code (shown once; redeemed over the M05 protocol handshake) |
 | `/control/workers/{id}` | DELETE | revoke a worker identity (closes its live sessions) |
@@ -478,6 +479,23 @@ plaintext exactly once and never persists it. Worker pairing codes and
 per-device credentials follow a hash-only discipline too — in the M05
 worker identity store (salted, peppered SHA-256), which is the ONE
 pairing system; the server store keeps no worker pairing state.
+
+### Removing revoked keys
+
+In **Client keys**, check Remove beside each revoked entry, confirm permanent
+removal and submit. Alternatively, POST `{"client_ids":["test-a","test-b"],"confirm":true}`
+to `/control/clients/cleanup` with the administrator session and CSRF header.
+Success returns `{"removed":2}`. Select 1 to 100 distinct IDs (400 otherwise).
+An active, missing or already removed ID rejects the entire selection (409).
+Refresh before retrying. Remove linked observers first or revoke and include
+them with their source; cleanup never revokes or silently changes another key.
+
+This permanently removes the key rows, including labels and authentication
+hashes, not a secure wipe of disk or backups. Store schema 10 retains IDs,
+revocation and removal times and a SHA-256 fingerprint of each hash to prevent
+ID reuse and re-import. Existing authorization configuration, audit records
+and receipts remain subject to their normal policies. Already admitted work
+may finish under its original ID. Issue a new key with a fresh ID if needed.
 
 ## Adapter composition (configuration is the only source)
 

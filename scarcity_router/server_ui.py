@@ -178,6 +178,7 @@ def _route(
         "/admin/aliases/delete": _aliases_delete,
         "/admin/clients/issue": _clients_issue,
         "/admin/clients/revoke": _clients_revoke,
+        "/admin/clients/cleanup": _clients_cleanup,
         "/admin/workers/initiate": _workers_initiate,
         "/admin/workers/revoke": _workers_revoke,
         "/admin/workers/delete": _workers_delete,
@@ -946,7 +947,8 @@ def _clients(
         return
     csrf = _csrf_of(plane, handler)
     rows = ""
-    for client in plane.clients_view():
+    clients = plane.clients_view()
+    for client in clients:
         revoked = client.get("revoked_at") is not None
         rows += (
             "<tr>"
@@ -963,7 +965,7 @@ def _clients(
             + "</td>"
             + "<td>"
             + (
-                ""
+                f'<label><input form="cleanup" type="checkbox" name="remove:{_esc(client["client_id"])}" value="yes"> Remove</label>'
                 if revoked
                 else "<form class=\"inline\" method=\"post\" action=\"/admin/clients/revoke\">"
                 + f"<input type=\"hidden\" name=\"csrf\" value=\"{_esc(csrf)}\">"
@@ -1000,6 +1002,14 @@ def _clients(
         + "<table><tr><th>Client</th><th>Access</th><th>Created</th><th>Status</th><th></th></tr>"
         + rows
         + "</table>"
+        + (
+            '<form id="cleanup" method="post" action="/admin/clients/cleanup">'
+            + f'<input type="hidden" name="csrf" value="{_esc(csrf)}">'
+            + '<p>Select up to 100 revoked keys. IDs stay reserved and audit history is retained.</p>'
+            + '<label><input type="checkbox" name="confirm" value="yes" required> Permanently remove selected records. This cannot be undone.</label>'
+            + '<button type="submit">Remove selected revoked keys</button></form>'
+            if any(client.get("revoked_at") is not None for client in clients) else ""
+        )
         + "<h2>Issue a client key</h2>"
         + "<fieldset><legend>New client key</legend>"
         + _form_open("/admin/clients/issue", csrf)
@@ -1109,6 +1119,27 @@ def _clients_issue(
         error_status if error else 200,
         _page(plane, handler, "Client key issued", body),
     )
+
+
+def _clients_cleanup(plane: "ControlPlane", method: str, handler: "GatewayRequestHandler") -> None:
+    if method != "POST":
+        plane.send_html(handler, 405, _error_page(plane, handler, "method not allowed"))
+        return
+    try:
+        _ = plane.require_admin_session(handler, mutating=True)
+        form = plane.read_form(handler)
+        selected: list[str] = []
+        for field, value in form.items():
+            if field in ("csrf", "confirm"):
+                continue
+            if not field.startswith("remove:") or value != "yes":
+                raise ControlHTTPError.invalid_request("Invalid selection. Refresh the key list.")
+            selected.append(field.removeprefix("remove:"))
+        removed = plane.service_cleanup_clients({"client_ids": selected, "confirm": form.get("confirm") == "yes"})
+    except ControlHTTPError as exc:
+        _render_banner_page(plane, handler, "Client API keys", "/admin/clients", exc.message, error=True, status=exc.status)
+        return
+    _render_banner_page(plane, handler, "Client API keys", "/admin/clients", f"Revoked keys removed: {removed}.", error=False)
 
 
 def _clients_revoke(
